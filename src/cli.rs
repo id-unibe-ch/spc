@@ -52,4 +52,20 @@ mod tests {
         let cli = Cli::try_parse_from(["spc", "status"]).unwrap();
         assert!(matches!(cli.command, Command::Status(_)));
     }
+
+    #[test]
+    fn incident_supports_only_list_and_show() {
+        assert!(Cli::try_parse_from(["spc", "incident", "list", "--offset", "5"]).is_ok());
+        assert!(
+            Cli::try_parse_from(["spc", "incident", "show", "INC001", "--format", "json"]).is_ok()
+        );
+        for args in [
+            &["spc", "incident", "list", "--limit", "0"][..],
+            &["spc", "incident", "list", "--state", "new"],
+            &["spc", "incident", "create"],
+            &["spc", "incident", "update", "INC001"],
+        ] {
+            assert!(Cli::try_parse_from(args).is_err(), "{args:?}");
+        }
+    }
 }

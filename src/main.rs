@@ -2,6 +2,8 @@ mod cli;
 mod client;
 mod commands;
 mod credentials;
+mod description;
+mod incident;
 
 use clap::Parser;
 
