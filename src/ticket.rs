@@ -74,6 +74,22 @@ pub struct TicketSummary {
     pub priority: String,
     #[serde(default, deserialize_with = "optional_reference")]
     pub assignment_group: Option<Reference>,
+    #[serde(default, deserialize_with = "optional_reference")]
+    pub assigned_to: Option<Reference>,
+}
+
+impl TicketSummary {
+    /// The list row as it looks after the ticket was reloaded.
+    pub fn from_ticket(ticket: &Ticket) -> Self {
+        Self {
+            number: ticket.number.clone(),
+            short_description: ticket.short_description.clone(),
+            state: ticket.state.clone(),
+            priority: ticket.priority.clone(),
+            assignment_group: ticket.assignment_group.clone(),
+            assigned_to: ticket.assigned_to.clone(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

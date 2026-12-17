@@ -13,6 +13,7 @@ use crate::activity::{ActivityEntry, parse_portal_stream};
 use crate::assignment::{
     AssignmentForm, AssignmentUpdate, Choice, UpdatedAssignment, encoded_query,
     parse_assignment_form, parse_choices, parse_member_ids, parse_update_response,
+    split_user_qualifier,
 };
 use crate::categorization::{
     CategorizationForm, CategorizationUpdate, UpdatedCategorization, parse_categorization_form,
@@ -21,8 +22,10 @@ use crate::categorization::{
 use crate::credentials::LoginProfile;
 use crate::images::{Attachment, is_valid_sys_id};
 use crate::journal::JournalEntry;
+use crate::query::ListQuery;
 use crate::resolution::{
-    Resolution, ResolutionForm, ResolvedTicket, parse_resolution_form, parse_resolve_response,
+    FieldChoice, Resolution, ResolutionForm, ResolvedTicket, parse_resolution_form,
+    parse_resolve_response, parse_state_choices,
 };
 use crate::ticket::TicketKind;
 use crate::ticket::{
@@ -39,11 +42,17 @@ const MAX_DOWNLOAD_BYTES: usize = 25 * 1024 * 1024;
 const TICKET_FIELDS: &str = "sys_id,number,short_description,state,priority,impact,urgency,caller_id,u_affected_user,opened_by,company,assigned_to,assignment_group,u_description_html,description,u_technical_service,service_offering,business_service,comments_and_work_notes";
 const PORTAL_PAGE_PATH: &str = "/api/now/sp/page";
 const TICKET_PAGE_ID: &str = "ticket";
-const TICKET_LIST_FIELDS: &str = "number,short_description,state,priority,assignment_group";
+const TICKET_LIST_FIELDS: &str =
+    "number,short_description,state,priority,assignment_group,assigned_to";
+/// The new-record form; opening it does not create anything.
+const NEW_RECORD_ID: &str = "-1";
+/// Upper bound of users returned by the type-ahead search.
+const USER_SEARCH_LIMIT: &str = "50";
 const FORM_PAGE_ID: &str = "form";
 const GROUP_PATH: &str = "/api/now/table/sys_user_group";
 const GROUP_MEMBER_PATH: &str = "/api/now/table/sys_user_grmember";
 const USER_PATH: &str = "/api/now/table/sys_user";
+const USER_ROLE_PATH: &str = "/api/now/table/sys_user_has_role";
 const SERVICE_PATH: &str = "/api/now/table/cmdb_ci_service_business";
 const OFFERING_PATH: &str = "/api/now/table/service_offering";
 /// Operational services and offerings only, like the portal's service filters.
@@ -141,13 +150,14 @@ impl ServiceNowClient {
     pub async fn list(
         &self,
         kind: TicketKind,
+        query: &ListQuery,
         request: ListRequest,
     ) -> anyhow::Result<Vec<TicketSummary>> {
         let body = self
             .get(
                 &table_path(kind),
                 &[
-                    ("sysparm_query", "ORDERBYDESCnumber".to_owned()),
+                    ("sysparm_query", query.encode()?),
                     ("sysparm_limit", request.limit.to_string()),
                     ("sysparm_offset", request.offset.to_string()),
                     ("sysparm_fields", TICKET_LIST_FIELDS.to_owned()),
@@ -232,6 +242,49 @@ impl ServiceNowClient {
         parse_categorization_form(&body, kind, sys_id)
     }
 
+    /// Loads the selectable states from the new-record portal form (`sys_choice` is not readable).
+    pub async fn state_choices(&self, kind: TicketKind) -> anyhow::Result<Vec<FieldChoice>> {
+        let body = self
+            .get(
+                PORTAL_PAGE_PATH,
+                &[
+                    ("id", FORM_PAGE_ID.to_owned()),
+                    ("table", kind.table().to_owned()),
+                    ("sys_id", NEW_RECORD_ID.to_owned()),
+                ],
+            )
+            .await?;
+        parse_state_choices(&body, kind)
+    }
+
+    /// Lists all active assignment groups.
+    pub async fn active_groups(&self) -> anyhow::Result<Vec<Choice>> {
+        self.choices(GROUP_PATH, "active=true^ORDERBYname".to_owned())
+            .await
+    }
+
+    /// Finds active users whose name contains `text`.
+    pub async fn search_users(&self, text: &str) -> anyhow::Result<Vec<Choice>> {
+        let text = text.trim();
+        if text.is_empty() || text.contains('^') || text.chars().any(char::is_control) {
+            bail!("invalid user search {text:?}");
+        }
+        let body = self
+            .get(
+                USER_PATH,
+                &[
+                    (
+                        "sysparm_query",
+                        format!("active=true^nameLIKE{text}^ORDERBYname"),
+                    ),
+                    ("sysparm_fields", "sys_id,name,email".to_owned()),
+                    ("sysparm_limit", USER_SEARCH_LIMIT.to_owned()),
+                ],
+            )
+            .await?;
+        parse_choices(&body)
+    }
+
     /// Lists operational business services.
     pub async fn business_services(&self) -> anyhow::Result<Vec<Choice>> {
         self.choices(SERVICE_PATH, OPERATIONAL.to_owned()).await
@@ -302,6 +355,11 @@ impl ServiceNowClient {
             .await?;
         let mut members: Vec<String> = parse_member_ids(&body)?.into_iter().collect();
         members.sort();
+        let qualifier = split_user_qualifier(qualifier);
+        for roles in &qualifier.role_clauses {
+            members = self.members_with_roles(&members, roles).await?;
+        }
+        let qualifier = qualifier.rest.as_str();
 
         let mut users = Vec::new();
         for chunk in members.chunks(USER_ID_CHUNK) {
@@ -329,6 +387,37 @@ impl ServiceNowClient {
         }
         users.sort_by_key(|user| user.name.to_lowercase());
         Ok(users)
+    }
+
+    /// Keeps the users of `members` holding at least one of `roles`.
+    async fn members_with_roles(
+        &self,
+        members: &[String],
+        roles: &[String],
+    ) -> anyhow::Result<Vec<String>> {
+        let mut holders = Vec::new();
+        for chunk in members.chunks(USER_ID_CHUNK) {
+            let body = self
+                .get(
+                    USER_ROLE_PATH,
+                    &[
+                        (
+                            "sysparm_query",
+                            format!(
+                                "role.nameIN{}^userIN{}^state=active",
+                                roles.join(","),
+                                chunk.join(",")
+                            ),
+                        ),
+                        ("sysparm_fields", "user".to_owned()),
+                        ("sysparm_limit", CHOICE_LIMIT.to_owned()),
+                    ],
+                )
+                .await?;
+            let ids = parse_member_ids(&body)?;
+            holders.extend(chunk.iter().filter(|id| ids.contains(*id)).cloned());
+        }
+        Ok(holders)
     }
 
     /// Updates only the assignment fields of a record and returns the stored values.
@@ -675,6 +764,7 @@ mod tests {
     use crate::categorization::CategorizationUpdate;
     use crate::credentials::LoginProfile;
     use crate::journal::{JournalEntry, JournalKind};
+    use crate::query::ListQuery;
     use crate::resolution::{FieldChoice, Resolution};
     use crate::ticket::{ListRequest, TicketKind};
 
@@ -696,7 +786,7 @@ mod tests {
                 Matcher::UrlEncoded("sysparm_offset".into(), "10".into()),
                 Matcher::UrlEncoded(
                     "sysparm_fields".into(),
-                    "number,short_description,state,priority,assignment_group".into(),
+                    "number,short_description,state,priority,assignment_group,assigned_to".into(),
                 ),
                 Matcher::UrlEncoded("sysparm_display_value".into(), "true".into()),
             ]))
@@ -705,7 +795,11 @@ mod tests {
             .await;
 
         let incidents = client(&server)
-            .list(TicketKind::Incident, ListRequest::new(5, 10).unwrap())
+            .list(
+                TicketKind::Incident,
+                &ListQuery::default(),
+                ListRequest::new(5, 10).unwrap(),
+            )
             .await
             .unwrap();
 
@@ -945,26 +1039,41 @@ mod tests {
                 "sysparm_query".into(),
                 "group=grp1^user.active=true".into(),
             ))
-            .with_body(r#"{"result":[{"user":{"value":"u2"}},{"user":{"value":"u1"}}]}"#)
+            .with_body(
+                r#"{"result":[{"user":{"value":"u2"}},{"user":{"value":"u1"}},{"user":{"value":"u3"}}]}"#,
+            )
+            .create_async()
+            .await;
+        let roles = server
+            .mock("GET", "/api/now/table/sys_user_has_role")
+            .match_query(Matcher::UrlEncoded(
+                "sysparm_query".into(),
+                "role.nameINitil,agent^userINu1,u2,u3^state=active".into(),
+            ))
+            .with_body(r#"{"result":[{"user":{"value":"u1"}},{"user":{"value":"u2"}},{"user":{"value":"u1"}}]}"#)
             .create_async()
             .await;
         let users = server
             .mock("GET", "/api/now/table/sys_user")
             .match_query(Matcher::UrlEncoded(
                 "sysparm_query".into(),
-                "roles=itil^sys_idINu1,u2^ORDERBYname".into(),
+                "active=true^sys_idINu1,u2^ORDERBYname".into(),
             ))
             .with_body(r#"{"result":[{"sys_id":"u2","name":"bob"},{"sys_id":"u9","name":"Intruder"},{"sys_id":"u1","name":"Ada","email":"ada@x.invalid"}]}"#)
             .create_async()
             .await;
         let client = client(&server);
 
-        let result = client.assignable_users("roles=itil", "grp1").await.unwrap();
+        let result = client
+            .assignable_users("roles=itil^ORroles=agent^active=true", "grp1")
+            .await
+            .unwrap();
 
         let ids: Vec<_> = result.iter().map(|user| user.sys_id.as_str()).collect();
         assert_eq!(ids, ["u1", "u2"]);
         assert!(client.assignable_users("", "x^y").await.is_err());
         members.assert_async().await;
+        roles.assert_async().await;
         users.assert_async().await;
     }
 
@@ -1341,5 +1450,107 @@ mod tests {
 
         assert_eq!(error.to_string(), "UniBe case UniBe001 was not found");
         mock.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn lists_with_encoded_filter_query() {
+        let mut server = Server::new_async().await;
+        let mock = server
+            .mock("GET", "/api/now/table/sn_customerservice_unibe_case")
+            .match_query(Matcher::AllOf(vec![
+                Matcher::UrlEncoded(
+                    "sysparm_query".into(),
+                    "active=true^123TEXTQUERY321=printer^ORDERBYstate".into(),
+                ),
+                Matcher::UrlEncoded("sysparm_limit".into(), "50".into()),
+                Matcher::UrlEncoded("sysparm_offset".into(), "0".into()),
+            ]))
+            .with_body(
+                r#"{"result":[{"number":"UniBe001","assigned_to":{"display_value":"Ada"}}]}"#,
+            )
+            .create_async()
+            .await;
+        let query = crate::query::ListQuery {
+            search: Some("printer".into()),
+            sort: crate::query::Sort {
+                column: crate::query::Column::State,
+                descending: false,
+            },
+            ..ListQuery::active()
+        };
+
+        let cases = client(&server)
+            .list(
+                TicketKind::UniBeCase,
+                &query,
+                ListRequest::new(50, 0).unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(cases[0].assigned_to.as_ref().unwrap().display_value, "Ada");
+        mock.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn loads_state_choices_from_the_new_record_form() {
+        let mut server = Server::new_async().await;
+        let mock = server
+            .mock("GET", "/api/now/sp/page")
+            .match_query(Matcher::AllOf(vec![
+                Matcher::UrlEncoded("id".into(), "form".into()),
+                Matcher::UrlEncoded("table".into(), "sn_customerservice_unibe_case".into()),
+                Matcher::UrlEncoded("sys_id".into(), "-1".into()),
+            ]))
+            .with_body(r#"{"result":{"containers":[{"widget":{"data":{"f":{"table":"sn_customerservice_unibe_case","_fields":{"state":{"value":"1","choices":[{"label":"New","value":"1"},{"label":"Open","value":"10"},{"label":"-- None --","value":""}]}}}}}}]}}"#)
+            .create_async()
+            .await;
+
+        let states = client(&server)
+            .state_choices(TicketKind::UniBeCase)
+            .await
+            .unwrap();
+
+        let values: Vec<&str> = states.iter().map(|state| state.value.as_str()).collect();
+        assert_eq!(&values[..2], ["1", "10"]);
+        assert!(
+            values.contains(&"20"),
+            "known states are appended: {values:?}"
+        );
+        assert_eq!(values.iter().filter(|value| **value == "1").count(), 1);
+        mock.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn loads_active_groups_and_searches_users() {
+        let mut server = Server::new_async().await;
+        let groups = server
+            .mock("GET", "/api/now/table/sys_user_group")
+            .match_query(Matcher::UrlEncoded(
+                "sysparm_query".into(),
+                "active=true^ORDERBYname".into(),
+            ))
+            .with_body(r#"{"result":[{"sys_id":"g1","name":"Desk"}]}"#)
+            .create_async()
+            .await;
+        let users = server
+            .mock("GET", "/api/now/table/sys_user")
+            .match_query(Matcher::AllOf(vec![
+                Matcher::UrlEncoded(
+                    "sysparm_query".into(),
+                    "active=true^nameLIKEada^ORDERBYname".into(),
+                ),
+                Matcher::UrlEncoded("sysparm_limit".into(), "50".into()),
+            ]))
+            .with_body(r#"{"result":[{"sys_id":"u1","name":"Ada","email":"ada@x.invalid"}]}"#)
+            .create_async()
+            .await;
+        let client = client(&server);
+
+        assert_eq!(client.active_groups().await.unwrap()[0].name, "Desk");
+        assert_eq!(client.search_users(" ada ").await.unwrap()[0].sys_id, "u1");
+        assert!(client.search_users("a^ORactive=false").await.is_err());
+        groups.assert_async().await;
+        users.assert_async().await;
     }
 }

@@ -1,6 +1,8 @@
 use clap::{Args, Parser, Subcommand};
 
-use crate::commands::{login::LoginCommand, status::StatusCommand, ticket::TicketCommand};
+use crate::commands::{
+    login::LoginCommand, status::StatusCommand, ticket::TicketCommand, ui::UiCommand,
+};
 use crate::ticket::TicketKind;
 
 pub const DEFAULT_URL: &str = "https://serviceportaltest.unibe.ch";
@@ -32,6 +34,8 @@ pub enum Command {
     Incident(TicketCommand),
     /// Manage UniBe cases
     Case(TicketCommand),
+    /// Browse and work on tickets in a terminal UI
+    Ui(UiCommand),
 }
 
 impl Command {
@@ -41,6 +45,7 @@ impl Command {
             Command::Status(cmd) => cmd.run().await,
             Command::Incident(cmd) => cmd.run(TicketKind::Incident).await,
             Command::Case(cmd) => cmd.run(TicketKind::UniBeCase).await,
+            Command::Ui(cmd) => cmd.run().await,
         }
     }
 }
@@ -55,6 +60,13 @@ mod tests {
     fn parses_status_command() {
         let cli = Cli::try_parse_from(["spc", "status"]).unwrap();
         assert!(matches!(cli.command, Command::Status(_)));
+    }
+
+    #[test]
+    fn parses_ui_command() {
+        let cli = Cli::try_parse_from(["spc", "ui"]).unwrap();
+        assert!(matches!(cli.command, Command::Ui(_)));
+        assert!(Cli::try_parse_from(["spc", "ui", "INC001"]).is_err());
     }
 
     #[test]

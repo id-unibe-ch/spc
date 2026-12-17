@@ -2,7 +2,7 @@ use anyhow::{Context, bail};
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::assignment::{FieldValue, field_value, find_form, text};
+use crate::assignment::{FieldValue, field_value, find_form, find_new_form, text};
 use crate::ticket::TicketKind;
 
 /// Value of the "Resolved" state (shared by incidents and UniBe cases).
@@ -253,6 +253,54 @@ pub fn parse_resolution_form(
         state: parse_choice_field(fields, STATE_FIELD)?,
         code: parse_choice_field(fields, kind.resolution_code_field())?,
     })
+}
+
+/// Reads the state choices from the new-record `form` page, adding known states it omits
+/// (forms only offer states reachable from "New").
+pub fn parse_state_choices(body: &[u8], kind: TicketKind) -> anyhow::Result<Vec<FieldChoice>> {
+    let page: Value =
+        serde_json::from_slice(body).context("service portal returned a malformed form page")?;
+    let form = find_new_form(&page, kind)?;
+    let mut choices = parse_choice_field(&form["_fields"], STATE_FIELD)?.choices;
+    if choices.is_empty() {
+        bail!("form offers no {} states", kind.noun());
+    }
+    for choice in fallback_states(kind) {
+        if !choices.iter().any(|known| known.value == choice.value) {
+            choices.push(choice);
+        }
+    }
+    Ok(choices)
+}
+
+/// States known to exist on each table, used when the portal cannot be asked.
+pub fn fallback_states(kind: TicketKind) -> Vec<FieldChoice> {
+    let states: &[(&str, &str)] = match kind {
+        TicketKind::Incident => &[
+            ("1", "New"),
+            ("2", "In Progress"),
+            ("3", "On Hold"),
+            (RESOLVED_STATE, "Resolved"),
+            ("7", "Closed"),
+            ("8", "Canceled"),
+        ],
+        TicketKind::UniBeCase => &[
+            ("1", "New"),
+            ("10", "Open"),
+            ("18", "Awaiting Info"),
+            ("21", "On Hold"),
+            (RESOLVED_STATE, "Resolved"),
+            ("20", "Resolved without Response"),
+            ("3", "Closed"),
+        ],
+    };
+    states
+        .iter()
+        .map(|(value, label)| FieldChoice {
+            value: (*value).to_owned(),
+            label: (*label).to_owned(),
+        })
+        .collect()
 }
 
 fn parse_choice_field(fields: &Value, name: &str) -> anyhow::Result<ChoiceField> {

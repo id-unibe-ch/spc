@@ -1,3 +1,4 @@
+mod actions;
 mod activity;
 mod assignment;
 mod categorization;
@@ -9,8 +10,10 @@ mod description;
 mod editor;
 mod images;
 mod journal;
+mod query;
 mod resolution;
 mod ticket;
+mod ui;
 
 use clap::Parser;
 

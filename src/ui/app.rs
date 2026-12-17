@@ -1,0 +1,1546 @@
+//! TUI state and event handling. Network work runs in spawned tasks that report
+//! back through [`Message`]s; stale results are dropped by generation counters.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use image::DynamicImage;
+use ratatui::layout::Rect;
+use ratatui::text::Text;
+use ratatui::widgets::TableState;
+use ratatui_image::Resize;
+use ratatui_image::picker::Picker as ImagePicker;
+use ratatui_image::protocol::Protocol;
+use tokio::sync::{mpsc::UnboundedSender, oneshot};
+
+use super::bridge::{Bridge, Note, Prompt};
+use super::filter::{EMPTY_LABEL, EMPTY_VALUE, FilterDialog, FilterOutcome};
+use super::picker::{Item, Picker, PickerOutcome, TextInput};
+use crate::actions::{self, load_activity, load_images};
+use crate::activity::ActivityEntry;
+use crate::assignment::Choice;
+use crate::client::{CurrentUser, ServiceNowClient};
+use crate::images::{self, ImageRef};
+use crate::journal::JournalKind;
+use crate::query::{Column, ListQuery, Sort};
+use crate::resolution::{FieldChoice, fallback_states};
+use crate::ticket::{ListRequest, Ticket, TicketKind, TicketSummary};
+
+pub const KINDS: [TicketKind; 2] = [TicketKind::Incident, TicketKind::UniBeCase];
+pub const PAGE_SIZE: u32 = 50;
+/// Load the next page once the selection is this close to the last loaded row.
+pub const PREFETCH_ROWS: usize = 5;
+const DETAIL_DELAY: Duration = Duration::from_millis(150);
+const USER_SEARCH_DELAY: Duration = Duration::from_millis(300);
+const MIN_USER_SEARCH: usize = 2;
+
+pub enum Message {
+    Input(Event),
+    ListLoaded {
+        kind: TicketKind,
+        generation: u64,
+        offset: usize,
+        result: anyhow::Result<Vec<TicketSummary>>,
+    },
+    DetailDue {
+        generation: u64,
+    },
+    DetailLoaded {
+        generation: u64,
+        result: anyhow::Result<Box<Detail>>,
+    },
+    StatesLoaded {
+        kind: TicketKind,
+        result: anyhow::Result<Vec<FieldChoice>>,
+    },
+    GroupsLoaded(anyhow::Result<Vec<Choice>>),
+    UserSearchDue {
+        generation: u64,
+        text: String,
+    },
+    UsersLoaded {
+        generation: u64,
+        result: anyhow::Result<Vec<Choice>>,
+    },
+    ImageFetched {
+        generation: u64,
+        result: anyhow::Result<Arc<DynamicImage>>,
+    },
+    ImageEncoded {
+        generation: u64,
+        area: Rect,
+        result: anyhow::Result<Protocol>,
+    },
+    ImageOpened(anyhow::Result<PathBuf>),
+    Prompt(Prompt),
+    ActionDone {
+        kind: TicketKind,
+        number: String,
+        result: anyhow::Result<()>,
+        notes: Vec<Note>,
+    },
+}
+
+pub fn kind_label(kind: TicketKind) -> String {
+    let plural = kind.plural();
+    let mut chars = plural.chars();
+    chars
+        .next()
+        .map(|first| first.to_uppercase().chain(chars).collect())
+        .unwrap_or_default()
+}
+
+fn kind_index(kind: TicketKind) -> usize {
+    KINDS
+        .iter()
+        .position(|candidate| *candidate == kind)
+        .expect("every ticket kind is listed")
+}
+
+/// Whether moving the selection to `selected` should fetch the next page.
+pub fn needs_more(selected: Option<usize>, len: usize, loading: bool, exhausted: bool) -> bool {
+    !loading && !exhausted && selected.is_some_and(|index| index + PREFETCH_ROWS >= len)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Focus {
+    Kinds,
+    List,
+    Detail,
+}
+
+pub struct TicketList {
+    pub query: ListQuery,
+    pub rows: Vec<TicketSummary>,
+    pub table: TableState,
+    pub loading: bool,
+    pub exhausted: bool,
+    pub error: Option<String>,
+    generation: u64,
+    started: bool,
+}
+
+impl TicketList {
+    fn new() -> Self {
+        Self {
+            query: ListQuery::active(),
+            rows: Vec::new(),
+            table: TableState::default(),
+            loading: false,
+            exhausted: false,
+            error: None,
+            generation: 0,
+            started: false,
+        }
+    }
+
+    pub fn selected(&self) -> Option<&TicketSummary> {
+        self.table.selected().and_then(|index| self.rows.get(index))
+    }
+}
+
+pub struct Detail {
+    pub kind: TicketKind,
+    pub ticket: Ticket,
+    pub activity: Vec<ActivityEntry>,
+    pub images: Vec<ImageRef>,
+    pub warnings: Vec<String>,
+}
+
+pub struct DetailView {
+    pub kind: TicketKind,
+    pub number: String,
+    pub content: Option<Box<Detail>>,
+    pub error: Option<String>,
+    pub loading: bool,
+    pub scroll: usize,
+    /// Rendered text for the width it was rendered at.
+    pub cache: Option<(u16, Text<'static>)>,
+}
+
+pub struct ImageViewer {
+    pub index: usize,
+    pub count: usize,
+    pub name: String,
+    generation: u64,
+    image: Option<Arc<DynamicImage>>,
+    pub protocol: Option<(Rect, Protocol)>,
+    encoding: Option<Rect>,
+    pub error: Option<String>,
+    /// Area available for the image at the last render.
+    pub area: Option<Rect>,
+}
+
+pub enum Modal {
+    Help,
+    Search(TextInput),
+    Sort(Picker),
+    Filter(Box<FilterDialog>),
+    Pick {
+        picker: Picker,
+        reply: oneshot::Sender<Option<usize>>,
+    },
+    Confirm {
+        preview: String,
+        prompt: String,
+        scroll: usize,
+        reply: oneshot::Sender<bool>,
+    },
+    Message {
+        title: String,
+        notes: Vec<Note>,
+        scroll: usize,
+    },
+    Images(Box<ImageViewer>),
+    OpenImage(Picker),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Action {
+    WorkNote,
+    Reply,
+    Resolve,
+    Categorize,
+    AssignedTo,
+    AssignToMe,
+    AssignmentGroup,
+}
+
+pub struct Compose {
+    pub initial: String,
+    pub help: Vec<String>,
+    pub reply: oneshot::Sender<anyhow::Result<Option<String>>>,
+}
+
+pub struct App {
+    client: Arc<ServiceNowClient>,
+    tx: UnboundedSender<Message>,
+    me: Option<Item>,
+    image_picker: Option<ImagePicker>,
+    pub focus: Focus,
+    pub kind: usize,
+    pub lists: [TicketList; 2],
+    pub detail: Option<DetailView>,
+    detail_generation: u64,
+    pub modal: Option<Modal>,
+    pub status: Option<Note>,
+    pub action: Option<String>,
+    states: [Option<Vec<Item>>; 2],
+    groups: Option<Vec<Item>>,
+    user_search_generation: u64,
+    image_generation: u64,
+    compose: Option<Compose>,
+    clear: bool,
+    pub quit: bool,
+    /// Visible list rows and detail lines at the last render, for paging and scrolling.
+    pub list_height: usize,
+    pub detail_height: usize,
+}
+
+impl App {
+    pub fn new(
+        client: Arc<ServiceNowClient>,
+        tx: UnboundedSender<Message>,
+        user: &CurrentUser,
+        image_picker: Option<ImagePicker>,
+    ) -> Self {
+        let me = user
+            .user_sys_id
+            .as_deref()
+            .filter(|id| images::is_valid_sys_id(id))
+            .map(|id| Item::new(id, format!("Me ({})", user.name())));
+        Self {
+            client,
+            tx,
+            me,
+            image_picker,
+            focus: Focus::List,
+            kind: 0,
+            lists: [TicketList::new(), TicketList::new()],
+            detail: None,
+            detail_generation: 0,
+            modal: None,
+            status: None,
+            action: None,
+            states: [None, None],
+            groups: None,
+            user_search_generation: 0,
+            image_generation: 0,
+            compose: None,
+            clear: false,
+            quit: false,
+            list_height: 10,
+            detail_height: 10,
+        }
+    }
+
+    pub fn start(&mut self) {
+        self.load_page(self.kind, true);
+    }
+
+    pub fn current_kind(&self) -> TicketKind {
+        KINDS[self.kind]
+    }
+
+    pub fn list(&self) -> &TicketList {
+        &self.lists[self.kind]
+    }
+
+    pub fn graphics(&self) -> bool {
+        self.image_picker.is_some()
+    }
+
+    pub fn take_compose(&mut self) -> Option<Compose> {
+        self.compose.take()
+    }
+
+    /// Whether the screen must be fully redrawn (e.g. to remove image graphics).
+    pub fn take_clear(&mut self) -> bool {
+        std::mem::take(&mut self.clear)
+    }
+
+    fn send(tx: &UnboundedSender<Message>, message: Message) {
+        // The receiver only disappears when the UI is shutting down.
+        let _ = tx.send(message);
+    }
+
+    fn warn(&mut self, text: impl Into<String>) {
+        self.status = Some(Note::Warning(text.into()));
+    }
+
+    fn info(&mut self, text: impl Into<String>) {
+        self.status = Some(Note::Info(text.into()));
+    }
+
+    // ----- list -----
+
+    fn load_page(&mut self, index: usize, reset: bool) {
+        let list = &mut self.lists[index];
+        if reset {
+            list.generation += 1;
+            list.rows.clear();
+            list.table = TableState::default();
+            list.exhausted = false;
+            list.error = None;
+        } else if list.loading || list.exhausted {
+            return;
+        }
+        list.loading = true;
+        list.started = true;
+        let kind = KINDS[index];
+        let generation = list.generation;
+        let offset = list.rows.len();
+        let query = list.query.clone();
+        let client = self.client.clone();
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let result = match ListRequest::new(PAGE_SIZE, offset as u32) {
+                Ok(request) => client.list(kind, &query, request).await,
+                Err(error) => Err(error),
+            };
+            Self::send(
+                &tx,
+                Message::ListLoaded {
+                    kind,
+                    generation,
+                    offset,
+                    result,
+                },
+            );
+        });
+        if reset && index == self.kind {
+            self.schedule_detail();
+        }
+    }
+
+    fn reload(&mut self) {
+        self.load_page(self.kind, true);
+    }
+
+    fn list_loaded(
+        &mut self,
+        kind: TicketKind,
+        generation: u64,
+        offset: usize,
+        result: anyhow::Result<Vec<TicketSummary>>,
+    ) {
+        let index = kind_index(kind);
+        let list = &mut self.lists[index];
+        if generation != list.generation || offset != list.rows.len() {
+            return;
+        }
+        list.loading = false;
+        match result {
+            Ok(rows) => {
+                list.exhausted = rows.len() < PAGE_SIZE as usize;
+                list.rows.extend(rows);
+                list.error = None;
+                if list.table.selected().is_none() && !list.rows.is_empty() {
+                    list.table.select(Some(0));
+                    if index == self.kind {
+                        self.schedule_detail();
+                    }
+                }
+                let list = &self.lists[index];
+                if needs_more(
+                    list.table.selected(),
+                    list.rows.len(),
+                    list.loading,
+                    list.exhausted,
+                ) {
+                    self.load_page(index, false);
+                }
+            }
+            Err(error) => {
+                let text = format!("could not load {}: {error:#}", kind.plural());
+                list.error = Some(text.clone());
+                self.warn(text);
+            }
+        }
+    }
+
+    fn select_row(&mut self, target: usize) {
+        let list = &mut self.lists[self.kind];
+        if list.rows.is_empty() {
+            return;
+        }
+        let target = target.min(list.rows.len() - 1);
+        if list.table.selected() == Some(target) {
+            return;
+        }
+        list.table.select(Some(target));
+        if needs_more(Some(target), list.rows.len(), list.loading, list.exhausted) {
+            self.load_page(self.kind, false);
+        }
+        self.schedule_detail();
+    }
+
+    fn move_rows(&mut self, delta: isize) {
+        let current = self.list().table.selected().unwrap_or(0);
+        self.select_row(current.saturating_add_signed(delta));
+    }
+
+    fn switch_kind(&mut self, index: usize) {
+        if index == self.kind || index >= KINDS.len() {
+            return;
+        }
+        self.kind = index;
+        if !self.lists[index].started {
+            self.load_page(index, true);
+        } else {
+            self.schedule_detail();
+        }
+    }
+
+    // ----- detail -----
+
+    fn schedule_detail(&mut self) {
+        self.detail_generation += 1;
+        let kind = self.current_kind();
+        let Some(number) = self.list().selected().map(|row| row.number.clone()) else {
+            self.detail = None;
+            return;
+        };
+        let same = self
+            .detail
+            .as_ref()
+            .is_some_and(|detail| detail.kind == kind && detail.number == number);
+        if same {
+            // Selection did not change tickets (e.g. a page was appended).
+            return;
+        }
+        self.detail = Some(DetailView {
+            kind,
+            number,
+            content: None,
+            error: None,
+            loading: true,
+            scroll: 0,
+            cache: None,
+        });
+        let generation = self.detail_generation;
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(DETAIL_DELAY).await;
+            Self::send(&tx, Message::DetailDue { generation });
+        });
+    }
+
+    /// Reloads the shown ticket, keeping the current content until the new one arrives.
+    fn reload_detail(&mut self) {
+        self.detail_generation += 1;
+        if let Some(detail) = &mut self.detail {
+            detail.loading = true;
+            self.load_detail(self.detail_generation);
+        }
+    }
+
+    fn load_detail(&self, generation: u64) {
+        let Some(detail) = &self.detail else {
+            return;
+        };
+        let kind = detail.kind;
+        let number = detail.number.clone();
+        let client = self.client.clone();
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let result = fetch_detail(&client, kind, &number).await.map(Box::new);
+            Self::send(&tx, Message::DetailLoaded { generation, result });
+        });
+    }
+
+    fn detail_loaded(&mut self, generation: u64, result: anyhow::Result<Box<Detail>>) {
+        if let Ok(content) = &result {
+            self.update_row(content.kind, &content.ticket);
+        }
+        if generation != self.detail_generation {
+            return;
+        }
+        let Some(view) = &mut self.detail else {
+            return;
+        };
+        view.loading = false;
+        view.cache = None;
+        match result {
+            Ok(content) => {
+                if let Some(warning) = content.warnings.last() {
+                    self.status = Some(Note::Warning(warning.clone()));
+                }
+                view.error = None;
+                view.content = Some(content);
+            }
+            Err(error) => view.error = Some(format!("{error:#}")),
+        }
+    }
+
+    fn update_row(&mut self, kind: TicketKind, ticket: &Ticket) {
+        let list = &mut self.lists[kind_index(kind)];
+        if let Some(row) = list.rows.iter_mut().find(|row| row.number == ticket.number) {
+            *row = TicketSummary::from_ticket(ticket);
+        }
+    }
+
+    fn scroll_detail(&mut self, delta: isize) {
+        let height = self.detail_height;
+        if let Some(detail) = &mut self.detail {
+            let lines = detail
+                .cache
+                .as_ref()
+                .map_or(0, |(_, text)| text.lines.len());
+            let max = lines.saturating_sub(height);
+            detail.scroll = detail.scroll.saturating_add_signed(delta).min(max);
+        }
+    }
+
+    /// Images of the shown ticket, once loaded.
+    fn images(&self) -> Option<(&str, &[ImageRef])> {
+        let content = self.detail.as_ref()?.content.as_ref()?;
+        Some((&content.ticket.number, &content.images))
+    }
+
+    // ----- images -----
+
+    fn open_viewer(&mut self) {
+        if self.image_picker.is_none() {
+            self.warn("this terminal cannot show images; press o to open one in the browser");
+            return;
+        }
+        let Some((_, images)) = self.images() else {
+            return;
+        };
+        if images.is_empty() {
+            self.info("this ticket has no images");
+            return;
+        }
+        let count = images.len();
+        self.modal = Some(Modal::Images(Box::new(ImageViewer {
+            index: 0,
+            count,
+            name: String::new(),
+            generation: 0,
+            image: None,
+            protocol: None,
+            encoding: None,
+            error: None,
+            area: None,
+        })));
+        self.show_image(0);
+    }
+
+    fn show_image(&mut self, index: usize) {
+        self.image_generation += 1;
+        let generation = self.image_generation;
+        let Some(image) = self
+            .images()
+            .and_then(|(_, images)| images.get(index))
+            .cloned()
+        else {
+            return;
+        };
+        let Some(Modal::Images(viewer)) = &mut self.modal else {
+            return;
+        };
+        viewer.index = index;
+        viewer.name = super::render::image_title(index, &image);
+        viewer.generation = generation;
+        viewer.image = None;
+        viewer.protocol = None;
+        viewer.encoding = None;
+        viewer.error = None;
+        self.clear = true;
+        let client = self.client.clone();
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let result = match images::fetch(&client, &image).await {
+                Ok(download) => tokio::task::spawn_blocking(move || {
+                    image::load_from_memory(&download.bytes)
+                        .map(Arc::new)
+                        .map_err(|error| anyhow::anyhow!("could not decode image: {error}"))
+                })
+                .await
+                .unwrap_or_else(|error| Err(anyhow::anyhow!("image decoding failed: {error}"))),
+                Err(error) => Err(error),
+            };
+            Self::send(&tx, Message::ImageFetched { generation, result });
+        });
+    }
+
+    /// Encodes the viewer image for the area it was last rendered in.
+    pub fn after_draw(&mut self) {
+        let Some(picker) = self.image_picker.clone() else {
+            return;
+        };
+        let Some(Modal::Images(viewer)) = &mut self.modal else {
+            return;
+        };
+        let (Some(image), Some(area)) = (viewer.image.clone(), viewer.area) else {
+            return;
+        };
+        let current = viewer.protocol.as_ref().map(|(area, _)| *area);
+        if current == Some(area) || viewer.encoding == Some(area) {
+            return;
+        }
+        viewer.encoding = Some(area);
+        let generation = viewer.generation;
+        let tx = self.tx.clone();
+        tokio::task::spawn_blocking(move || {
+            let result = picker
+                .new_protocol((*image).clone(), area.as_size(), Resize::Fit(None))
+                .map_err(|error| anyhow::anyhow!("could not render image: {error}"));
+            Self::send(
+                &tx,
+                Message::ImageEncoded {
+                    generation,
+                    area,
+                    result,
+                },
+            );
+        });
+    }
+
+    fn open_image(&mut self, index: usize) {
+        let Some((number, images)) = self.images() else {
+            return;
+        };
+        let number = number.to_owned();
+        let images = images.to_vec();
+        let client = self.client.clone();
+        let tx = self.tx.clone();
+        self.info(format!("opening image {}…", index + 1));
+        tokio::spawn(async move {
+            let result = actions::open_image(&client, &number, &images, index).await;
+            Self::send(&tx, Message::ImageOpened(result));
+        });
+    }
+
+    fn choose_image_to_open(&mut self) {
+        let Some((_, images)) = self.images() else {
+            self.warn("the ticket is still loading");
+            return;
+        };
+        match images.len() {
+            0 => self.info("this ticket has no images"),
+            1 => self.open_image(0),
+            _ => {
+                let labels = images
+                    .iter()
+                    .enumerate()
+                    .map(|(index, image)| super::render::image_title(index, image))
+                    .collect();
+                self.modal = Some(Modal::OpenImage(Picker::single(
+                    "Open image in browser",
+                    labels,
+                    0,
+                )));
+            }
+        }
+    }
+
+    // ----- filter options -----
+
+    fn open_multi(&mut self, column: Column) {
+        let kind = self.current_kind();
+        let index = self.kind;
+        let users = self.base_user_items();
+        let Some(Modal::Filter(dialog)) = &mut self.modal else {
+            return;
+        };
+        let selected = dialog.selected_items(column);
+        let mut picker = Picker::multi(column.label(), Vec::new(), selected);
+        match column {
+            Column::State => match &self.states[index] {
+                Some(items) => picker.set_items(items.clone()),
+                None => {
+                    picker.loading = true;
+                    let client = self.client.clone();
+                    let tx = self.tx.clone();
+                    tokio::spawn(async move {
+                        let result = client.state_choices(kind).await;
+                        Self::send(&tx, Message::StatesLoaded { kind, result });
+                    });
+                }
+            },
+            Column::AssignmentGroup => match &self.groups {
+                Some(items) => picker.set_items(items.clone()),
+                None => {
+                    picker.loading = true;
+                    let client = self.client.clone();
+                    let tx = self.tx.clone();
+                    tokio::spawn(async move {
+                        let result = client.active_groups().await;
+                        Self::send(&tx, Message::GroupsLoaded(result));
+                    });
+                }
+            },
+            Column::AssignedTo => {
+                picker.set_items(users);
+                picker.hint = Some(user_search_hint());
+            }
+            _ => return,
+        }
+        dialog.multi = Some((column, picker));
+    }
+
+    fn base_user_items(&self) -> Vec<Item> {
+        let mut items = vec![Item::new(EMPTY_VALUE, EMPTY_LABEL)];
+        items.extend(self.me.clone());
+        items
+    }
+
+    fn multi_picker(&mut self, column: Column) -> Option<&mut Picker> {
+        match &mut self.modal {
+            Some(Modal::Filter(dialog)) => match &mut dialog.multi {
+                Some((open, picker)) if *open == column => Some(picker),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn states_loaded(&mut self, kind: TicketKind, result: anyhow::Result<Vec<FieldChoice>>) {
+        let choices = result.unwrap_or_else(|error| {
+            self.warn(format!(
+                "could not load states ({error:#}); using the built-in list"
+            ));
+            fallback_states(kind)
+        });
+        let items: Vec<Item> = choices
+            .iter()
+            .map(|choice| Item::new(&choice.value, choice.label()))
+            .collect();
+        self.states[kind_index(kind)] = Some(items.clone());
+        if kind == self.current_kind()
+            && let Some(picker) = self.multi_picker(Column::State)
+        {
+            picker.set_items(items);
+        }
+    }
+
+    fn groups_loaded(&mut self, result: anyhow::Result<Vec<Choice>>) {
+        match result {
+            Ok(groups) => {
+                let mut items = vec![Item::new(EMPTY_VALUE, EMPTY_LABEL)];
+                items.extend(
+                    groups
+                        .iter()
+                        .map(|group| Item::new(&group.sys_id, &group.name)),
+                );
+                self.groups = Some(items.clone());
+                if let Some(picker) = self.multi_picker(Column::AssignmentGroup) {
+                    picker.set_items(items);
+                }
+            }
+            Err(error) => {
+                let text = format!("could not load groups: {error:#}");
+                if let Some(picker) = self.multi_picker(Column::AssignmentGroup) {
+                    picker.loading = false;
+                    picker.hint = Some(text.clone());
+                }
+                self.warn(text);
+            }
+        }
+    }
+
+    fn user_query_changed(&mut self) {
+        self.user_search_generation += 1;
+        let generation = self.user_search_generation;
+        let base = self.base_user_items();
+        let tx = self.tx.clone();
+        let Some(picker) = self.multi_picker(Column::AssignedTo) else {
+            return;
+        };
+        let text = picker.query.text.trim().to_owned();
+        if text.chars().count() < MIN_USER_SEARCH {
+            picker.set_items(base);
+            picker.hint = Some(user_search_hint());
+            return;
+        }
+        picker.loading = true;
+        picker.hint = None;
+        tokio::spawn(async move {
+            tokio::time::sleep(USER_SEARCH_DELAY).await;
+            Self::send(&tx, Message::UserSearchDue { generation, text });
+        });
+    }
+
+    fn search_users(&self, generation: u64, text: String) {
+        if generation != self.user_search_generation {
+            return;
+        }
+        let client = self.client.clone();
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let result = client.search_users(&text).await;
+            Self::send(&tx, Message::UsersLoaded { generation, result });
+        });
+    }
+
+    fn users_loaded(&mut self, generation: u64, result: anyhow::Result<Vec<Choice>>) {
+        if generation != self.user_search_generation {
+            return;
+        }
+        let mut items = self.base_user_items();
+        let Some(picker) = self.multi_picker(Column::AssignedTo) else {
+            return;
+        };
+        match result {
+            Ok(users) => {
+                items.extend(users.iter().map(|user| Item::new(&user.sys_id, &user.name)));
+                let none = users.is_empty();
+                picker.set_items(items);
+                if none {
+                    picker.hint = Some("no matching active users".to_owned());
+                }
+            }
+            Err(error) => {
+                picker.loading = false;
+                picker.hint = Some(format!("user search failed: {error:#}"));
+            }
+        }
+    }
+
+    // ----- actions -----
+
+    fn start_action(&mut self, action: Action) {
+        if let Some(running) = &self.action {
+            self.warn(format!("wait until “{running}” has finished"));
+            return;
+        }
+        let kind = self.current_kind();
+        let Some(number) = self.list().selected().map(|row| row.number.clone()) else {
+            self.warn("select a ticket first");
+            return;
+        };
+        if action == Action::AssignToMe && self.me.is_none() {
+            self.warn("could not determine your user id");
+            return;
+        }
+        let label = match action {
+            Action::WorkNote => "work note",
+            Action::Reply => "reply",
+            Action::Resolve => "resolve",
+            Action::Categorize => "categorize",
+            Action::AssignedTo => "assign",
+            Action::AssignToMe => "assign to me",
+            Action::AssignmentGroup => "assignment group",
+        };
+        self.action = Some(format!("{label} {number}"));
+        self.status = None;
+        let client = self.client.clone();
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let mut ui = Bridge::new(tx.clone());
+            let client = &*client;
+            let result = match action {
+                Action::WorkNote => {
+                    actions::add_journal(
+                        client,
+                        kind,
+                        &number,
+                        JournalKind::WorkNote,
+                        None,
+                        &mut ui,
+                    )
+                    .await
+                }
+                Action::Reply => {
+                    actions::add_journal(client, kind, &number, JournalKind::Comment, None, &mut ui)
+                        .await
+                }
+                Action::Resolve => {
+                    actions::resolve(client, kind, &number, None, None, &mut ui).await
+                }
+                Action::Categorize => {
+                    actions::categorize(client, kind, &number, None, &mut ui).await
+                }
+                Action::AssignedTo => {
+                    actions::assigned_to(client, kind, &number, false, &mut ui).await
+                }
+                Action::AssignToMe => {
+                    actions::assigned_to(client, kind, &number, true, &mut ui).await
+                }
+                Action::AssignmentGroup => {
+                    actions::assignment_group(client, kind, &number, None, &mut ui).await
+                }
+            };
+            Self::send(
+                &tx,
+                Message::ActionDone {
+                    kind,
+                    number,
+                    result,
+                    notes: ui.notes,
+                },
+            );
+        });
+    }
+
+    fn action_done(
+        &mut self,
+        kind: TicketKind,
+        number: String,
+        result: anyhow::Result<()>,
+        mut notes: Vec<Note>,
+    ) {
+        let action = self.action.take().unwrap_or_default();
+        if let Err(error) = &result {
+            notes.push(Note::Warning(format!("{error:#}")));
+        }
+        let problem = notes.iter().any(|note| matches!(note, Note::Warning(_)));
+        if problem {
+            self.modal = Some(Modal::Message {
+                title: if result.is_err() {
+                    format!("{action} failed")
+                } else {
+                    action
+                },
+                notes,
+                scroll: 0,
+            });
+        } else {
+            self.status = notes.pop();
+        }
+        let shown = self
+            .detail
+            .as_ref()
+            .is_some_and(|detail| detail.kind == kind && detail.number == number);
+        if shown {
+            self.reload_detail();
+        }
+    }
+
+    fn prompt(&mut self, prompt: Prompt) {
+        match prompt {
+            Prompt::Pick {
+                prompt,
+                labels,
+                default,
+                reply,
+            } => {
+                self.modal = Some(Modal::Pick {
+                    picker: Picker::single(prompt, labels, default),
+                    reply,
+                });
+            }
+            Prompt::Confirm {
+                preview,
+                prompt,
+                reply,
+            } => {
+                self.modal = Some(Modal::Confirm {
+                    preview,
+                    prompt,
+                    scroll: 0,
+                    reply,
+                });
+            }
+            Prompt::Compose {
+                initial,
+                help,
+                reply,
+            } => {
+                self.compose = Some(Compose {
+                    initial,
+                    help,
+                    reply,
+                });
+            }
+        }
+    }
+
+    // ----- events -----
+
+    pub fn handle(&mut self, message: Message) {
+        match message {
+            Message::Input(Event::Key(key)) if key.kind != KeyEventKind::Release => {
+                self.key(key);
+            }
+            Message::Input(_) => {}
+            Message::ListLoaded {
+                kind,
+                generation,
+                offset,
+                result,
+            } => self.list_loaded(kind, generation, offset, result),
+            Message::DetailDue { generation } => {
+                if generation == self.detail_generation {
+                    self.load_detail(generation);
+                }
+            }
+            Message::DetailLoaded { generation, result } => self.detail_loaded(generation, result),
+            Message::StatesLoaded { kind, result } => self.states_loaded(kind, result),
+            Message::GroupsLoaded(result) => self.groups_loaded(result),
+            Message::UserSearchDue { generation, text } => self.search_users(generation, text),
+            Message::UsersLoaded { generation, result } => self.users_loaded(generation, result),
+            Message::ImageFetched { generation, result } => {
+                if let Some(Modal::Images(viewer)) = &mut self.modal
+                    && viewer.generation == generation
+                {
+                    match result {
+                        Ok(image) => viewer.image = Some(image),
+                        Err(error) => viewer.error = Some(format!("{error:#}")),
+                    }
+                }
+            }
+            Message::ImageEncoded {
+                generation,
+                area,
+                result,
+            } => {
+                if let Some(Modal::Images(viewer)) = &mut self.modal
+                    && viewer.generation == generation
+                {
+                    viewer.encoding = None;
+                    match result {
+                        Ok(protocol) => {
+                            viewer.protocol = Some((area, protocol));
+                            self.clear = true;
+                        }
+                        Err(error) => viewer.error = Some(format!("{error:#}")),
+                    }
+                }
+            }
+            Message::ImageOpened(result) => match result {
+                Ok(path) => self.info(format!("opened {}", path.display())),
+                Err(error) => self.warn(format!("could not open the image: {error:#}")),
+            },
+            Message::Prompt(prompt) => self.prompt(prompt),
+            Message::ActionDone {
+                kind,
+                number,
+                result,
+                notes,
+            } => self.action_done(kind, number, result, notes),
+        }
+    }
+
+    fn key(&mut self, key: KeyEvent) {
+        if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            self.quit = true;
+            return;
+        }
+        if let Some(modal) = self.modal.take() {
+            self.modal_key(modal, key);
+            return;
+        }
+        match key.code {
+            KeyCode::Char('q') => self.quit = true,
+            KeyCode::Char('?') => self.modal = Some(Modal::Help),
+            KeyCode::Tab | KeyCode::Char('l') | KeyCode::Right => self.focus_next(),
+            KeyCode::BackTab | KeyCode::Char('h') | KeyCode::Left => self.focus_previous(),
+            KeyCode::Enter => match self.focus {
+                Focus::Kinds => self.focus = Focus::List,
+                Focus::List => self.focus = Focus::Detail,
+                Focus::Detail => {}
+            },
+            KeyCode::Down | KeyCode::Char('j') => self.navigate(1),
+            KeyCode::Up | KeyCode::Char('k') => self.navigate(-1),
+            KeyCode::PageDown => self.navigate(self.page() as isize),
+            KeyCode::PageUp => self.navigate(-(self.page() as isize)),
+            KeyCode::Home => self.navigate(isize::MIN / 2),
+            KeyCode::End => self.navigate(isize::MAX / 2),
+            KeyCode::Char('r') => {
+                self.reload();
+                self.info(format!("reloading {}", self.current_kind().plural()));
+            }
+            KeyCode::Char('f') => {
+                self.modal = Some(Modal::Filter(Box::new(FilterDialog::new(
+                    &self.list().query,
+                ))));
+            }
+            KeyCode::Char('s') => self.open_sort(),
+            KeyCode::Char('/') => {
+                let current = self.list().query.search.clone().unwrap_or_default();
+                self.modal = Some(Modal::Search(TextInput::new(&current)));
+            }
+            KeyCode::Char('i') => self.open_viewer(),
+            KeyCode::Char('o') => self.choose_image_to_open(),
+            KeyCode::Char('w') => self.start_action(Action::WorkNote),
+            KeyCode::Char('R') => self.start_action(Action::Reply),
+            KeyCode::Char('x') => self.start_action(Action::Resolve),
+            KeyCode::Char('c') => self.start_action(Action::Categorize),
+            KeyCode::Char('a') => self.start_action(Action::AssignedTo),
+            KeyCode::Char('A') => self.start_action(Action::AssignToMe),
+            KeyCode::Char('g') => self.start_action(Action::AssignmentGroup),
+            _ => {}
+        }
+    }
+
+    fn page(&self) -> usize {
+        match self.focus {
+            Focus::Detail => self.detail_height.max(1),
+            _ => self.list_height.max(1),
+        }
+    }
+
+    fn focus_next(&mut self) {
+        self.focus = match self.focus {
+            Focus::Kinds => Focus::List,
+            Focus::List | Focus::Detail => Focus::Detail,
+        };
+    }
+
+    fn focus_previous(&mut self) {
+        self.focus = match self.focus {
+            Focus::Kinds | Focus::List => Focus::Kinds,
+            Focus::Detail => Focus::List,
+        };
+    }
+
+    fn navigate(&mut self, delta: isize) {
+        match self.focus {
+            Focus::Kinds => {
+                let target = self.kind.saturating_add_signed(delta).min(KINDS.len() - 1);
+                self.switch_kind(target);
+            }
+            Focus::List => self.move_rows(delta),
+            Focus::Detail => self.scroll_detail(delta),
+        }
+    }
+
+    fn open_sort(&mut self) {
+        let sort = self.list().query.sort;
+        let labels = Column::ALL
+            .iter()
+            .map(|column| {
+                if *column == sort.column {
+                    let arrow = if sort.descending { "▼" } else { "▲" };
+                    format!("{} {arrow} (Enter toggles direction)", column.label())
+                } else {
+                    column.label().to_owned()
+                }
+            })
+            .collect();
+        let current = Column::ALL
+            .iter()
+            .position(|column| *column == sort.column)
+            .unwrap_or(0);
+        self.modal = Some(Modal::Sort(Picker::single("Sort by", labels, current)));
+    }
+
+    fn apply_query(&mut self, query: ListQuery) {
+        if self.lists[self.kind].query != query {
+            self.lists[self.kind].query = query;
+            self.reload();
+        }
+    }
+
+    /// Handles a key for the open modal; the modal is put back unless it was closed.
+    fn modal_key(&mut self, modal: Modal, key: KeyEvent) {
+        self.modal = match modal {
+            Modal::Help => match key.code {
+                KeyCode::Esc | KeyCode::Char('q' | '?') | KeyCode::Enter => None,
+                _ => Some(Modal::Help),
+            },
+            Modal::Message {
+                title,
+                notes,
+                mut scroll,
+            } => match key.code {
+                KeyCode::Esc | KeyCode::Char('q') | KeyCode::Enter => None,
+                code => {
+                    scroll = scroll_by(scroll, code);
+                    Some(Modal::Message {
+                        title,
+                        notes,
+                        scroll,
+                    })
+                }
+            },
+            Modal::Search(mut input) => match key.code {
+                KeyCode::Esc => None,
+                KeyCode::Enter => {
+                    let text = input.text.trim();
+                    let mut query = self.list().query.clone();
+                    query.search = (!text.is_empty()).then(|| text.to_owned());
+                    if let Err(error) = query.encode() {
+                        self.warn(format!("{error:#}"));
+                        Some(Modal::Search(input))
+                    } else {
+                        self.apply_query(query);
+                        None
+                    }
+                }
+                _ => {
+                    input.handle(key);
+                    Some(Modal::Search(input))
+                }
+            },
+            Modal::Sort(mut picker) => match picker.handle(key) {
+                PickerOutcome::Accept(Some(index)) => {
+                    let column = Column::ALL[index];
+                    let mut query = self.list().query.clone();
+                    query.sort = if query.sort.column == column {
+                        Sort {
+                            column,
+                            descending: !query.sort.descending,
+                        }
+                    } else {
+                        Sort {
+                            column,
+                            descending: false,
+                        }
+                    };
+                    self.apply_query(query);
+                    None
+                }
+                PickerOutcome::Accept(None) | PickerOutcome::Cancel => None,
+                _ => Some(Modal::Sort(picker)),
+            },
+            Modal::Filter(mut dialog) => match dialog.handle(key) {
+                FilterOutcome::Cancel => None,
+                FilterOutcome::Apply(_) => {
+                    let query = dialog.query();
+                    match query.encode() {
+                        Ok(_) => {
+                            self.apply_query(query);
+                            None
+                        }
+                        Err(error) => {
+                            self.warn(format!("{error:#}"));
+                            Some(Modal::Filter(dialog))
+                        }
+                    }
+                }
+                FilterOutcome::OpenMulti(column) => {
+                    self.modal = Some(Modal::Filter(dialog));
+                    self.open_multi(column);
+                    return;
+                }
+                FilterOutcome::MultiQueryChanged(Column::AssignedTo) => {
+                    self.modal = Some(Modal::Filter(dialog));
+                    self.user_query_changed();
+                    return;
+                }
+                FilterOutcome::MultiQueryChanged(_) | FilterOutcome::None => {
+                    Some(Modal::Filter(dialog))
+                }
+            },
+            Modal::Pick { mut picker, reply } => match picker.handle(key) {
+                PickerOutcome::Accept(Some(index)) => {
+                    let _ = reply.send(Some(index));
+                    None
+                }
+                PickerOutcome::Cancel => {
+                    let _ = reply.send(None);
+                    None
+                }
+                _ => Some(Modal::Pick { picker, reply }),
+            },
+            Modal::Confirm {
+                preview,
+                prompt,
+                mut scroll,
+                reply,
+            } => match key.code {
+                KeyCode::Char('y' | 'Y') => {
+                    let _ = reply.send(true);
+                    None
+                }
+                KeyCode::Char('n' | 'N' | 'q') | KeyCode::Esc => {
+                    let _ = reply.send(false);
+                    None
+                }
+                code => {
+                    scroll = scroll_by(scroll, code);
+                    Some(Modal::Confirm {
+                        preview,
+                        prompt,
+                        scroll,
+                        reply,
+                    })
+                }
+            },
+            Modal::Images(viewer) => match key.code {
+                KeyCode::Esc | KeyCode::Char('q' | 'i') => {
+                    self.clear = true;
+                    None
+                }
+                KeyCode::Char('o') | KeyCode::Enter => {
+                    let index = viewer.index;
+                    self.modal = Some(Modal::Images(viewer));
+                    self.open_image(index);
+                    return;
+                }
+                KeyCode::Right | KeyCode::Char('l' | 'n' | ' ') if viewer.count > 1 => {
+                    let next = (viewer.index + 1) % viewer.count;
+                    self.modal = Some(Modal::Images(viewer));
+                    self.show_image(next);
+                    return;
+                }
+                KeyCode::Left | KeyCode::Char('h' | 'p') if viewer.count > 1 => {
+                    let previous = (viewer.index + viewer.count - 1) % viewer.count;
+                    self.modal = Some(Modal::Images(viewer));
+                    self.show_image(previous);
+                    return;
+                }
+                _ => Some(Modal::Images(viewer)),
+            },
+            Modal::OpenImage(mut picker) => match picker.handle(key) {
+                PickerOutcome::Accept(Some(index)) => {
+                    self.open_image(index);
+                    None
+                }
+                PickerOutcome::Accept(None) | PickerOutcome::Cancel => None,
+                _ => Some(Modal::OpenImage(picker)),
+            },
+        };
+    }
+}
+
+fn user_search_hint() -> String {
+    format!("type at least {MIN_USER_SEARCH} characters to search active users")
+}
+
+fn scroll_by(scroll: usize, code: KeyCode) -> usize {
+    match code {
+        KeyCode::Down | KeyCode::Char('j') => scroll + 1,
+        KeyCode::Up | KeyCode::Char('k') => scroll.saturating_sub(1),
+        KeyCode::PageDown => scroll + 10,
+        KeyCode::PageUp => scroll.saturating_sub(10),
+        _ => scroll,
+    }
+}
+
+async fn fetch_detail(
+    client: &ServiceNowClient,
+    kind: TicketKind,
+    number: &str,
+) -> anyhow::Result<Detail> {
+    let ticket = client.ticket(kind, number).await?;
+    let mut activity_warnings = Vec::new();
+    let mut image_warnings = Vec::new();
+    let mut warn_activity = |text| activity_warnings.push(text);
+    let mut warn_images = |text| image_warnings.push(text);
+    let (activity, images) = tokio::join!(
+        load_activity(client, kind, &ticket, &mut warn_activity),
+        load_images(client, kind, &ticket, &mut warn_images),
+    );
+    activity_warnings.extend(image_warnings);
+    Ok(Detail {
+        kind,
+        ticket,
+        activity,
+        images,
+        warnings: activity_warnings,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use mockito::{Matcher, Server};
+    use tokio::sync::mpsc::{self, UnboundedReceiver};
+
+    use super::*;
+    use crate::credentials::LoginProfile;
+
+    fn key(code: KeyCode) -> Message {
+        Message::Input(Event::Key(KeyEvent::new(code, KeyModifiers::NONE)))
+    }
+
+    fn rows(from: usize, count: usize) -> String {
+        let rows: Vec<String> = (from..from + count)
+            .map(|n| format!(r#"{{"number":"INC{n:07}","short_description":"Row {n}"}}"#))
+            .collect();
+        format!(r#"{{"result":[{}]}}"#, rows.join(","))
+    }
+
+    fn app(server: &Server) -> (App, UnboundedReceiver<Message>) {
+        let profile = LoginProfile::new(server.url(), "token".into(), "activity".into());
+        let client = Arc::new(ServiceNowClient::new(&profile).unwrap());
+        let user: CurrentUser =
+            serde_json::from_str(r#"{"user_sys_id":"0123456789abcdef0123456789abcdef"}"#).unwrap();
+        let (tx, rx) = mpsc::unbounded_channel();
+        (App::new(client, tx, &user, None), rx)
+    }
+
+    /// Handles messages until `done` holds.
+    async fn pump(app: &mut App, rx: &mut UnboundedReceiver<Message>, done: impl Fn(&App) -> bool) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !done(app) {
+                let message = rx.recv().await.expect("channel open");
+                app.handle(message);
+            }
+        })
+        .await
+        .expect("condition reached in time");
+    }
+
+    fn page(server: &mut Server, query: &str, offset: &str, body: String) -> mockito::Mock {
+        server
+            .mock("GET", "/api/now/table/incident")
+            .match_query(Matcher::AllOf(vec![
+                Matcher::UrlEncoded("sysparm_query".into(), query.into()),
+                Matcher::UrlEncoded("sysparm_offset".into(), offset.into()),
+                Matcher::UrlEncoded("sysparm_limit".into(), "50".into()),
+            ]))
+            .with_body(body)
+    }
+
+    #[tokio::test]
+    async fn work_note_runs_through_editor_and_confirm_modal() {
+        const SYS_ID: &str = "0123456789abcdef0123456789abcdef";
+        let mut server = Server::new_async().await;
+        let _list = server
+            .mock("GET", "/api/now/table/incident")
+            .match_query(Matcher::UrlEncoded("sysparm_offset".into(), "0".into()))
+            .with_body(rows(0, 1))
+            .create_async()
+            .await;
+        let _ticket = server
+            .mock("GET", "/api/now/table/incident")
+            .match_query(Matcher::UrlEncoded(
+                "sysparm_query".into(),
+                "number=INC0000000".into(),
+            ))
+            .with_body(format!(
+                r#"{{"result":[{{"sys_id":"{SYS_ID}","number":"INC0000000"}}]}}"#
+            ))
+            .create_async()
+            .await;
+        let patch = server
+            .mock(
+                "PATCH",
+                format!("/api/now/table/incident/{SYS_ID}").as_str(),
+            )
+            .match_query(Matcher::Any)
+            .match_body(Matcher::Json(
+                serde_json::json!({ "work_notes": "Checked" }),
+            ))
+            .with_body(r#"{"result":{"number":"INC0000000"}}"#)
+            .create_async()
+            .await;
+        let (mut app, mut rx) = app(&server);
+        app.start();
+        pump(&mut app, &mut rx, |app| app.list().rows.len() == 1).await;
+
+        app.handle(key(KeyCode::Char('w')));
+        assert!(app.action.is_some());
+        pump(&mut app, &mut rx, |app| app.compose.is_some()).await;
+        let compose = app.take_compose().unwrap();
+        assert!(compose.help.iter().any(|line| line.contains("Work note")));
+        compose.reply.send(Ok(Some("Checked".into()))).unwrap();
+
+        pump(&mut app, &mut rx, |app| {
+            matches!(app.modal, Some(Modal::Confirm { .. }))
+        })
+        .await;
+        app.handle(key(KeyCode::Char('w')));
+        assert!(matches!(app.modal, Some(Modal::Confirm { .. })));
+        app.handle(key(KeyCode::Char('y')));
+        pump(&mut app, &mut rx, |app| app.action.is_none()).await;
+
+        assert_eq!(
+            app.status,
+            Some(Note::Info("Added work note to INC0000000.".into()))
+        );
+        patch.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn loads_next_page_near_the_end_and_reloads_on_sort() {
+        let mut server = Server::new_async().await;
+        let first = page(
+            &mut server,
+            "active=true^ORDERBYDESCnumber",
+            "0",
+            rows(0, 50),
+        )
+        .create_async()
+        .await;
+        let second = page(
+            &mut server,
+            "active=true^ORDERBYDESCnumber",
+            "50",
+            rows(50, 3),
+        )
+        .create_async()
+        .await;
+        let sorted = page(&mut server, "active=true^ORDERBYstate", "0", rows(0, 1))
+            .create_async()
+            .await;
+        let (mut app, mut rx) = app(&server);
+
+        app.start();
+        pump(&mut app, &mut rx, |app| app.list().rows.len() == 50).await;
+        assert_eq!(app.list().table.selected(), Some(0));
+        assert!(!app.list().exhausted);
+
+        app.handle(key(KeyCode::End));
+        pump(&mut app, &mut rx, |app| app.list().rows.len() == 53).await;
+        assert!(app.list().exhausted);
+        assert_eq!(app.list().rows[52].number, "INC0000052");
+
+        app.handle(key(KeyCode::Char('s')));
+        app.handle(key(KeyCode::Down));
+        app.handle(key(KeyCode::Down));
+        app.handle(key(KeyCode::Enter));
+        assert!(app.modal.is_none());
+        pump(&mut app, &mut rx, |app| {
+            !app.list().loading && app.list().rows.len() == 1
+        })
+        .await;
+
+        first.assert_async().await;
+        second.assert_async().await;
+        sorted.assert_async().await;
+    }
+
+    #[test]
+    fn prefetches_near_the_end_once() {
+        assert!(!needs_more(Some(10), 50, false, false));
+        assert!(needs_more(Some(45), 50, false, false));
+        assert!(needs_more(Some(49), 50, false, false));
+        assert!(!needs_more(Some(49), 50, true, false));
+        assert!(!needs_more(Some(49), 50, false, true));
+        assert!(!needs_more(None, 0, false, false));
+    }
+
+    #[test]
+    fn kind_labels_are_capitalized() {
+        assert_eq!(kind_label(TicketKind::Incident), "Incidents");
+        assert_eq!(kind_label(TicketKind::UniBeCase), "UniBe cases");
+    }
+}

@@ -1,0 +1,327 @@
+//! Filter dialog: the active toggle, a text filter per free-text column, and a
+//! multiselect per choice column. Changes only reach the list on apply.
+
+use crossterm::event::{KeyCode, KeyEvent};
+
+use super::picker::{Item, Picker, PickerOutcome, TextInput};
+use crate::query::{
+    Column, Filter, FilterKind, ListQuery, MultiFilter, Selection, TextFilter, TextOperator,
+};
+
+/// Picker value standing for "field is empty"; never sent to ServiceNow.
+pub const EMPTY_VALUE: &str = "\u{1}empty";
+pub const EMPTY_LABEL: &str = "(empty)";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Row {
+    Active,
+    Column(Column),
+    Apply,
+}
+
+/// What the dialog asks the app to do after a key press.
+#[derive(Debug, Eq, PartialEq)]
+pub enum FilterOutcome {
+    None,
+    /// Open the multiselect for this column (the app loads its options).
+    OpenMulti(Column),
+    /// The multiselect's search text changed.
+    MultiQueryChanged(Column),
+    Apply(ListQuery),
+    Cancel,
+}
+
+pub struct FilterDialog {
+    query: ListQuery,
+    pub cursor: usize,
+    /// Inline editor for the text filter under the cursor.
+    pub editing: Option<TextInput>,
+    /// Open multiselect and the column it edits.
+    pub multi: Option<(Column, Picker)>,
+}
+
+impl FilterDialog {
+    pub fn new(query: &ListQuery) -> Self {
+        Self {
+            query: query.clone(),
+            cursor: 0,
+            editing: None,
+            multi: None,
+        }
+    }
+
+    pub fn rows() -> Vec<Row> {
+        let mut rows = vec![Row::Active];
+        rows.extend(Column::filterable().map(Row::Column));
+        rows.push(Row::Apply);
+        rows
+    }
+
+    pub fn active_only(&self) -> bool {
+        self.query.active_only
+    }
+
+    pub fn filter(&self, column: Column) -> Option<&Filter> {
+        self.query.filters.get(&column)
+    }
+
+    /// Operator shown for a text row, even before a value is entered.
+    pub fn operator(&self, column: Column) -> TextOperator {
+        self.text_filter(column).operator
+    }
+
+    /// The multiselect's current choices as picker items, "(empty)" included.
+    pub fn selected_items(&self, column: Column) -> Vec<Item> {
+        let Some(Filter::Multi(filter)) = self.filter(column) else {
+            return Vec::new();
+        };
+        let mut items: Vec<Item> = filter
+            .values
+            .iter()
+            .map(|selection| Item::new(&selection.value, &selection.label))
+            .collect();
+        if filter.include_empty {
+            items.insert(0, Item::new(EMPTY_VALUE, EMPTY_LABEL));
+        }
+        items
+    }
+
+    fn current_row(&self) -> Row {
+        Self::rows()[self.cursor]
+    }
+
+    fn text_filter(&self, column: Column) -> TextFilter {
+        match self.filter(column) {
+            Some(Filter::Text(filter)) => filter.clone(),
+            _ => TextFilter::default(),
+        }
+    }
+
+    pub fn handle(&mut self, key: KeyEvent) -> FilterOutcome {
+        if let Some((column, picker)) = &mut self.multi {
+            let column = *column;
+            return match picker.handle(key) {
+                PickerOutcome::Accept(_) => {
+                    let (_, picker) = self.multi.take().expect("multiselect is open");
+                    self.set_multi(column, picker.into_selected());
+                    FilterOutcome::None
+                }
+                PickerOutcome::Cancel => {
+                    self.multi = None;
+                    FilterOutcome::None
+                }
+                PickerOutcome::QueryChanged => FilterOutcome::MultiQueryChanged(column),
+                PickerOutcome::None => FilterOutcome::None,
+            };
+        }
+        let row = self.current_row();
+        if let Some(input) = &mut self.editing {
+            let Row::Column(column) = row else {
+                self.editing = None;
+                return FilterOutcome::None;
+            };
+            match key.code {
+                KeyCode::Enter => {
+                    let value = input.text.trim().to_owned();
+                    let mut filter = self.text_filter(column);
+                    filter.value = value;
+                    self.editing = None;
+                    self.query.set_filter(column, Filter::Text(filter));
+                }
+                KeyCode::Esc => self.editing = None,
+                _ => {
+                    input.handle(key);
+                }
+            }
+            return FilterOutcome::None;
+        }
+
+        let rows = Self::rows();
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => FilterOutcome::Cancel,
+            KeyCode::Char('a') => FilterOutcome::Apply(self.query.clone()),
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.cursor = self.cursor.saturating_sub(1);
+                FilterOutcome::None
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.cursor = (self.cursor + 1).min(rows.len() - 1);
+                FilterOutcome::None
+            }
+            KeyCode::Backspace | KeyCode::Delete => {
+                match self.current_row() {
+                    Row::Column(column) => {
+                        self.query.filters.remove(&column);
+                    }
+                    Row::Active => self.query.active_only = false,
+                    Row::Apply => {}
+                }
+                FilterOutcome::None
+            }
+            KeyCode::Tab => {
+                if let Row::Column(column) = self.current_row()
+                    && column.filter_kind() == Some(FilterKind::Text)
+                {
+                    let mut filter = self.text_filter(column);
+                    filter.operator = filter.operator.next();
+                    // Keep the operator choice even while the value is still empty.
+                    self.query.filters.insert(column, Filter::Text(filter));
+                }
+                FilterOutcome::None
+            }
+            KeyCode::Char(' ') | KeyCode::Enter => match self.current_row() {
+                Row::Active => {
+                    self.query.active_only = !self.query.active_only;
+                    FilterOutcome::None
+                }
+                Row::Apply => FilterOutcome::Apply(self.query.clone()),
+                Row::Column(column) => match column.filter_kind() {
+                    Some(FilterKind::Text) => {
+                        self.editing = Some(TextInput::new(&self.text_filter(column).value));
+                        FilterOutcome::None
+                    }
+                    Some(FilterKind::Multi) => FilterOutcome::OpenMulti(column),
+                    None => FilterOutcome::None,
+                },
+            },
+            _ => FilterOutcome::None,
+        }
+    }
+
+    /// The query to apply; text filters without a value are dropped.
+    pub fn query(&self) -> ListQuery {
+        let mut query = self.query.clone();
+        query.filters.retain(|_, filter| !filter_is_empty(filter));
+        query
+    }
+
+    fn set_multi(&mut self, column: Column, selected: Vec<Item>) {
+        let include_empty = selected.iter().any(|item| item.value == EMPTY_VALUE);
+        let values = selected
+            .into_iter()
+            .filter(|item| item.value != EMPTY_VALUE)
+            .map(|item| Selection {
+                value: item.value,
+                label: item.label,
+            })
+            .collect();
+        self.query.set_filter(
+            column,
+            Filter::Multi(MultiFilter {
+                values,
+                include_empty,
+            }),
+        );
+    }
+}
+
+fn filter_is_empty(filter: &Filter) -> bool {
+    match filter {
+        Filter::Text(filter) => filter.value.trim().is_empty(),
+        Filter::Multi(filter) => filter.is_empty(),
+    }
+}
+
+/// One-line summary of a query for the list title.
+pub fn summary(query: &ListQuery) -> String {
+    let mut parts = Vec::new();
+    if query.active_only {
+        parts.push("active".to_owned());
+    }
+    for (column, filter) in &query.filters {
+        if filter_is_empty(filter) {
+            continue;
+        }
+        parts.push(format!(
+            "{}: {}",
+            column.label(),
+            filter.describe(EMPTY_LABEL)
+        ));
+    }
+    if let Some(search) = &query.search {
+        parts.push(format!("search \"{search}\""));
+    }
+    if parts.is_empty() {
+        "all".to_owned()
+    } else {
+        parts.join(" · ")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crossterm::event::KeyModifiers;
+
+    use super::*;
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn row_index(row: Row) -> usize {
+        FilterDialog::rows().iter().position(|r| *r == row).unwrap()
+    }
+
+    #[test]
+    fn edits_text_filter_with_operator_and_applies() {
+        let mut dialog = FilterDialog::new(&ListQuery::active());
+        dialog.cursor = row_index(Row::Column(Column::ShortDescription));
+        dialog.handle(key(KeyCode::Tab));
+        assert_eq!(
+            dialog.operator(Column::ShortDescription),
+            TextOperator::StartsWith
+        );
+        dialog.handle(key(KeyCode::Enter));
+        for c in "vpn".chars() {
+            dialog.handle(key(KeyCode::Char(c)));
+        }
+        dialog.handle(key(KeyCode::Enter));
+        assert!(dialog.editing.is_none());
+
+        dialog.cursor = row_index(Row::Active);
+        dialog.handle(key(KeyCode::Char(' ')));
+        let FilterOutcome::Apply(query) = dialog.handle(key(KeyCode::Char('a'))) else {
+            panic!("expected apply");
+        };
+        assert!(!query.active_only);
+        assert_eq!(
+            dialog.query().encode().unwrap(),
+            "short_descriptionSTARTSWITHvpn^ORDERBYDESCnumber"
+        );
+    }
+
+    #[test]
+    fn operator_without_value_is_not_applied() {
+        let mut dialog = FilterDialog::new(&ListQuery::default());
+        dialog.cursor = row_index(Row::Column(Column::Number));
+        dialog.handle(key(KeyCode::Tab));
+        assert!(dialog.query().filters.is_empty());
+    }
+
+    #[test]
+    fn multiselect_maps_empty_item_and_clears_with_backspace() {
+        let mut dialog = FilterDialog::new(&ListQuery::default());
+        dialog.cursor = row_index(Row::Column(Column::State));
+        assert_eq!(
+            dialog.handle(key(KeyCode::Enter)),
+            FilterOutcome::OpenMulti(Column::State)
+        );
+        let items = vec![Item::new(EMPTY_VALUE, EMPTY_LABEL), Item::new("1", "New")];
+        dialog.multi = Some((Column::State, Picker::multi("State", items, Vec::new())));
+        dialog.handle(key(KeyCode::Char(' ')));
+        dialog.handle(key(KeyCode::Down));
+        dialog.handle(key(KeyCode::Char(' ')));
+        dialog.handle(key(KeyCode::Enter));
+        assert!(dialog.multi.is_none());
+        assert_eq!(
+            dialog.query().encode().unwrap(),
+            "stateIN1^ORstateISEMPTY^ORDERBYDESCnumber"
+        );
+        assert_eq!(dialog.selected_items(Column::State).len(), 2);
+        assert_eq!(summary(&dialog.query()), "State: New, (empty)");
+
+        dialog.handle(key(KeyCode::Backspace));
+        assert!(dialog.query().filters.is_empty());
+        assert_eq!(dialog.handle(key(KeyCode::Esc)), FilterOutcome::Cancel);
+    }
+}

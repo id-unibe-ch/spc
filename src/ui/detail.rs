@@ -1,0 +1,56 @@
+//! Detail pane text: the CLI's metadata table and Markdown sections, rendered
+//! for the pane width and converted from ANSI to ratatui text.
+
+use ansi_to_tui::IntoText;
+use ratatui::style::{Modifier, Style};
+use ratatui::text::{Line, Span, Text};
+use termimad::MadSkin;
+
+use super::app::Detail;
+use crate::commands::ticket::{activity_section, description_section, image_label, metadata_table};
+
+pub fn render(content: &Detail, width: u16, graphics: bool) -> Text<'static> {
+    let width = width.max(20);
+    let mut text = Text::default();
+    text.lines.push(Line::from(Span::styled(
+        format!(
+            "{} · {}",
+            content.ticket.number, content.ticket.short_description
+        ),
+        Style::default().add_modifier(Modifier::BOLD),
+    )));
+    text.lines.push(Line::default());
+    text.extend(ansi(&metadata_table(
+        content.kind,
+        &content.ticket,
+        Some(width),
+    )));
+    text.lines.push(Line::default());
+
+    let mut markdown = description_section(&content.ticket, &content.images);
+    markdown.push('\n');
+    markdown.push_str(&activity_section(&content.activity));
+    if !content.images.is_empty() {
+        markdown.push_str("\n## Images\n\n");
+        for (index, image) in content.images.iter().enumerate() {
+            markdown.push_str(&format!("* {}\n", image_label(index + 1, image)));
+        }
+        markdown.push('\n');
+        markdown.push_str(if graphics {
+            "*Press `i` to view the images, `o` to open one in the browser.*\n"
+        } else {
+            "*Press `o` to open an image in the browser.*\n"
+        });
+    }
+    let rendered = MadSkin::default()
+        .text(&markdown, Some(usize::from(width)))
+        .to_string();
+    text.extend(ansi(&rendered));
+    text
+}
+
+fn ansi(rendered: &str) -> Text<'static> {
+    rendered
+        .into_text()
+        .unwrap_or_else(|_| Text::raw(rendered.to_owned()))
+}

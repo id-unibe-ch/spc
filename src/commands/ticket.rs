@@ -1,28 +1,22 @@
 use std::io::IsTerminal;
 
-use anyhow::{Context, bail};
+use anyhow::bail;
 use clap::{Args, Subcommand, ValueEnum};
 use comfy_table::{Attribute, Cell, ContentArrangement, Table, presets::UTF8_FULL_CONDENSED};
 use serde::Serialize;
 use termimad::MadSkin;
 
-use crate::activity::{ActivityEntry, activity_markdown, parse_journal};
-use crate::assignment::{
-    AssignmentForm, AssignmentUpdate, Choice, Target, assignee_update, default_work_note, find_me,
-    group_update, normalize_work_note, picker_items, required_picker_items, selected_target,
-    with_current,
-};
-use crate::categorization::{self, CategorizationUpdate};
+use crate::actions::{self, Interaction, load_activity, load_images};
+use crate::activity::{ActivityEntry, activity_markdown};
 use crate::client::ServiceNowClient;
 use crate::credentials::KeyringCredentialStore;
 use crate::description::description_markdown;
 use crate::editor;
 use crate::images::{
-    self, ImageRef, collect_images, description_markers, render_in_terminal, temp_file_name,
-    terminal_graphics_supported, write_temp_image,
+    self, ImageRef, description_markers, render_in_terminal, terminal_graphics_supported,
 };
-use crate::journal::{JournalEntry, JournalKind, quote};
-use crate::resolution::{Resolution, display};
+use crate::journal::JournalKind;
+use crate::query::ListQuery;
 use crate::ticket::{ListRequest, Reference, Ticket, TicketKind, TicketSummary, normalize_number};
 
 #[derive(Debug, Args)]
@@ -80,24 +74,51 @@ fn client() -> anyhow::Result<ServiceNowClient> {
     ServiceNowClient::new(&KeyringCredentialStore::load()?)
 }
 
-/// Collects description images and image attachments; attachment errors only produce a warning.
-async fn load_images(
-    client: &ServiceNowClient,
-    kind: TicketKind,
-    ticket: &Ticket,
-) -> Vec<ImageRef> {
-    let attachments = if ticket.sys_id.is_empty() {
-        Vec::new()
-    } else {
-        client
-            .image_attachments(kind, &ticket.sys_id)
-            .await
-            .unwrap_or_else(|error| {
-                eprintln!("warning: could not load attachments: {error:#}");
-                Vec::new()
-            })
-    };
-    collect_images(&ticket.u_description_html, client.base_url(), &attachments)
+fn print_warning(text: String) {
+    eprintln!("warning: {text}");
+}
+
+/// Asks through dialoguer prompts and `$EDITOR`, printing results to stdout.
+struct Terminal;
+
+impl Interaction for Terminal {
+    async fn pick(
+        &mut self,
+        prompt: &str,
+        labels: Vec<String>,
+        default: usize,
+    ) -> anyhow::Result<Option<usize>> {
+        Ok(dialoguer::FuzzySelect::new()
+            .with_prompt(format!("{prompt} (type to filter, Esc to cancel)"))
+            .items(&labels)
+            .default(default)
+            .interact_opt()?)
+    }
+
+    async fn compose(
+        &mut self,
+        initial: &str,
+        help: Vec<String>,
+    ) -> anyhow::Result<Option<String>> {
+        editor::edit(initial, &help)
+    }
+
+    async fn confirm(&mut self, preview: String, prompt: &str) -> anyhow::Result<bool> {
+        eprintln!("{preview}");
+        Ok(dialoguer::Confirm::new()
+            .with_prompt(prompt)
+            .default(false)
+            .interact_opt()?
+            .unwrap_or(false))
+    }
+
+    fn info(&mut self, text: String) {
+        println!("{text}");
+    }
+
+    fn warn(&mut self, text: String) {
+        print_warning(text);
+    }
 }
 
 #[derive(Serialize)]
@@ -106,31 +127,6 @@ struct TicketDetail<'a> {
     ticket: &'a Ticket,
     #[serde(skip_serializing_if = "Option::is_none")]
     activity: Option<&'a [ActivityEntry]>,
-}
-
-/// Loads the portal activity stream; falls back to the journal fields with a warning.
-async fn load_activity(
-    client: &ServiceNowClient,
-    kind: TicketKind,
-    ticket: &Ticket,
-) -> Vec<ActivityEntry> {
-    let fallback = || parse_journal(&ticket.comments_and_work_notes);
-    if ticket.sys_id.is_empty() {
-        return fallback();
-    }
-    match client.activity(kind, &ticket.sys_id).await {
-        Ok(Some(entries)) => entries,
-        Ok(None) => {
-            eprintln!("warning: activity stream not found; showing notes and comments only");
-            fallback()
-        }
-        Err(error) => {
-            eprintln!(
-                "warning: could not load activity stream ({error:#}); showing notes and comments only"
-            );
-            fallback()
-        }
-    }
 }
 
 #[derive(Debug, Args)]
@@ -149,7 +145,7 @@ pub struct ListArgs {
 impl ListArgs {
     pub async fn run(self, kind: TicketKind) -> anyhow::Result<()> {
         let request = ListRequest::new(self.limit, self.offset)?;
-        let tickets = client()?.list(kind, request).await?;
+        let tickets = client()?.list(kind, &ListQuery::default(), request).await?;
         let output = match self.format {
             OutputFormat::Json => serde_json::to_string_pretty(&tickets)?,
             OutputFormat::Text => format_list(kind, &tickets),
@@ -177,7 +173,7 @@ impl ShowArgs {
         let client = client()?;
         let ticket = client.ticket(kind, number).await?;
         let activity = if self.timeline {
-            Some(load_activity(&client, kind, &ticket).await)
+            Some(load_activity(&client, kind, &ticket, &mut print_warning).await)
         } else {
             None
         };
@@ -190,7 +186,7 @@ impl ShowArgs {
                 println!("{}", serde_json::to_string_pretty(&detail)?);
             }
             OutputFormat::Text => {
-                let images = load_images(&client, kind, &ticket).await;
+                let images = load_images(&client, kind, &ticket, &mut print_warning).await;
                 let styled = std::io::stdout().is_terminal();
                 println!("{}", format_metadata(kind, &ticket));
                 println!();
@@ -252,7 +248,7 @@ impl ImagesArgs {
         let number = normalize_number(kind, &self.number)?;
         let client = client()?;
         let ticket = client.ticket(kind, number).await?;
-        let images = load_images(&client, kind, &ticket).await;
+        let images = load_images(&client, kind, &ticket, &mut print_warning).await;
         if images.is_empty() {
             println!("No images found.");
             return Ok(());
@@ -291,13 +287,7 @@ impl ImagesArgs {
             }
         };
 
-        let image = &images[index];
-        let download = images::fetch(&client, image).await?;
-        let content_type = download.content_type.as_deref().unwrap_or_default();
-        let file_name = temp_file_name(&ticket.number, index + 1, &image.name, content_type);
-        let path = write_temp_image(&file_name, &download.bytes)?;
-        open::that_detached(&path)
-            .with_context(|| format!("failed to open {} in the browser", path.display()))?;
+        let path = actions::open_image(&client, &ticket.number, &images, index).await?;
         println!("Opened {}", path.display());
         Ok(())
     }
@@ -315,43 +305,14 @@ pub struct AssignmentGroupArgs {
 impl AssignmentGroupArgs {
     pub async fn run(self, kind: TicketKind) -> anyhow::Result<()> {
         require_terminal(interactive_terminal(), "choose an assignment group")?;
-        let (client, form) = load_assignment_form(kind, &self.number).await?;
-        ensure_editable(
-            &form.number,
-            form.assignment_group.readonly,
-            "assignment group",
-        )?;
-
-        let groups = client
-            .assignment_groups(&form.assignment_group.qualifier)
-            .await
-            .context("could not load assignment groups")?;
-        let Some(group) = pick("Assignment group", &groups, &form.assignment_group.value)? else {
-            return Ok(());
-        };
-        let valid_users = if group.sys_id.is_empty() || form.assigned_to.value.is_empty() {
-            None
-        } else {
-            Some(
-                client
-                    .assignable_users(&form.assigned_to.qualifier, &group.sys_id)
-                    .await
-                    .context("could not check the assignee against the new group")?,
-            )
-        };
-        let mut update = group_update(&form, group.clone(), valid_users.as_deref());
-        if update.assigned_to.is_some() {
-            ensure_editable(&form.number, form.assigned_to.readonly, "assignee")?;
-        }
-        if !update.is_empty() {
-            let help = editor_help(
-                &form.number,
-                "Work note (internal) explaining the assignment group change.",
-            );
-            let note = compose(self.work_note, &default_work_note(kind, &group), &help)?;
-            update.work_note = Some(normalize_work_note(&note.unwrap_or_default())?);
-        }
-        confirm_and_apply(&client, kind, &form, update).await
+        actions::assignment_group(
+            &client()?,
+            kind,
+            &self.number,
+            self.work_note,
+            &mut Terminal,
+        )
+        .await
     }
 }
 
@@ -367,40 +328,7 @@ pub struct AssignedToArgs {
 impl AssignedToArgs {
     pub async fn run(self, kind: TicketKind) -> anyhow::Result<()> {
         require_terminal(interactive_terminal(), "choose and confirm an assignee")?;
-        let (client, form) = load_assignment_form(kind, &self.number).await?;
-        ensure_editable(&form.number, form.assigned_to.readonly, "assignee")?;
-        if form.assignment_group.value.is_empty() {
-            bail!(
-                "{} has no assignment group; set one with `spc {} assignment-group {}`",
-                form.number,
-                kind.command(),
-                form.number
-            );
-        }
-
-        let users = client
-            .assignable_users(&form.assigned_to.qualifier, &form.assignment_group.value)
-            .await
-            .context("could not load assignable users")?;
-        let user = if self.me {
-            let me = client.current_user().await?;
-            let sys_id = me
-                .user_sys_id
-                .filter(|id| !id.is_empty())
-                .context("could not determine your user id")?;
-            Target::from_choice(find_me(
-                kind,
-                &users,
-                &sys_id,
-                form.assignment_group.display(),
-            )?)
-        } else {
-            match pick("Assigned to", &users, &form.assigned_to.value)? {
-                Some(user) => user,
-                None => return Ok(()),
-            }
-        };
-        confirm_and_apply(&client, kind, &form, assignee_update(&form, user)).await
+        actions::assigned_to(&client()?, kind, &self.number, self.me, &mut Terminal).await
     }
 }
 
@@ -419,121 +347,14 @@ impl CategorizeArgs {
             interactive_terminal(),
             "choose a service and service offering",
         )?;
-        let number = normalize_number(kind, &self.number)?;
-        let client = client()?;
-        let ticket = client.ticket(kind, number).await?;
-        let mut form = client.categorization_form(kind, &ticket.sys_id).await?;
-        if form.assignment.number.is_empty() {
-            form.assignment.number = ticket.number.clone();
-        }
-        let number = form.assignment.number.clone();
-        ensure_editable(&number, form.service.readonly, "service")?;
-        ensure_editable(&number, form.offering.readonly, "service offering")?;
-        ensure_editable(
-            &number,
-            form.assignment.assignment_group.readonly,
-            "assignment group",
-        )?;
-
-        let services = client
-            .business_services()
-            .await
-            .context("could not load services")?;
-        let services = with_current(services, &form.service);
-        let Some(service) = pick_required("Service", &services, &form.service.value)? else {
-            return Ok(());
-        };
-
-        let offerings = client
-            .service_offerings(&service.sys_id)
-            .await
-            .context("could not load service offerings")?;
-        let offerings = if service.sys_id == form.service.value {
-            with_current(offerings, &form.offering)
-        } else {
-            offerings
-        };
-        if offerings.is_empty() {
-            bail!(
-                "service {} has no operational service offerings",
-                service.label
-            );
-        }
-        let Some(offering) = pick_required("Service offering", &offerings, &form.offering.value)?
-        else {
-            return Ok(());
-        };
-
-        let group_field = &form.assignment.assignment_group;
-        let groups = client
-            .assignment_groups(&group_field.qualifier)
-            .await
-            .context("could not load assignment groups")?;
-        let groups = with_current(groups, group_field);
-        let Some(group) = pick_required("Assignment group", &groups, &group_field.value)? else {
-            return Ok(());
-        };
-        let valid_users =
-            if group.sys_id == group_field.value || form.assignment.assigned_to.value.is_empty() {
-                None
-            } else {
-                Some(
-                    client
-                        .assignable_users(&form.assignment.assigned_to.qualifier, &group.sys_id)
-                        .await
-                        .context("could not check the assignee against the new group")?,
-                )
-            };
-        let assignment = group_update(&form.assignment, group, valid_users.as_deref());
-        if assignment.assigned_to.is_some() {
-            ensure_editable(&number, form.assignment.assigned_to.readonly, "assignee")?;
-        }
-
-        let mut update = CategorizationUpdate::new(&form, service, offering, assignment);
-        if update.is_empty() {
-            println!("No change.");
-            return Ok(());
-        }
-        let help = editor_help(
-            &ticket_title(&ticket),
-            "Work note (internal) explaining the recategorization.",
-        );
-        let Some(note) = compose(
+        actions::categorize(
+            &client()?,
+            kind,
+            &self.number,
             self.work_note,
-            &update.default_work_note(kind, &form),
-            &help,
-        )?
-        else {
-            println!("Aborted: a work note is required.");
-            return Ok(());
-        };
-        update.assignment.work_note = Some(categorization::normalize_work_note(&note)?);
-
-        eprintln!("{number}:");
-        for line in update.describe(&form) {
-            eprintln!("  {line}");
-        }
-        if !confirm("Apply this change?")? {
-            println!("Cancelled.");
-            return Ok(());
-        }
-        let updated = client
-            .update_categorization(kind, &form.assignment.sys_id, &update)
-            .await?;
-        let number = if updated.number.is_empty() {
-            &number
-        } else {
-            &updated.number
-        };
-        println!("Updated {number}:");
-        println!("  Service: {}", display(&updated.business_service));
-        println!("  Service offering: {}", display(&updated.service_offering));
-        println!("  Assignment group: {}", updated.assignment_group.display());
-        println!("  Assigned to: {}", updated.assigned_to.display());
-        for difference in updated.differences(&update) {
-            eprintln!("warning: ServiceNow changed the requested value. {difference}");
-        }
-        Ok(())
+            &mut Terminal,
+        )
+        .await
     }
 }
 
@@ -574,37 +395,7 @@ async fn add_journal(
     message: Option<String>,
 ) -> anyhow::Result<()> {
     require_terminal(interactive_terminal(), "confirm the change")?;
-    let number = normalize_number(kind, number)?;
-    let client = client()?;
-    let ticket = client.ticket(kind, number).await?;
-    let purpose = match journal {
-        JournalKind::WorkNote => "Work note (internal, only visible to agents).",
-        JournalKind::Comment => "Additional comment: this text is SENT TO THE CUSTOMER.",
-    };
-    let help = editor_help(&ticket_title(&ticket), purpose);
-    let Some(text) = compose(message, "", &help)? else {
-        println!("Aborted: empty message.");
-        return Ok(());
-    };
-    let entry = JournalEntry::new(journal, &text)?;
-    eprintln!(
-        "{}",
-        format_preview(&ticket_title(&ticket), &[], journal.label(), &entry.text)
-    );
-    if !confirm(match journal {
-        JournalKind::WorkNote => "Add this work note?",
-        JournalKind::Comment => "Send this comment to the customer?",
-    })? {
-        println!("Cancelled.");
-        return Ok(());
-    }
-    client.add_journal(kind, &ticket.sys_id, &entry).await?;
-    let action = match journal {
-        JournalKind::WorkNote => "Added work note to",
-        JournalKind::Comment => "Sent comment on",
-    };
-    println!("{action} {}.", ticket.number);
-    Ok(())
+    actions::add_journal(&client()?, kind, number, journal, message, &mut Terminal).await
 }
 
 #[derive(Debug, Args)]
@@ -622,115 +413,16 @@ pub struct ResolveArgs {
 impl ResolveArgs {
     pub async fn run(self, kind: TicketKind) -> anyhow::Result<()> {
         require_terminal(interactive_terminal(), "confirm the resolution")?;
-        let number = normalize_number(kind, &self.number)?;
-        let client = client()?;
-        let ticket = client.ticket(kind, number).await?;
-        let mut form = client.resolution_form(kind, &ticket.sys_id).await?;
-        if form.number.is_empty() {
-            form.number = ticket.number.clone();
-        }
-        form.ensure_resolvable()?;
-
-        let code = match &self.code {
-            Some(code) => form.find_code(code)?.clone(),
-            None => {
-                let (labels, default) = form.code_picker();
-                let selection = dialoguer::FuzzySelect::new()
-                    .with_prompt("Resolution code (type to filter, Esc to cancel)")
-                    .items(&labels)
-                    .default(default)
-                    .interact_opt()?;
-                match selection.and_then(|index| form.code.choices.get(index)) {
-                    Some(code) => code.clone(),
-                    None => return Ok(()),
-                }
-            }
-        };
-
-        let title = ticket_title(&ticket);
-        let help = editor_help(
-            &title,
-            &format!("Resolution notes for resolution code \"{}\".", code.label()),
-        );
-        let Some(notes) = compose(self.message, "", &help)? else {
-            println!("Aborted: resolution notes are required.");
-            return Ok(());
-        };
-        let resolution = Resolution::new(code, &notes)?;
-        eprintln!(
-            "{}",
-            format_preview(
-                &title,
-                &resolution.describe(&form),
-                "Resolution notes",
-                &resolution.notes
-            )
-        );
-        if !confirm(&format!("Resolve this {}?", kind.noun()))? {
-            println!("Cancelled.");
-            return Ok(());
-        }
-        let resolved = client.resolve(kind, &form.sys_id, &resolution).await?;
-        let number = if resolved.number.is_empty() {
-            &form.number
-        } else {
-            &resolved.number
-        };
-        println!("Resolved {number}:");
-        println!("  State: {}", display(&resolved.state));
-        println!("  Resolution code: {}", display(&resolved.code));
-        Ok(())
+        actions::resolve(
+            &client()?,
+            kind,
+            &self.number,
+            self.code.as_deref(),
+            self.message,
+            &mut Terminal,
+        )
+        .await
     }
-}
-
-fn ticket_title(ticket: &Ticket) -> String {
-    if ticket.short_description.is_empty() {
-        ticket.number.clone()
-    } else {
-        format!("{} — {}", ticket.number, ticket.short_description)
-    }
-}
-
-/// `#` lines shown below the text in the editor.
-fn editor_help(title: &str, purpose: &str) -> Vec<String> {
-    vec![
-        title.to_owned(),
-        purpose.to_owned(),
-        String::new(),
-        "Lines starting with '#' are ignored; an empty message aborts.".to_owned(),
-        "You will see a preview and confirm before anything is sent.".to_owned(),
-    ]
-}
-
-/// Returns `--message` text, or opens the editor; `None` if the text is empty.
-fn compose(
-    message: Option<String>,
-    initial: &str,
-    help: &[String],
-) -> anyhow::Result<Option<String>> {
-    match message {
-        Some(message) => {
-            let message = message.trim();
-            Ok((!message.is_empty()).then(|| message.to_owned()))
-        }
-        None => editor::edit(initial, help),
-    }
-}
-
-fn format_preview(title: &str, fields: &[String], label: &str, text: &str) -> String {
-    let mut lines = vec![format!("{title}:")];
-    lines.extend(fields.iter().map(|field| format!("  {field}")));
-    lines.push(format!("  {label}:"));
-    lines.push(quote(text));
-    lines.join("\n")
-}
-
-fn confirm(prompt: &str) -> anyhow::Result<bool> {
-    Ok(dialoguer::Confirm::new()
-        .with_prompt(prompt)
-        .default(false)
-        .interact_opt()?
-        .unwrap_or(false))
 }
 
 fn interactive_terminal() -> bool {
@@ -744,98 +436,7 @@ fn require_terminal(interactive: bool, action: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn ensure_editable(number: &str, readonly: bool, field: &str) -> anyhow::Result<()> {
-    if readonly {
-        bail!("the {field} of {number} cannot be changed");
-    }
-    Ok(())
-}
-
-async fn load_assignment_form(
-    kind: TicketKind,
-    number: &str,
-) -> anyhow::Result<(ServiceNowClient, AssignmentForm)> {
-    let number = normalize_number(kind, number)?;
-    let client = client()?;
-    let ticket = client.ticket(kind, number).await?;
-    let mut form = client.assignment_form(kind, &ticket.sys_id).await?;
-    if form.number.is_empty() {
-        form.number = ticket.number;
-    }
-    Ok((client, form))
-}
-
-/// Opens a picker with "Unassigned" first; `None` means the user cancelled.
-fn pick(prompt: &str, choices: &[Choice], current: &str) -> anyhow::Result<Option<Target>> {
-    let (labels, default) = picker_items(choices, current);
-    let selection = dialoguer::FuzzySelect::new()
-        .with_prompt(format!("{prompt} (type to filter, Esc to cancel)"))
-        .items(&labels)
-        .default(default)
-        .interact_opt()?;
-    selection
-        .map(|index| selected_target(choices, index))
-        .transpose()
-}
-
-/// Opens a picker for a mandatory field (no "Unassigned"); `None` means the user cancelled.
-fn pick_required(
-    prompt: &str,
-    choices: &[Choice],
-    current: &str,
-) -> anyhow::Result<Option<Target>> {
-    if choices.is_empty() {
-        bail!("there is no {} to choose from", prompt.to_lowercase());
-    }
-    let (labels, default) = required_picker_items(choices, current);
-    let selection = dialoguer::FuzzySelect::new()
-        .with_prompt(format!("{prompt} (type to filter, Esc to cancel)"))
-        .items(&labels)
-        .default(default)
-        .interact_opt()?;
-    Ok(selection
-        .and_then(|index| choices.get(index))
-        .map(Target::from_choice))
-}
-
-async fn confirm_and_apply(
-    client: &ServiceNowClient,
-    kind: TicketKind,
-    form: &AssignmentForm,
-    update: AssignmentUpdate,
-) -> anyhow::Result<()> {
-    if update.is_empty() {
-        println!("No change.");
-        return Ok(());
-    }
-    eprintln!("{}:", form.number);
-    for line in update.describe(form) {
-        eprintln!("  {line}");
-    }
-    let confirmed = dialoguer::Confirm::new()
-        .with_prompt("Apply this change?")
-        .default(false)
-        .interact_opt()?
-        .unwrap_or(false);
-    if !confirmed {
-        println!("Cancelled.");
-        return Ok(());
-    }
-    let updated = client
-        .update_assignment(kind, &form.sys_id, &update)
-        .await?;
-    let number = if updated.number.is_empty() {
-        &form.number
-    } else {
-        &updated.number
-    };
-    println!("Updated {number}:");
-    println!("  Assignment group: {}", updated.assignment_group.display());
-    println!("  Assigned to: {}", updated.assigned_to.display());
-    Ok(())
-}
-
-fn image_label(number: usize, image: &ImageRef) -> String {
+pub fn image_label(number: usize, image: &ImageRef) -> String {
     format!("[{number}] {} ({})", image.name, image.source.label())
 }
 
@@ -899,8 +500,9 @@ pub fn format_list(kind: TicketKind, tickets: &[TicketSummary]) -> String {
     table.to_string()
 }
 
-pub fn format_metadata(kind: TicketKind, ticket: &Ticket) -> String {
-    let rows = [
+/// Labelled detail fields in display order (the caller is omitted for tables without one).
+fn metadata_rows(kind: TicketKind, ticket: &Ticket) -> Vec<(&'static str, String)> {
+    let mut rows = vec![
         ("Number", ticket.number.clone()),
         ("Short description", ticket.short_description.clone()),
         ("State", ticket.state.clone()),
@@ -923,12 +525,23 @@ pub fn format_metadata(kind: TicketKind, ticket: &Ticket) -> String {
         ("Service offering", reference(&ticket.service_offering, "-")),
         ("Business service", reference(&ticket.business_service, "-")),
     ];
+    if !kind.has_caller() {
+        rows.retain(|(label, _)| *label != "Caller");
+    }
+    rows
+}
 
+pub fn format_metadata(kind: TicketKind, ticket: &Ticket) -> String {
+    metadata_table(kind, ticket, None)
+}
+
+/// The metadata table, wrapped to `width` columns when given.
+pub fn metadata_table(kind: TicketKind, ticket: &Ticket, width: Option<u16>) -> String {
     let mut table = new_table();
-    for (label, value) in rows {
-        if label == "Caller" && !kind.has_caller() {
-            continue;
-        }
+    if let Some(width) = width {
+        table.set_width(width);
+    }
+    for (label, value) in metadata_rows(kind, ticket) {
         table.add_row([header(label), Cell::new(value)]);
     }
     table.to_string()
@@ -936,13 +549,18 @@ pub fn format_metadata(kind: TicketKind, ticket: &Ticket) -> String {
 
 /// Renders the description as styled Markdown on a terminal, or as raw Markdown otherwise.
 pub fn format_description(ticket: &Ticket, images: &[ImageRef], styled: bool) -> String {
+    render_markdown(&description_section(ticket, images), styled)
+}
+
+/// The description section as Markdown, with image markers numbered like the image list.
+pub fn description_section(ticket: &Ticket, images: &[ImageRef]) -> String {
     let markdown = description_markdown(
         &ticket.u_description_html,
         &ticket.description,
         &description_markers(images),
     )
     .unwrap_or_else(|| "*No description available.*".to_owned());
-    render_markdown(&format!("## Description\n\n{markdown}\n"), styled)
+    format!("## Description\n\n{markdown}\n")
 }
 
 fn text_or(value: &str, missing: &str) -> String {
@@ -955,10 +573,11 @@ fn text_or(value: &str, missing: &str) -> String {
 
 /// Renders the activity timeline as styled Markdown on a terminal, or as raw Markdown otherwise.
 pub fn format_activity(entries: &[ActivityEntry], styled: bool) -> String {
-    render_markdown(
-        &format!("## Activity\n\n{}", activity_markdown(entries)),
-        styled,
-    )
+    render_markdown(&activity_section(entries), styled)
+}
+
+pub fn activity_section(entries: &[ActivityEntry]) -> String {
+    format!("## Activity\n\n{}", activity_markdown(entries))
 }
 
 fn render_markdown(markdown: &str, styled: bool) -> String {
@@ -1037,7 +656,8 @@ mod tests {
     #[test]
     fn json_detail_includes_activity_only_when_requested() {
         let ticket = ticket();
-        let activity = parse_journal("10.12.2026 15:57:13 - Tech (Work notes)\nchecked\n");
+        let activity =
+            crate::activity::parse_journal("10.12.2026 15:57:13 - Tech (Work notes)\nchecked\n");
         let json = serde_json::to_value(TicketDetail {
             ticket: &ticket,
             activity: Some(&activity),
@@ -1060,7 +680,9 @@ mod tests {
 
     #[test]
     fn plain_activity_has_heading_and_no_ansi() {
-        let activity = parse_journal("10.12.2026 15:57:13 - Tech (Additional comments)\nHallo\n");
+        let activity = crate::activity::parse_journal(
+            "10.12.2026 15:57:13 - Tech (Additional comments)\nHallo\n",
+        );
 
         let output = format_activity(&activity, false);
 
@@ -1084,7 +706,7 @@ mod tests {
         ticket.u_description_html =
             r#"<p>See <img src="https://x.invalid/a.png" alt="Error dialog"></p>"#.into();
         let base = reqwest::Url::parse("https://x.invalid/").unwrap();
-        let images = collect_images(&ticket.u_description_html, &base, &[]);
+        let images = crate::images::collect_images(&ticket.u_description_html, &base, &[]);
 
         let description = format_description(&ticket, &images, false);
         let list = format_image_list(&images);
@@ -1109,37 +731,9 @@ mod tests {
     }
 
     #[test]
-    fn assignment_commands_require_terminal_and_editable_fields() {
+    fn assignment_commands_require_terminal() {
         assert!(require_terminal(true, "pick").is_ok());
         let error = require_terminal(false, "choose an assignee").unwrap_err();
         assert!(error.to_string().contains("interactive terminal"));
-        assert!(ensure_editable("INC001", false, "assignee").is_ok());
-        assert!(ensure_editable("INC001", true, "assignee").is_err());
-    }
-
-    #[test]
-    fn message_flag_skips_editor_and_empty_text_aborts() {
-        assert_eq!(
-            compose(Some("  Hello \n".into()), "", &[])
-                .unwrap()
-                .as_deref(),
-            Some("Hello")
-        );
-        assert_eq!(compose(Some(" \n".into()), "", &[]).unwrap(), None);
-    }
-
-    #[test]
-    fn preview_lists_fields_and_quotes_text() {
-        let preview = format_preview(
-            "INC001 — Broken",
-            &["Resolution code: Known Error".into()],
-            "Resolution notes",
-            "line 1\nline 2",
-        );
-
-        assert_eq!(
-            preview,
-            "INC001 — Broken:\n  Resolution code: Known Error\n  Resolution notes:\n    │ line 1\n    │ line 2"
-        );
     }
 }

@@ -1,0 +1,553 @@
+//! Drawing of the three panes, the status bar, and popups.
+
+use ansi_to_tui::IntoText;
+use ratatui::Frame;
+use ratatui::layout::{Constraint, Flex, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style, Stylize};
+use ratatui::text::{Line, Span, Text};
+use ratatui::widgets::{
+    Block, BorderType, Cell, Clear, List, ListItem, ListState, Paragraph, Row, Table, Wrap,
+};
+use ratatui_image::Image;
+
+use super::app::{App, Focus, ImageViewer, KINDS, Modal, kind_label};
+use super::bridge::Note;
+use super::detail;
+use super::filter::{self, EMPTY_LABEL, FilterDialog, Row as FilterRow};
+use super::picker::Picker;
+use crate::commands::ticket::image_label;
+use crate::images::ImageRef;
+use crate::query::{Column, Filter, FilterKind};
+use crate::ticket::Reference;
+
+pub fn image_title(index: usize, image: &ImageRef) -> String {
+    image_label(index + 1, image)
+}
+
+const KEY_HELP: &[(&str, &str)] = &[
+    ("Tab / l, Shift-Tab / h", "next / previous pane"),
+    ("j k ↑ ↓ PgUp PgDn Home End", "move or scroll"),
+    ("Enter", "open the selected pane item"),
+    ("r", "reload the list"),
+    ("f", "filter the list"),
+    ("s", "sort the list"),
+    ("/", "full-text search"),
+    ("w", "add a work note"),
+    ("R", "reply to the customer"),
+    ("x", "resolve"),
+    ("c", "categorize (service, offering, group)"),
+    ("g", "change the assignment group"),
+    ("a", "change the assignee"),
+    ("A", "assign to me"),
+    ("i", "view images"),
+    ("o", "open an image in the browser"),
+    ("?", "this help"),
+    ("q / Ctrl-C", "quit"),
+];
+
+fn pane(title: impl Into<Line<'static>>, focused: bool) -> Block<'static> {
+    let block = Block::bordered().title(title);
+    if focused {
+        block
+            .border_type(BorderType::Thick)
+            .border_style(Style::default().fg(Color::Cyan))
+    } else {
+        block.border_style(Style::default().fg(Color::DarkGray))
+    }
+}
+
+pub fn draw(frame: &mut Frame, app: &mut App) {
+    let [main, status] =
+        Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(frame.area());
+    let [kinds, list, detail] = Layout::horizontal([
+        Constraint::Length(16),
+        Constraint::Percentage(55),
+        Constraint::Fill(1),
+    ])
+    .areas(main);
+
+    draw_kinds(frame, app, kinds);
+    draw_list(frame, app, list);
+    draw_detail(frame, app, detail);
+    draw_status(frame, app, status);
+    draw_modal(frame, app);
+}
+
+fn draw_kinds(frame: &mut Frame, app: &App, area: Rect) {
+    let items: Vec<ListItem> = KINDS
+        .iter()
+        .map(|kind| ListItem::new(kind_label(*kind)))
+        .collect();
+    let mut state = ListState::default().with_selected(Some(app.kind));
+    let list = List::new(items)
+        .block(pane(" Types ", app.focus == Focus::Kinds))
+        .highlight_style(Style::default().add_modifier(Modifier::REVERSED));
+    frame.render_stateful_widget(list, area, &mut state);
+}
+
+fn reference(reference: &Option<Reference>) -> String {
+    reference
+        .as_ref()
+        .map(|reference| reference.display_value.clone())
+        .unwrap_or_default()
+}
+
+fn draw_list(frame: &mut Frame, app: &mut App, area: Rect) {
+    let focused = app.focus == Focus::List;
+    let kind = app.current_kind();
+    let list = &mut app.lists[app.kind];
+    let sort = list.query.sort;
+    let arrow = if sort.descending { "▼" } else { "▲" };
+    let title = format!(" {} · {} {arrow} ", kind_label(kind), sort.column.label());
+    let state = if list.loading {
+        "loading…".to_owned()
+    } else if list.exhausted {
+        format!("{} shown", list.rows.len())
+    } else {
+        format!("{}+ shown", list.rows.len())
+    };
+    let block = pane(title, focused).title_bottom(Line::from(format!(
+        " {} · {state} ",
+        filter::summary(&list.query)
+    )));
+    let inner = block.inner(area);
+    app.list_height = usize::from(inner.height.saturating_sub(1));
+
+    if let Some(error) = &list.error
+        && list.rows.is_empty()
+    {
+        let paragraph = Paragraph::new(error.clone().red()).wrap(Wrap { trim: false });
+        frame.render_widget(paragraph.block(block), area);
+        return;
+    }
+    if list.rows.is_empty() && !list.loading {
+        let message = format!("No {} match the filter.", kind.plural());
+        frame.render_widget(Paragraph::new(message).block(block), area);
+        return;
+    }
+
+    let header = Row::new(
+        Column::ALL
+            .iter()
+            .map(|column| Cell::from(column.label()).bold()),
+    );
+    let rows = list.rows.iter().map(|row| {
+        Row::new([
+            Cell::from(row.number.clone()),
+            Cell::from(row.short_description.clone()),
+            Cell::from(row.state.clone()),
+            Cell::from(row.priority.clone()),
+            Cell::from(reference(&row.assignment_group)),
+            Cell::from(reference(&row.assigned_to)),
+        ])
+    });
+    let widths = [
+        Constraint::Length(12),
+        Constraint::Fill(3),
+        Constraint::Length(11),
+        Constraint::Length(12),
+        Constraint::Fill(2),
+        Constraint::Fill(2),
+    ];
+    let highlight = if focused {
+        Style::default().add_modifier(Modifier::REVERSED)
+    } else {
+        Style::default().bg(Color::DarkGray)
+    };
+    let table = Table::new(rows, widths)
+        .header(header)
+        .block(block)
+        .column_spacing(1)
+        .row_highlight_style(highlight);
+    frame.render_stateful_widget(table, area, &mut list.table);
+}
+
+fn draw_detail(frame: &mut Frame, app: &mut App, area: Rect) {
+    let focused = app.focus == Focus::Detail;
+    let graphics = app.graphics();
+    let Some(view) = &mut app.detail else {
+        let block = pane(" Detail ", focused);
+        frame.render_widget(Paragraph::new("No ticket selected.").block(block), area);
+        return;
+    };
+    let suffix = if view.loading { " (loading…)" } else { "" };
+    let block = pane(format!(" {}{suffix} ", view.number), focused);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    app.detail_height = usize::from(inner.height);
+
+    if let Some(error) = &view.error {
+        let text = format!("Could not load {}: {error}", view.number);
+        frame.render_widget(Paragraph::new(text.red()).wrap(Wrap { trim: false }), inner);
+        return;
+    }
+    let Some(content) = &view.content else {
+        frame.render_widget(Paragraph::new("Loading…".dim()), inner);
+        return;
+    };
+    if view
+        .cache
+        .as_ref()
+        .is_none_or(|(width, _)| *width != inner.width)
+    {
+        view.cache = Some((inner.width, detail::render(content, inner.width, graphics)));
+    }
+    let (_, text) = view.cache.as_ref().expect("cache was filled");
+    let max = text.lines.len().saturating_sub(usize::from(inner.height));
+    view.scroll = view.scroll.min(max);
+    let visible: Vec<Line> = text
+        .lines
+        .iter()
+        .skip(view.scroll)
+        .take(usize::from(inner.height))
+        .cloned()
+        .collect();
+    frame.render_widget(Paragraph::new(visible), inner);
+}
+
+fn note_span(note: &Note) -> Span<'static> {
+    match note {
+        Note::Info(text) => Span::raw(text.clone()),
+        Note::Warning(text) => {
+            Span::styled(format!("⚠ {text}"), Style::default().fg(Color::Yellow))
+        }
+    }
+}
+
+fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
+    let hints = "? help · f filter · s sort · / search · r reload · q quit ";
+    let [left, right] = Layout::horizontal([
+        Constraint::Fill(1),
+        Constraint::Length(hints.chars().count() as u16),
+    ])
+    .areas(area);
+    let status = if let Some(action) = &app.action {
+        Line::from(Span::styled(
+            format!(" ⏳ {action}…"),
+            Style::default().fg(Color::Cyan),
+        ))
+    } else if let Some(note) = &app.status {
+        Line::from(vec![Span::raw(" "), note_span(note)])
+    } else {
+        Line::default()
+    };
+    frame.render_widget(Paragraph::new(status), left);
+    frame.render_widget(Paragraph::new(hints.dim()), right);
+}
+
+/// A centered popup area of at most `width` × `height` cells.
+fn popup(area: Rect, width: u16, height: u16) -> Rect {
+    let [area] = Layout::horizontal([Constraint::Length(width.min(area.width))])
+        .flex(Flex::Center)
+        .areas(area);
+    let [area] = Layout::vertical([Constraint::Length(height.min(area.height))])
+        .flex(Flex::Center)
+        .areas(area);
+    area
+}
+
+fn draw_modal(frame: &mut Frame, app: &mut App) {
+    let area = frame.area();
+    let Some(modal) = &mut app.modal else {
+        return;
+    };
+    match modal {
+        Modal::Help => {
+            let lines: Vec<Line> = KEY_HELP
+                .iter()
+                .map(|(keys, action)| {
+                    Line::from(vec![
+                        Span::styled(format!("{keys:<28}"), Style::default().bold()),
+                        Span::raw(*action),
+                    ])
+                })
+                .collect();
+            let rect = popup(area, 70, lines.len() as u16 + 2);
+            frame.render_widget(Clear, rect);
+            frame.render_widget(
+                Paragraph::new(lines).block(Block::bordered().title(" Keys ")),
+                rect,
+            );
+        }
+        Modal::Search(input) => {
+            let rect = popup(area, 70, 4);
+            frame.render_widget(Clear, rect);
+            let lines = vec![
+                Line::from(format!("{}█", input.text)),
+                Line::from("Enter search · empty clears · Esc cancel".dim()),
+            ];
+            frame.render_widget(
+                Paragraph::new(lines).block(Block::bordered().title(" Full-text search ")),
+                rect,
+            );
+        }
+        Modal::Sort(picker) | Modal::OpenImage(picker) | Modal::Pick { picker, .. } => {
+            draw_picker(frame, picker, area);
+        }
+        Modal::Filter(dialog) => draw_filter(frame, dialog, area),
+        Modal::Confirm {
+            preview,
+            prompt,
+            scroll,
+            ..
+        } => {
+            let rect = popup(area, 100, area.height.saturating_sub(4));
+            frame.render_widget(Clear, rect);
+            let block = Block::bordered()
+                .title(" Confirm ")
+                .title_bottom(Line::from(format!(" {prompt} [y/N] ")).bold());
+            let text = preview
+                .as_str()
+                .into_text()
+                .unwrap_or_else(|_| Text::raw(preview.clone()));
+            let paragraph = Paragraph::new(text)
+                .wrap(Wrap { trim: false })
+                .scroll((*scroll as u16, 0))
+                .block(block);
+            frame.render_widget(paragraph, rect);
+        }
+        Modal::Message {
+            title,
+            notes,
+            scroll,
+        } => {
+            let lines: Vec<Line> = notes
+                .iter()
+                .map(|note| Line::from(note_span(note)))
+                .collect();
+            let rect = popup(area, 90, lines.len() as u16 * 2 + 4);
+            frame.render_widget(Clear, rect);
+            let block = Block::bordered()
+                .title(format!(" {title} "))
+                .title_bottom(" Enter/Esc close ");
+            frame.render_widget(
+                Paragraph::new(lines)
+                    .wrap(Wrap { trim: false })
+                    .scroll((*scroll as u16, 0))
+                    .block(block),
+                rect,
+            );
+        }
+        Modal::Images(viewer) => draw_viewer(frame, viewer, area),
+    }
+}
+
+fn draw_viewer(frame: &mut Frame, viewer: &mut ImageViewer, area: Rect) {
+    let rect = popup(
+        area,
+        area.width.saturating_sub(4),
+        area.height.saturating_sub(2),
+    );
+    frame.render_widget(Clear, rect);
+    let position = format!(" {}/{} ", viewer.index + 1, viewer.count);
+    let block = Block::bordered()
+        .title(format!(" {} ", viewer.name))
+        .title(Line::from(position).right_aligned())
+        .title_bottom(" ←/→ previous/next · o open in browser · Esc close ");
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
+    viewer.area = Some(inner);
+    if let Some(error) = &viewer.error {
+        frame.render_widget(
+            Paragraph::new(error.clone().red()).wrap(Wrap { trim: false }),
+            inner,
+        );
+        return;
+    }
+    match &viewer.protocol {
+        Some((rendered, protocol)) if *rendered == inner => {
+            frame.render_widget(Image::new(protocol), inner);
+        }
+        _ => frame.render_widget(Paragraph::new("Loading image…".dim()), inner),
+    }
+}
+
+fn draw_picker(frame: &mut Frame, picker: &Picker, area: Rect) {
+    let rows = picker.rows();
+    let height = (rows.len() as u16 + 5).clamp(8, area.height.saturating_sub(4).max(8));
+    let rect = popup(area, 80, height);
+    frame.render_widget(Clear, rect);
+    let hint = if picker.is_multi() {
+        " Space/Tab toggle · Enter done · Esc cancel "
+    } else {
+        " Enter select · Esc cancel "
+    };
+    let block = Block::bordered()
+        .title(format!(" {} ", picker.title))
+        .title_bottom(hint);
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
+    let [query, list] = Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(inner);
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled("› ", Style::default().fg(Color::Cyan)),
+            Span::raw(format!("{}█", picker.query.text)),
+        ])),
+        query,
+    );
+    if picker.loading {
+        frame.render_widget(Paragraph::new("Loading…".dim()), list);
+        return;
+    }
+    let mut items: Vec<ListItem> = rows
+        .iter()
+        .map(|(item, checked)| {
+            if picker.is_multi() {
+                let mark = if *checked { "[x] " } else { "[ ] " };
+                ListItem::new(format!("{mark}{}", item.label))
+            } else {
+                ListItem::new(item.label.clone())
+            }
+        })
+        .collect();
+    if items.is_empty() {
+        items.push(ListItem::new("No matches.".dim()));
+    }
+    let [list, hint] = Layout::vertical([
+        Constraint::Fill(1),
+        Constraint::Length(u16::from(picker.hint.is_some())),
+    ])
+    .areas(list);
+    let mut state = ListState::default().with_selected((!rows.is_empty()).then_some(picker.cursor));
+    frame.render_stateful_widget(
+        List::new(items).highlight_style(Style::default().add_modifier(Modifier::REVERSED)),
+        list,
+        &mut state,
+    );
+    if let Some(text) = &picker.hint {
+        frame.render_widget(Paragraph::new(text.clone().dim()), hint);
+    }
+}
+
+fn draw_filter(frame: &mut Frame, dialog: &FilterDialog, area: Rect) {
+    let rows = FilterDialog::rows();
+    let rect = popup(area, 90, rows.len() as u16 + 4);
+    frame.render_widget(Clear, rect);
+    let block = Block::bordered()
+        .title(" Filter ")
+        .title_bottom(" Enter edit/toggle · Tab operator · Del clear · a apply · Esc cancel ");
+    let lines: Vec<Line> = rows
+        .iter()
+        .enumerate()
+        .map(|(index, row)| {
+            let selected = index == dialog.cursor;
+            let line = match row {
+                FilterRow::Active => {
+                    let mark = if dialog.active_only() { "x" } else { " " };
+                    Line::from(format!("[{mark}] Active tickets only"))
+                }
+                FilterRow::Apply => Line::from("[ Apply ]".bold()),
+                FilterRow::Column(column) => filter_line(dialog, *column, selected),
+            };
+            if selected {
+                line.patch_style(Style::default().add_modifier(Modifier::REVERSED))
+            } else {
+                line
+            }
+        })
+        .collect();
+    let mut all = lines;
+    all.insert(0, Line::default());
+    frame.render_widget(Paragraph::new(all).block(block), rect);
+    if let Some((_, picker)) = &dialog.multi {
+        draw_picker(frame, picker, area);
+    }
+}
+
+fn filter_line(dialog: &FilterDialog, column: Column, selected: bool) -> Line<'static> {
+    let label = format!("{:<18}", column.label());
+    match column.filter_kind() {
+        Some(FilterKind::Text) => {
+            let operator = format!("{:<12}", dialog.operator(column).label());
+            let value = match (&dialog.editing, dialog.filter(column)) {
+                (Some(input), _) if selected => format!("{}█", input.text),
+                (_, Some(Filter::Text(filter))) if !filter.value.is_empty() => {
+                    format!("\"{}\"", filter.value)
+                }
+                _ => "any".to_owned(),
+            };
+            Line::from(format!("    {label}{operator}{value}"))
+        }
+        _ => {
+            let value = dialog
+                .filter(column)
+                .map_or_else(|| "any".to_owned(), |filter| filter.describe(EMPTY_LABEL));
+            Line::from(format!("    {label}{:<12}{value}", "is one of"))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use tokio::sync::mpsc;
+
+    use super::*;
+    use crate::client::{CurrentUser, ServiceNowClient};
+    use crate::credentials::LoginProfile;
+    use crate::query::ListQuery;
+    use crate::ticket::TicketSummary;
+
+    fn screen(terminal: &Terminal<TestBackend>) -> String {
+        let buffer = terminal.backend().buffer();
+        let width = usize::from(buffer.area.width);
+        buffer
+            .content
+            .chunks(width)
+            .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn draws_three_panes_and_the_filter_dialog() {
+        let profile = LoginProfile::new(
+            "https://portal.invalid".into(),
+            "token".into(),
+            "activity".into(),
+        );
+        let client = Arc::new(ServiceNowClient::new(&profile).unwrap());
+        let user: CurrentUser = serde_json::from_str("{}").unwrap();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut app = App::new(client, tx, &user, None);
+        let row: TicketSummary = serde_json::from_str(
+            r#"{"number":"INC0001","short_description":"Printer jam","state":"New","priority":"3","assignment_group":{"display_value":"Desk"}}"#,
+        )
+        .unwrap();
+        app.lists[0].rows.push(row);
+        app.lists[0].table.select(Some(0));
+
+        let mut terminal = Terminal::new(TestBackend::new(160, 30)).unwrap();
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let text = screen(&terminal);
+        for expected in [
+            "Incidents",
+            "UniBe cases",
+            "INC0001",
+            "Printer jam",
+            "Desk",
+            "No ticket selected.",
+            "active · 1+ shown",
+            "? help",
+        ] {
+            assert!(text.contains(expected), "{expected} missing in\n{text}");
+        }
+
+        app.modal = Some(Modal::Filter(Box::new(FilterDialog::new(
+            &ListQuery::active(),
+        ))));
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let text = screen(&terminal);
+        for expected in [
+            "[x] Active tickets only",
+            "Short description",
+            "Assigned to",
+            "[ Apply ]",
+        ] {
+            assert!(text.contains(expected), "{expected} missing in\n{text}");
+        }
+    }
+}

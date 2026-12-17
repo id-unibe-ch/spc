@@ -4,15 +4,20 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+ansi-to-tui = "9"
 anyhow = "1.0.105"
 base64 = "0.23.1"
 clap = { version = "4.6.10", features = ["derive"] }
 comfy-table = "8.0.1"
+crossterm = "0.29"
 dialoguer = { version = "0.12.1", features = ["fuzzy-select"] }
+fuzzy-matcher = "0.3"
 htmd = "0.8.0"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
 keyring = "4.2.0"
 open = "5.4.5"
+ratatui = "0.30"
+ratatui-image = { version = "12", default-features = false, features = ["crossterm"] }
 reqwest = { version = "0.13.5", features = ["json", "cookies"] }
 scraper = "0.29.0"
 serde = { version = "1.0", features = ["derive"] }
@@ -20,7 +25,7 @@ serde_json = "1.0"
 tempfile = "3.27.0"
 termimad = "0.35.5"
 thirtyfour = "0.38.3"
-tokio = { version = "1.54.2", features = ["macros", "rt-multi-thread", "time"] }
+tokio = { version = "1.54.2", features = ["macros", "rt-multi-thread", "sync", "time"] }
 viuer = "0.12.0"
 
 [dev-dependencies]

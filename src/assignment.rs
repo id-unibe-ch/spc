@@ -290,15 +290,21 @@ pub(crate) fn find_form<'a>(
     kind: TicketKind,
     sys_id: &str,
 ) -> anyhow::Result<&'a Value> {
-    search_form(page, kind.table(), sys_id)
+    search_form(page, kind.table(), Some(sys_id))
         .with_context(|| format!("{} form was not found on the portal", kind.noun()))
 }
 
-fn search_form<'a>(value: &'a Value, table: &str, sys_id: &str) -> Option<&'a Value> {
+/// Finds the new-record form (`sys_id=-1`), which carries no `sys_id` of its own.
+pub(crate) fn find_new_form(page: &Value, kind: TicketKind) -> anyhow::Result<&Value> {
+    search_form(page, kind.table(), None)
+        .with_context(|| format!("{} form was not found on the portal", kind.noun()))
+}
+
+fn search_form<'a>(value: &'a Value, table: &str, sys_id: Option<&str>) -> Option<&'a Value> {
     match value {
         Value::Object(map) => {
             if map.get("table").and_then(Value::as_str) == Some(table)
-                && map.get("sys_id").and_then(Value::as_str) == Some(sys_id)
+                && sys_id.is_none_or(|id| map.get("sys_id").and_then(Value::as_str) == Some(id))
                 && map.get("_fields").is_some_and(Value::is_object)
             {
                 return Some(value);
@@ -464,9 +470,81 @@ pub fn encoded_query(qualifier: &str, extra: &str) -> String {
     }
 }
 
+/// A user reference qualifier with its `roles=` conditions separated out, because
+/// the Table API rejects many queries on the `sys_user.roles` field.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct UserQualifier {
+    /// Conditions on other fields, still to be applied to `sys_user`.
+    pub rest: String,
+    /// AND-ed clauses; a user must hold at least one role of every clause.
+    pub role_clauses: Vec<Vec<String>>,
+}
+
+/// Separates AND-ed clauses made only of `roles=<name>` terms from the rest of the qualifier.
+/// Qualifiers with several queries (`^NQ`) are kept unchanged.
+pub fn split_user_qualifier(qualifier: &str) -> UserQualifier {
+    if qualifier.contains("^NQ") {
+        return UserQualifier {
+            rest: qualifier.to_owned(),
+            role_clauses: Vec::new(),
+        };
+    }
+    let mut clauses: Vec<Vec<&str>> = Vec::new();
+    for term in qualifier.split('^').filter(|term| !term.is_empty()) {
+        match (term.strip_prefix("OR"), clauses.last_mut()) {
+            (Some(term), Some(clause)) => clause.push(term),
+            _ => clauses.push(vec![term]),
+        }
+    }
+    let mut split = UserQualifier::default();
+    let mut rest = Vec::new();
+    for clause in clauses {
+        let roles: Option<Vec<String>> = clause
+            .iter()
+            .map(|term| {
+                term.strip_prefix("roles=")
+                    .filter(|role| is_role_name(role))
+                    .map(str::to_owned)
+            })
+            .collect();
+        match roles {
+            Some(roles) => split.role_clauses.push(roles),
+            None => rest.push(clause.join("^OR")),
+        }
+    }
+    split.rest = rest.join("^");
+    split
+}
+
+fn is_role_name(role: &str) -> bool {
+    !role.is_empty()
+        && role
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn splits_role_clauses_from_user_qualifier() {
+        let split =
+            split_user_qualifier("active=true^roles=a^ORroles=b.c^nameLIKEx^ORemailLIKEy^roles=d");
+        assert_eq!(split.rest, "active=true^nameLIKEx^ORemailLIKEy");
+        assert_eq!(
+            split.role_clauses,
+            vec![vec!["a".to_owned(), "b.c".to_owned()], vec!["d".to_owned()]]
+        );
+
+        let mixed = split_user_qualifier("roles=a^ORactive=true");
+        assert_eq!(mixed.rest, "roles=a^ORactive=true");
+        assert!(mixed.role_clauses.is_empty());
+
+        let multi = split_user_qualifier("roles=a^NQroles=b");
+        assert_eq!(multi.rest, "roles=a^NQroles=b");
+        assert!(multi.role_clauses.is_empty());
+    }
 
     const GROUP: &str = "3cb15a42db1f0c5078ed3e48229619c8";
     const OTHER: &str = "fa84a8d3db8e901064f2949adb9619c5";
