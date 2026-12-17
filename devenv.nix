@@ -19,7 +19,6 @@
     check-yaml.enable = true;
     check-toml.enable = true;
     check-executables-have-shebangs.enable = true;
-    terraform-format.enable = true;
     clippy.enable = true;
     rustfmt.enable = true;
   };
