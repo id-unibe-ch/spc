@@ -26,7 +26,8 @@ use crate::images::{self, ImageRef};
 use crate::journal::JournalKind;
 use crate::query::{Column, ListQuery, Sort};
 use crate::resolution::{FieldChoice, fallback_states};
-use crate::ticket::{ListRequest, Ticket, TicketKind, TicketSummary};
+use crate::saved_lists::{SavedList, Source, SourceKind};
+use crate::ticket::{ListRequest, ListedTicket, Ticket, TicketKind, TicketSummary};
 
 pub const KINDS: [TicketKind; 2] = [TicketKind::Incident, TicketKind::UniBeCase];
 pub const PAGE_SIZE: u32 = 50;
@@ -39,11 +40,12 @@ const MIN_USER_SEARCH: usize = 2;
 pub enum Message {
     Input(Event),
     ListLoaded {
-        kind: TicketKind,
+        index: usize,
         generation: u64,
         offset: usize,
-        result: anyhow::Result<Vec<TicketSummary>>,
+        result: anyhow::Result<Vec<ListedTicket>>,
     },
+    MyListsLoaded(anyhow::Result<Vec<SavedList>>),
     DetailDue {
         generation: u64,
     },
@@ -113,30 +115,35 @@ pub enum Focus {
 
 pub struct TicketList {
     pub query: ListQuery,
-    pub rows: Vec<TicketSummary>,
+    pub rows: Vec<ListedTicket>,
     pub table: TableState,
     pub loading: bool,
     pub exhausted: bool,
     pub error: Option<String>,
+    pub sort_overridden: bool,
     generation: u64,
     started: bool,
 }
 
 impl TicketList {
-    fn new() -> Self {
+    fn new(saved: Option<&SavedList>) -> Self {
         Self {
-            query: ListQuery::active(),
+            query: saved.map_or_else(ListQuery::active, |saved| ListQuery {
+                sort: saved.initial_sort().unwrap_or_default(),
+                ..ListQuery::default()
+            }),
             rows: Vec::new(),
             table: TableState::default(),
             loading: false,
             exhausted: false,
             error: None,
+            sort_overridden: false,
             generation: 0,
             started: false,
         }
     }
 
-    pub fn selected(&self) -> Option<&TicketSummary> {
+    pub fn selected(&self) -> Option<&ListedTicket> {
         self.table.selected().and_then(|index| self.rows.get(index))
     }
 }
@@ -221,7 +228,9 @@ pub struct App {
     image_picker: Option<ImagePicker>,
     pub focus: Focus,
     pub kind: usize,
-    pub lists: [TicketList; 2],
+    pub sources: Vec<Source>,
+    pub lists: Vec<TicketList>,
+    user_name: Option<String>,
     pub detail: Option<DetailView>,
     detail_generation: u64,
     pub modal: Option<Modal>,
@@ -258,7 +267,9 @@ impl App {
             image_picker,
             focus: Focus::List,
             kind: 0,
-            lists: [TicketList::new(), TicketList::new()],
+            sources: KINDS.into_iter().map(Source::default).collect(),
+            lists: KINDS.iter().map(|_| TicketList::new(None)).collect(),
+            user_name: user.user_name.clone(),
             detail: None,
             detail_generation: 0,
             modal: None,
@@ -278,10 +289,19 @@ impl App {
 
     pub fn start(&mut self) {
         self.load_page(self.kind, true);
-    }
-
-    pub fn current_kind(&self) -> TicketKind {
-        KINDS[self.kind]
+        if let Some(user_name) = &self.user_name {
+            let client = self.client.clone();
+            let tx = self.tx.clone();
+            let user_name = user_name.clone();
+            tokio::spawn(async move {
+                Self::send(
+                    &tx,
+                    Message::MyListsLoaded(client.my_lists(&user_name).await),
+                );
+            });
+        } else {
+            self.warn("My lists unavailable: current user name is missing");
+        }
     }
 
     pub fn list(&self) -> &TicketList {
@@ -329,21 +349,38 @@ impl App {
         }
         list.loading = true;
         list.started = true;
-        let kind = KINDS[index];
+        let source = self.sources[index].clone();
         let generation = list.generation;
         let offset = list.rows.len();
         let query = list.query.clone();
+        let sort_overridden = list.sort_overridden;
         let client = self.client.clone();
         let tx = self.tx.clone();
         tokio::spawn(async move {
             let result = match ListRequest::new(PAGE_SIZE, offset as u32) {
-                Ok(request) => client.list(kind, &query, request).await,
+                Ok(request) => match &source.saved {
+                    Some(saved) => {
+                        client
+                            .saved_list(saved, source.kind, &query, sort_overridden, request)
+                            .await
+                    }
+                    None => {
+                        let SourceKind::Single(kind) = source.kind else {
+                            unreachable!("default source has a kind")
+                        };
+                        client.list(kind, &query, request).await.map(|rows| {
+                            rows.into_iter()
+                                .map(|summary| ListedTicket::from_summary(kind, summary))
+                                .collect()
+                        })
+                    }
+                },
                 Err(error) => Err(error),
             };
             Self::send(
                 &tx,
                 Message::ListLoaded {
-                    kind,
+                    index,
                     generation,
                     offset,
                     result,
@@ -361,16 +398,16 @@ impl App {
 
     fn list_loaded(
         &mut self,
-        kind: TicketKind,
+        index: usize,
         generation: u64,
         offset: usize,
-        result: anyhow::Result<Vec<TicketSummary>>,
+        result: anyhow::Result<Vec<ListedTicket>>,
     ) {
-        let index = kind_index(kind);
         let list = &mut self.lists[index];
         if generation != list.generation || offset != list.rows.len() {
             return;
         }
+
         list.loading = false;
         match result {
             Ok(rows) => {
@@ -394,10 +431,22 @@ impl App {
                 }
             }
             Err(error) => {
-                let text = format!("could not load {}: {error:#}", kind.plural());
+                let text = format!("could not load {}: {error:#}", self.sources[index].label);
                 list.error = Some(text.clone());
                 self.warn(text);
             }
+        }
+    }
+
+    fn my_lists_loaded(&mut self, result: anyhow::Result<Vec<SavedList>>) {
+        match result {
+            Ok(saved) => {
+                for entry in saved.into_iter().map(Source::from_saved) {
+                    self.lists.push(TicketList::new(entry.saved.as_ref()));
+                    self.sources.push(entry);
+                }
+            }
+            Err(error) => self.warn(format!("could not load My lists: {error:#}")),
         }
     }
 
@@ -423,10 +472,21 @@ impl App {
     }
 
     fn switch_kind(&mut self, index: usize) {
-        if index == self.kind || index >= KINDS.len() {
+        if index == self.kind || index >= self.sources.len() {
+            return;
+        }
+        if self.sources[index].kind == SourceKind::Unsupported {
+            self.warn("this list's table is not supported");
             return;
         }
         self.kind = index;
+        if self.sources[index]
+            .saved
+            .as_ref()
+            .is_some_and(SavedList::grouped)
+        {
+            self.warn("saved grouping is not shown; displaying flat results");
+        }
         if !self.lists[index].started {
             self.load_page(index, true);
         } else {
@@ -438,8 +498,11 @@ impl App {
 
     fn schedule_detail(&mut self) {
         self.detail_generation += 1;
-        let kind = self.current_kind();
-        let Some(number) = self.list().selected().map(|row| row.number.clone()) else {
+        let Some((kind, number)) = self
+            .list()
+            .selected()
+            .map(|row| (row.kind, row.summary.number.clone()))
+        else {
             self.detail = None;
             return;
         };
@@ -516,9 +579,14 @@ impl App {
     }
 
     fn update_row(&mut self, kind: TicketKind, ticket: &Ticket) {
-        let list = &mut self.lists[kind_index(kind)];
-        if let Some(row) = list.rows.iter_mut().find(|row| row.number == ticket.number) {
-            *row = TicketSummary::from_ticket(ticket);
+        for list in &mut self.lists {
+            if let Some(row) = list
+                .rows
+                .iter_mut()
+                .find(|row| row.kind == kind && row.summary.number == ticket.number)
+            {
+                row.summary = TicketSummary::from_ticket(ticket);
+            }
         }
     }
 
@@ -681,8 +749,14 @@ impl App {
     // ----- filter options -----
 
     fn open_multi(&mut self, column: Column) {
-        let kind = self.current_kind();
-        let index = self.kind;
+        let state_kind = match self.sources[self.kind].kind {
+            SourceKind::Single(kind) => Some(kind),
+            SourceKind::Mixed => match &self.modal {
+                Some(Modal::Filter(dialog)) => dialog.ticket_type(),
+                _ => None,
+            },
+            SourceKind::Unsupported => None,
+        };
         let users = self.base_user_items();
         let Some(Modal::Filter(dialog)) = &mut self.modal else {
             return;
@@ -690,18 +764,22 @@ impl App {
         let selected = dialog.selected_items(column);
         let mut picker = Picker::multi(column.label(), Vec::new(), selected);
         match column {
-            Column::State => match &self.states[index] {
-                Some(items) => picker.set_items(items.clone()),
-                None => {
-                    picker.loading = true;
-                    let client = self.client.clone();
-                    let tx = self.tx.clone();
-                    tokio::spawn(async move {
-                        let result = client.state_choices(kind).await;
-                        Self::send(&tx, Message::StatesLoaded { kind, result });
-                    });
+            Column::State => {
+                let Some(kind) = state_kind else { return };
+                let index = kind_index(kind);
+                match &self.states[index] {
+                    Some(items) => picker.set_items(items.clone()),
+                    None => {
+                        picker.loading = true;
+                        let client = self.client.clone();
+                        let tx = self.tx.clone();
+                        tokio::spawn(async move {
+                            let result = client.state_choices(kind).await;
+                            Self::send(&tx, Message::StatesLoaded { kind, result });
+                        });
+                    }
                 }
-            },
+            }
             Column::AssignmentGroup => match &self.groups {
                 Some(items) => picker.set_items(items.clone()),
                 None => {
@@ -751,7 +829,15 @@ impl App {
             .map(|choice| Item::new(&choice.value, choice.label()))
             .collect();
         self.states[kind_index(kind)] = Some(items.clone());
-        if kind == self.current_kind()
+        let dialog_kind = match self.sources[self.kind].kind {
+            SourceKind::Single(kind) => Some(kind),
+            SourceKind::Mixed => match &self.modal {
+                Some(Modal::Filter(dialog)) => dialog.ticket_type(),
+                _ => None,
+            },
+            SourceKind::Unsupported => None,
+        };
+        if dialog_kind == Some(kind)
             && let Some(picker) = self.multi_picker(Column::State)
         {
             picker.set_items(items);
@@ -848,8 +934,11 @@ impl App {
             self.warn(format!("wait until “{running}” has finished"));
             return;
         }
-        let kind = self.current_kind();
-        let Some(number) = self.list().selected().map(|row| row.number.clone()) else {
+        let Some((kind, number)) = self
+            .list()
+            .selected()
+            .map(|row| (row.kind, row.summary.number.clone()))
+        else {
             self.warn("select a ticket first");
             return;
         };
@@ -999,11 +1088,12 @@ impl App {
             }
             Message::Input(_) => {}
             Message::ListLoaded {
-                kind,
+                index,
                 generation,
                 offset,
                 result,
-            } => self.list_loaded(kind, generation, offset, result),
+            } => self.list_loaded(index, generation, offset, result),
+            Message::MyListsLoaded(result) => self.my_lists_loaded(result),
             Message::DetailDue { generation } => {
                 if generation == self.detail_generation {
                     self.load_detail(generation);
@@ -1083,11 +1173,12 @@ impl App {
             KeyCode::End => self.navigate(isize::MAX / 2),
             KeyCode::Char('r') => {
                 self.reload();
-                self.info(format!("reloading {}", self.current_kind().plural()));
+                self.info(format!("reloading {}", self.sources[self.kind].label));
             }
             KeyCode::Char('f') => {
                 self.modal = Some(Modal::Filter(Box::new(FilterDialog::new(
                     &self.list().query,
+                    self.sources[self.kind].kind == SourceKind::Mixed,
                 ))));
             }
             KeyCode::Char('s') => self.open_sort(),
@@ -1132,7 +1223,20 @@ impl App {
     fn navigate(&mut self, delta: isize) {
         match self.focus {
             Focus::Kinds => {
-                let target = self.kind.saturating_add_signed(delta).min(KINDS.len() - 1);
+                let mut target = self
+                    .kind
+                    .saturating_add_signed(delta)
+                    .min(self.sources.len() - 1);
+                let direction = delta.signum();
+                while self.sources[target].kind == SourceKind::Unsupported {
+                    let next = target
+                        .saturating_add_signed(direction)
+                        .min(self.sources.len() - 1);
+                    if next == target {
+                        return;
+                    }
+                    target = next;
+                }
                 self.switch_kind(target);
             }
             Focus::List => self.move_rows(delta),
@@ -1223,6 +1327,10 @@ impl App {
                             descending: false,
                         }
                     };
+                    let changed = self.list().query.sort != query.sort;
+                    if changed {
+                        self.lists[self.kind].sort_overridden = true;
+                    }
                     self.apply_query(query);
                     None
                 }
@@ -1235,7 +1343,13 @@ impl App {
                     let query = dialog.query();
                     match query.encode() {
                         Ok(_) => {
+                            let cleared_state = self.list().query.ticket_type.is_some()
+                                && query.ticket_type.is_none()
+                                && self.list().query.filters.contains_key(&Column::State);
                             self.apply_query(query);
+                            if cleared_state {
+                                self.info("State filter cleared for All ticket types");
+                            }
                             None
                         }
                         Err(error) => {
@@ -1511,7 +1625,7 @@ mod tests {
         app.handle(key(KeyCode::End));
         pump(&mut app, &mut rx, |app| app.list().rows.len() == 53).await;
         assert!(app.list().exhausted);
-        assert_eq!(app.list().rows[52].number, "INC0000052");
+        assert_eq!(app.list().rows[52].summary.number, "INC0000052");
 
         app.handle(key(KeyCode::Char('s')));
         app.handle(key(KeyCode::Down));
@@ -1526,6 +1640,159 @@ mod tests {
         first.assert_async().await;
         second.assert_async().await;
         sorted.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn mixed_source_skips_unsupported_and_keeps_stale_pages_out() {
+        let mut server = Server::new_async().await;
+        let task = server
+            .mock("GET", "/api/now/table/task")
+            .match_query(Matcher::UrlEncoded(
+                "sysparm_query".into(),
+                "active=true^sys_class_nameINincident,sn_customerservice_unibe_case^ORDERBYDESCnumber".into(),
+            ))
+            .with_body(r#"{"result":[{"sys_class_name":{"value":"incident","display_value":"Incident"},"number":{"value":"INC0000000","display_value":"INC0000000"}},{"sys_class_name":{"value":"sn_customerservice_unibe_case","display_value":"UniBe0001"},"number":{"value":"UniBe0001","display_value":"UniBe0001"}}]}"#)
+            .create_async()
+            .await;
+        let (mut app, mut rx) = app(&server);
+        app.handle(Message::MyListsLoaded(Ok(vec![
+            SavedList {
+                title: "Assigned".into(),
+                table: "task".into(),
+                condition: "active=true^GROUPBYsys_class_name".into(),
+                fixed_query: String::new(),
+            },
+            SavedList {
+                title: "Problems".into(),
+                table: "problem".into(),
+                condition: String::new(),
+                fixed_query: String::new(),
+            },
+        ])));
+        assert_eq!(app.sources.len(), 4);
+        assert_eq!(app.sources[3].kind, SourceKind::Unsupported);
+        app.switch_kind(3);
+        assert_eq!(app.kind, 0);
+        app.switch_kind(2);
+        assert_eq!(app.sources[app.kind].kind, SourceKind::Mixed);
+        assert_eq!(
+            app.status,
+            Some(Note::Warning(
+                "saved grouping is not shown; displaying flat results".into()
+            ))
+        );
+        pump(&mut app, &mut rx, |app| app.list().rows.len() == 2).await;
+        assert_eq!(app.list().rows[0].summary.number, "INC0000000");
+        app.select_row(1);
+        assert_eq!(app.detail.as_ref().unwrap().kind, TicketKind::UniBeCase);
+        app.list_loaded(
+            2,
+            0,
+            0,
+            Ok(vec![ListedTicket::from_summary(
+                TicketKind::Incident,
+                TicketSummary {
+                    number: "INC-stale".into(),
+                    short_description: String::new(),
+                    state: String::new(),
+                    priority: String::new(),
+                    assignment_group: None,
+                    assigned_to: None,
+                },
+            )]),
+        );
+        assert_eq!(app.list().rows.len(), 2);
+        app.handle(key(KeyCode::Char('f')));
+        app.open_multi(Column::State);
+        task.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn mixed_row_action_uses_its_own_table() {
+        let mut server = Server::new_async().await;
+        let case = server
+            .mock("GET", "/api/now/table/sn_customerservice_unibe_case")
+            .match_query(Matcher::UrlEncoded("sysparm_query".into(), "number=UniBe0001".into()))
+            .with_body(r#"{"result":[{"sys_id":"0123456789abcdef0123456789abcdef","number":"UniBe0001"}]}"#)
+            .create_async()
+            .await;
+        let (mut app, mut rx) = app(&server);
+        let saved = SavedList {
+            title: "Assigned".into(),
+            table: "task".into(),
+            condition: String::new(),
+            fixed_query: String::new(),
+        };
+        app.sources.push(Source::from_saved(saved.clone()));
+        app.lists.push(TicketList::new(Some(&saved)));
+        app.kind = 2;
+        app.lists[2].rows.push(ListedTicket::from_summary(
+            TicketKind::UniBeCase,
+            TicketSummary {
+                number: "UniBe0001".into(),
+                short_description: String::new(),
+                state: String::new(),
+                priority: String::new(),
+                assignment_group: None,
+                assigned_to: None,
+            },
+        ));
+        app.lists[2].table.select(Some(0));
+        app.start_action(Action::WorkNote);
+        pump(&mut app, &mut rx, |app| app.compose.is_some()).await;
+        case.assert_async().await;
+        app.take_compose().unwrap().reply.send(Ok(None)).unwrap();
+        pump(&mut app, &mut rx, |app| app.action.is_none()).await;
+    }
+
+    #[tokio::test]
+    async fn returning_to_all_clears_state_filter_with_notice() {
+        use super::super::filter::Row as FilterRow;
+        use crate::query::{Filter, MultiFilter};
+
+        let server = Server::new_async().await;
+        let (mut app, _rx) = app(&server);
+        let saved = SavedList {
+            title: "Assigned".into(),
+            table: "task".into(),
+            condition: String::new(),
+            fixed_query: String::new(),
+        };
+        app.sources.push(Source::from_saved(saved.clone()));
+        app.lists.push(TicketList::new(Some(&saved)));
+        app.kind = 2;
+        app.lists[2].query.ticket_type = Some(TicketKind::Incident);
+        app.lists[2].query.set_filter(
+            Column::State,
+            Filter::Multi(MultiFilter {
+                values: vec![crate::query::Selection {
+                    value: "1".into(),
+                    label: "New".into(),
+                }],
+                include_empty: false,
+            }),
+        );
+        app.handle(key(KeyCode::Char('f')));
+        if let Some(Modal::Filter(dialog)) = &mut app.modal {
+            dialog.cursor = dialog
+                .rows()
+                .iter()
+                .position(|row| *row == FilterRow::TicketType)
+                .unwrap();
+        } else {
+            panic!("expected filter dialog");
+        }
+        app.handle(key(KeyCode::Enter));
+        app.handle(key(KeyCode::Enter));
+        app.handle(key(KeyCode::Char('a')));
+        assert_eq!(app.list().query.ticket_type, None);
+        assert!(!app.list().query.filters.contains_key(&Column::State));
+        assert_eq!(
+            app.status,
+            Some(Note::Info(
+                "State filter cleared for All ticket types".into()
+            ))
+        );
     }
 
     #[test]

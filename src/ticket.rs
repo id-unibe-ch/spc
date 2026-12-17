@@ -9,6 +9,18 @@ pub enum TicketKind {
     UniBeCase,
 }
 
+#[derive(Clone, Debug)]
+pub struct ListedTicket {
+    pub kind: TicketKind,
+    pub summary: TicketSummary,
+}
+
+impl ListedTicket {
+    pub fn from_summary(kind: TicketKind, summary: TicketSummary) -> Self {
+        Self { kind, summary }
+    }
+}
+
 impl TicketKind {
     pub fn table(self) -> &'static str {
         match self {

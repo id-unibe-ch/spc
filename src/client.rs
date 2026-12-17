@@ -27,9 +27,10 @@ use crate::resolution::{
     FieldChoice, Resolution, ResolutionForm, ResolvedTicket, parse_resolution_form,
     parse_resolve_response, parse_state_choices,
 };
+use crate::saved_lists::{SavedList, SourceKind, parse as parse_saved_lists, parse_task_rows};
 use crate::ticket::TicketKind;
 use crate::ticket::{
-    ListRequest, Ticket, TicketSummary, parse_list_response, parse_lookup_response,
+    ListRequest, ListedTicket, Ticket, TicketSummary, parse_list_response, parse_lookup_response,
 };
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
@@ -60,6 +61,8 @@ const OPERATIONAL: &str = "operational_status=1^nameISNOTEMPTY^ORDERBYname";
 const CHOICE_LIMIT: &str = "10000";
 /// Keeps `sys_idIN` queries well below common URL length limits.
 const USER_ID_CHUNK: usize = 100;
+const MY_LISTS_PATH: &str = "/api/now/table/sys_ux_my_list";
+const MY_LISTS_PAGE_SIZE: usize = 100;
 
 #[derive(Debug, Deserialize)]
 pub struct CurrentUser {
@@ -166,6 +169,101 @@ impl ServiceNowClient {
             )
             .await?;
         parse_list_response(&body, kind)
+    }
+
+    pub async fn my_lists(&self, user_name: &str) -> anyhow::Result<Vec<SavedList>> {
+        if user_name.is_empty()
+            || user_name.contains('^')
+            || user_name.chars().any(char::is_control)
+        {
+            bail!("invalid user name for My lists");
+        }
+        let mut lists = Vec::new();
+        let mut offset = 0usize;
+        loop {
+            let body = self
+                .get(
+                    MY_LISTS_PATH,
+                    &[
+                        (
+                            "sysparm_query",
+                            format!("sys_created_by={user_name}^ORDERBYsys_id"),
+                        ),
+                        ("sysparm_limit", MY_LISTS_PAGE_SIZE.to_string()),
+                        ("sysparm_offset", offset.to_string()),
+                        (
+                            "sysparm_fields",
+                            "sys_id,title,table,condition,fixed_query,active".into(),
+                        ),
+                        ("sysparm_display_value", "all".into()),
+                    ],
+                )
+                .await?;
+            let value: serde_json::Value =
+                serde_json::from_slice(&body).context("invalid My lists response")?;
+            let count = value["result"]
+                .as_array()
+                .context("My lists response has no result array")?
+                .len();
+            lists.extend(parse_saved_lists(&body)?);
+            if count < MY_LISTS_PAGE_SIZE {
+                return Ok(lists);
+            }
+            offset += count;
+        }
+    }
+
+    pub async fn saved_list(
+        &self,
+        saved: &SavedList,
+        source_kind: SourceKind,
+        query: &ListQuery,
+        override_sort: bool,
+        request: ListRequest,
+    ) -> anyhow::Result<Vec<ListedTicket>> {
+        let (path, kind) = match source_kind {
+            SourceKind::Mixed => ("/api/now/table/task".to_owned(), query.ticket_type),
+            SourceKind::Single(kind) => (table_path(kind), Some(kind)),
+            SourceKind::Unsupported => bail!("unsupported saved list table"),
+        };
+        let mixed = source_kind == SourceKind::Mixed;
+        let body = self
+            .get(
+                &path,
+                &[
+                    ("sysparm_query", saved.encode(kind, query, override_sort)?),
+                    ("sysparm_limit", request.limit.to_string()),
+                    ("sysparm_offset", request.offset.to_string()),
+                    (
+                        "sysparm_fields",
+                        if mixed {
+                            format!("{TICKET_LIST_FIELDS},sys_class_name")
+                        } else {
+                            TICKET_LIST_FIELDS.into()
+                        },
+                    ),
+                    (
+                        "sysparm_display_value",
+                        if mixed { "all" } else { "true" }.into(),
+                    ),
+                ],
+            )
+            .await?;
+        if mixed {
+            let rows = parse_task_rows(&body)?;
+            if let Some(kind) = query.ticket_type
+                && rows.iter().any(|row| row.kind != kind)
+            {
+                bail!("saved list returned tickets outside the selected type");
+            }
+            Ok(rows)
+        } else {
+            let kind = kind.expect("single-table source has a kind");
+            Ok(parse_list_response(&body, kind)?
+                .into_iter()
+                .map(|summary| ListedTicket::from_summary(kind, summary))
+                .collect())
+        }
     }
 
     pub async fn ticket(&self, kind: TicketKind, number: &str) -> anyhow::Result<Ticket> {
@@ -759,7 +857,7 @@ mod tests {
 
     use reqwest::Url;
 
-    use super::{CurrentUser, ServiceNowClient};
+    use super::{CurrentUser, ServiceNowClient, SourceKind};
     use crate::assignment::{AssignmentUpdate, Target};
     use crate::categorization::CategorizationUpdate;
     use crate::credentials::LoginProfile;
@@ -805,6 +903,54 @@ mod tests {
 
         assert_eq!(incidents[0].number, "INC002");
         mock.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn loads_my_lists_and_filters_shared_task_by_kind() {
+        let mut server = Server::new_async().await;
+        let lists = server
+            .mock("GET", "/api/now/table/sys_ux_my_list")
+            .match_header("x-usertoken", "token")
+            .match_query(Matcher::AllOf(vec![
+                Matcher::UrlEncoded("sysparm_query".into(), "sys_created_by=test.user^ORDERBYsys_id".into()),
+                Matcher::UrlEncoded("sysparm_display_value".into(), "all".into()),
+            ]))
+            .with_body(r#"{"result":[{"sys_id":{"value":"0123456789abcdef0123456789abcdef"},"title":{"value":"Assigned"},"table":{"value":"task"},"condition":{"value":"active=true^assigned_toDYNAMICabc^GROUPBYsys_class_name"},"fixed_query":{"value":""},"active":{"value":"true"}}]}"#)
+            .create_async()
+            .await;
+        let page = server
+            .mock("GET", "/api/now/table/task")
+            .match_query(Matcher::AllOf(vec![
+                Matcher::UrlEncoded(
+                    "sysparm_query".into(),
+                    "active=true^assigned_toDYNAMICabc^sys_class_nameINincident,sn_customerservice_unibe_case^ORDERBYDESCnumber"
+                        .into(),
+                ),
+                Matcher::UrlEncoded("sysparm_offset".into(), "50".into()),
+                Matcher::UrlEncoded("sysparm_display_value".into(), "all".into()),
+            ]))
+            .with_body(r#"{"result":[{"sys_class_name":{"value":"incident","display_value":"Incident"},"number":{"value":"INC0001","display_value":"INC0001"},"short_description":{"value":"Assigned","display_value":"Assigned"}},{"sys_class_name":{"value":"sn_customerservice_unibe_case","display_value":"UniBe Case"},"number":{"value":"UniBe0001","display_value":"UniBe0001"},"short_description":{"value":"Case","display_value":"Case"}}]}"#)
+            .create_async()
+            .await;
+
+        let client = client(&server);
+        let saved = client.my_lists("test.user").await.unwrap();
+        assert_eq!(saved.len(), 1);
+        let rows = client
+            .saved_list(
+                &saved[0],
+                SourceKind::Mixed,
+                &ListQuery::default(),
+                false,
+                ListRequest::new(50, 50).unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rows[0].summary.number, "INC0001");
+        assert_eq!(rows[0].kind, TicketKind::Incident);
+        assert_eq!(rows[1].kind, TicketKind::UniBeCase);
+        lists.assert_async().await;
+        page.assert_async().await;
     }
 
     #[tokio::test]

@@ -10,7 +10,7 @@ use ratatui::widgets::{
 };
 use ratatui_image::Image;
 
-use super::app::{App, Focus, ImageViewer, KINDS, Modal, kind_label};
+use super::app::{App, Focus, ImageViewer, Modal, kind_label};
 use super::bridge::Note;
 use super::detail;
 use super::filter::{self, EMPTY_LABEL, FilterDialog, Row as FilterRow};
@@ -18,6 +18,7 @@ use super::picker::Picker;
 use crate::commands::ticket::image_label;
 use crate::images::ImageRef;
 use crate::query::{Column, Filter, FilterKind};
+use crate::saved_lists::SourceKind;
 use crate::ticket::Reference;
 
 pub fn image_title(index: usize, image: &ImageRef) -> String {
@@ -29,7 +30,7 @@ const KEY_HELP: &[(&str, &str)] = &[
     ("j k ↑ ↓ PgUp PgDn Home End", "move or scroll"),
     ("Enter", "open the selected pane item"),
     ("r", "reload the list"),
-    ("f", "filter the list"),
+    ("f", "filter (ticket type on mixed lists)"),
     ("s", "sort the list"),
     ("/", "full-text search"),
     ("w", "add a work note"),
@@ -60,7 +61,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     let [main, status] =
         Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(frame.area());
     let [kinds, list, detail] = Layout::horizontal([
-        Constraint::Length(16),
+        Constraint::Length(28),
         Constraint::Percentage(55),
         Constraint::Fill(1),
     ])
@@ -74,13 +75,33 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
 }
 
 fn draw_kinds(frame: &mut Frame, app: &App, area: Rect) {
-    let items: Vec<ListItem> = KINDS
-        .iter()
-        .map(|kind| ListItem::new(kind_label(*kind)))
-        .collect();
-    let mut state = ListState::default().with_selected(Some(app.kind));
+    let mut items = vec![ListItem::new("Built-in").style(Style::default().fg(Color::Cyan).bold())];
+    for (index, source) in app.sources.iter().enumerate() {
+        if index == 2 {
+            items.push(ListItem::new("My lists").style(Style::default().fg(Color::Cyan).bold()));
+        }
+        let label = if source.saved.is_some() {
+            source.label.clone()
+        } else {
+            kind_label(match source.kind {
+                SourceKind::Single(kind) => kind,
+                _ => unreachable!("built-in source has a kind"),
+            })
+        };
+        let item = ListItem::new(label);
+        items.push(if source.kind == SourceKind::Unsupported {
+            item.style(Style::default().fg(Color::DarkGray))
+        } else {
+            item
+        });
+    }
+    if app.sources.len() == 2 {
+        items.push(ListItem::new("My lists").style(Style::default().fg(Color::Cyan).bold()));
+    }
+    let selected = app.kind + if app.kind < 2 { 1 } else { 2 };
+    let mut state = ListState::default().with_selected(Some(selected));
     let list = List::new(items)
-        .block(pane(" Types ", app.focus == Focus::Kinds))
+        .block(pane(" Sources ", app.focus == Focus::Kinds))
         .highlight_style(Style::default().add_modifier(Modifier::REVERSED));
     frame.render_stateful_widget(list, area, &mut state);
 }
@@ -94,11 +115,21 @@ fn reference(reference: &Option<Reference>) -> String {
 
 fn draw_list(frame: &mut Frame, app: &mut App, area: Rect) {
     let focused = app.focus == Focus::List;
-    let kind = app.current_kind();
     let list = &mut app.lists[app.kind];
     let sort = list.query.sort;
     let arrow = if sort.descending { "▼" } else { "▲" };
-    let title = format!(" {} · {} {arrow} ", kind_label(kind), sort.column.label());
+    let source = &app.sources[app.kind];
+    let order_label = if !list.sort_overridden
+        && source
+            .saved
+            .as_ref()
+            .is_some_and(|saved| saved.has_custom_sort())
+    {
+        "Saved order".to_owned()
+    } else {
+        format!("{} {arrow}", sort.column.label())
+    };
+    let title = format!(" {} · {order_label} ", source.label);
     let state = if list.loading {
         "loading…".to_owned()
     } else if list.exhausted {
@@ -106,10 +137,13 @@ fn draw_list(frame: &mut Frame, app: &mut App, area: Rect) {
     } else {
         format!("{}+ shown", list.rows.len())
     };
-    let block = pane(title, focused).title_bottom(Line::from(format!(
-        " {} · {state} ",
-        filter::summary(&list.query)
-    )));
+    let summary = filter::summary(&list.query);
+    let summary = if source.saved.is_some() {
+        format!("saved · {summary}")
+    } else {
+        summary
+    };
+    let block = pane(title, focused).title_bottom(Line::from(format!(" {summary} · {state} ")));
     let inner = block.inner(area);
     app.list_height = usize::from(inner.height.saturating_sub(1));
 
@@ -121,27 +155,36 @@ fn draw_list(frame: &mut Frame, app: &mut App, area: Rect) {
         return;
     }
     if list.rows.is_empty() && !list.loading {
-        let message = format!("No {} match the filter.", kind.plural());
+        let message = format!("No tickets match {}.", source.label);
         frame.render_widget(Paragraph::new(message).block(block), area);
         return;
     }
 
-    let header = Row::new(
-        Column::ALL
-            .iter()
-            .map(|column| Cell::from(column.label()).bold()),
-    );
+    let mixed = source.kind == SourceKind::Mixed;
+    let mut headers: Vec<Cell> = Column::ALL
+        .iter()
+        .map(|column| Cell::from(column.label()).bold())
+        .collect();
+    if mixed {
+        headers.insert(1, Cell::from("Type").bold());
+    }
+    let header = Row::new(headers);
     let rows = list.rows.iter().map(|row| {
-        Row::new([
-            Cell::from(row.number.clone()),
-            Cell::from(row.short_description.clone()),
-            Cell::from(row.state.clone()),
-            Cell::from(row.priority.clone()),
-            Cell::from(reference(&row.assignment_group)),
-            Cell::from(reference(&row.assigned_to)),
-        ])
+        let summary = &row.summary;
+        let mut cells = vec![
+            Cell::from(summary.number.clone()),
+            Cell::from(summary.short_description.clone()),
+            Cell::from(summary.state.clone()),
+            Cell::from(summary.priority.clone()),
+            Cell::from(reference(&summary.assignment_group)),
+            Cell::from(reference(&summary.assigned_to)),
+        ];
+        if mixed {
+            cells.insert(1, Cell::from(row.kind.noun()));
+        }
+        Row::new(cells)
     });
-    let widths = [
+    let mut widths = vec![
         Constraint::Length(12),
         Constraint::Fill(3),
         Constraint::Length(11),
@@ -149,6 +192,9 @@ fn draw_list(frame: &mut Frame, app: &mut App, area: Rect) {
         Constraint::Fill(2),
         Constraint::Fill(2),
     ];
+    if mixed {
+        widths.insert(1, Constraint::Length(11));
+    }
     let highlight = if focused {
         Style::default().add_modifier(Modifier::REVERSED)
     } else {
@@ -420,7 +466,7 @@ fn draw_picker(frame: &mut Frame, picker: &Picker, area: Rect) {
 }
 
 fn draw_filter(frame: &mut Frame, dialog: &FilterDialog, area: Rect) {
-    let rows = FilterDialog::rows();
+    let rows = dialog.rows();
     let rect = popup(area, 90, rows.len() as u16 + 4);
     frame.render_widget(Clear, rect);
     let block = Block::bordered()
@@ -437,6 +483,13 @@ fn draw_filter(frame: &mut Frame, dialog: &FilterDialog, area: Rect) {
                     Line::from(format!("[{mark}] Active tickets only"))
                 }
                 FilterRow::Apply => Line::from("[ Apply ]".bold()),
+                FilterRow::TicketType => Line::from(format!(
+                    "Ticket type         {}",
+                    dialog.ticket_type().map_or("All", |kind| kind.plural())
+                )),
+                FilterRow::Column(Column::State) if !dialog.state_enabled() => {
+                    Line::from("    State             (select a ticket type first)".dim())
+                }
                 FilterRow::Column(column) => filter_line(dialog, *column, selected),
             };
             if selected {
@@ -489,7 +542,8 @@ mod tests {
     use crate::client::{CurrentUser, ServiceNowClient};
     use crate::credentials::LoginProfile;
     use crate::query::ListQuery;
-    use crate::ticket::TicketSummary;
+    use crate::saved_lists::SavedList;
+    use crate::ticket::{ListedTicket, TicketKind, TicketSummary};
 
     fn screen(terminal: &Terminal<TestBackend>) -> String {
         let buffer = terminal.backend().buffer();
@@ -517,7 +571,9 @@ mod tests {
             r#"{"number":"INC0001","short_description":"Printer jam","state":"New","priority":"3","assignment_group":{"display_value":"Desk"}}"#,
         )
         .unwrap();
-        app.lists[0].rows.push(row);
+        app.lists[0]
+            .rows
+            .push(ListedTicket::from_summary(TicketKind::Incident, row));
         app.lists[0].table.select(Some(0));
 
         let mut terminal = Terminal::new(TestBackend::new(160, 30)).unwrap();
@@ -536,8 +592,42 @@ mod tests {
             assert!(text.contains(expected), "{expected} missing in\n{text}");
         }
 
+        app.handle(crate::ui::Message::MyListsLoaded(Ok(vec![
+            SavedList {
+                title: "Assigned".into(),
+                table: "task".into(),
+                condition: String::new(),
+                fixed_query: String::new(),
+            },
+            SavedList {
+                title: "Problems".into(),
+                table: "problem".into(),
+                condition: String::new(),
+                fixed_query: String::new(),
+            },
+        ])));
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let text = screen(&terminal);
+        assert!(text.contains("Built-in"));
+        assert!(text.contains("My lists"));
+        assert!(text.contains("Assigned"));
+        assert!(text.contains("Problems (problem)"));
+        app.kind = 2;
+        app.lists[2].rows.push(ListedTicket::from_summary(
+            TicketKind::UniBeCase,
+            serde_json::from_str(r#"{"number":"UniBe0001","short_description":"Case row"}"#)
+                .unwrap(),
+        ));
+        app.lists[2].table.select(Some(0));
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let text = screen(&terminal);
+        assert!(text.contains("Type"));
+        assert!(text.contains("UniBe case"));
+        assert!(text.contains("UniBe0001"));
+
         app.modal = Some(Modal::Filter(Box::new(FilterDialog::new(
             &ListQuery::active(),
+            false,
         ))));
         terminal.draw(|frame| draw(frame, &mut app)).unwrap();
         let text = screen(&terminal);
@@ -549,5 +639,14 @@ mod tests {
         ] {
             assert!(text.contains(expected), "{expected} missing in\n{text}");
         }
+
+        app.modal = Some(Modal::Filter(Box::new(FilterDialog::new(
+            &ListQuery::default(),
+            true,
+        ))));
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let text = screen(&terminal);
+        assert!(text.contains("Ticket type         All"));
+        assert!(text.contains("select a ticket type first"));
     }
 }

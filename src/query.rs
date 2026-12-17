@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use crate::ticket::TicketKind;
 use anyhow::bail;
 
 /// Columns shown in the ticket list; each maps to a ServiceNow field.
@@ -210,6 +211,8 @@ impl Default for Sort {
 pub struct ListQuery {
     pub active_only: bool,
     pub filters: BTreeMap<Column, Filter>,
+    /// Only available for a saved list on the shared task table; None means both supported types.
+    pub ticket_type: Option<TicketKind>,
     /// Full-text search over the table's text index.
     pub search: Option<String>,
     pub sort: Sort,

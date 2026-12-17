@@ -60,6 +60,8 @@ spc ui
 
 Use the arrow keys to move around. Press `?` for the in-app guide; press `q` to leave.
 
+The source pane separates **Built-in** views from ServiceNow **My lists**. A saved task list shows incidents and UniBe cases together, with a type beside each ticket; other task types are excluded. Press `f` to filter a mixed list by ticket type (All, Incidents, or UniBe cases). State filtering is available after choosing one type. Other-table lists are shown but unavailable. Filters, search, and sort refine a saved list without changing it in ServiceNow. Saved grouping appears as a flat list with a notice; OR/NQ conditions show an error rather than unrestricted results.
+
 ### Use quick commands
 
 ```sh

@@ -12,6 +12,7 @@ mod images;
 mod journal;
 mod query;
 mod resolution;
+mod saved_lists;
 mod ticket;
 mod ui;
 

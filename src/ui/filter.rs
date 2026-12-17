@@ -7,6 +7,7 @@ use super::picker::{Item, Picker, PickerOutcome, TextInput};
 use crate::query::{
     Column, Filter, FilterKind, ListQuery, MultiFilter, Selection, TextFilter, TextOperator,
 };
+use crate::ticket::TicketKind;
 
 /// Picker value standing for "field is empty"; never sent to ServiceNow.
 pub const EMPTY_VALUE: &str = "\u{1}empty";
@@ -15,6 +16,7 @@ pub const EMPTY_LABEL: &str = "(empty)";
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Row {
     Active,
+    TicketType,
     Column(Column),
     Apply,
 }
@@ -33,6 +35,7 @@ pub enum FilterOutcome {
 
 pub struct FilterDialog {
     query: ListQuery,
+    mixed: bool,
     pub cursor: usize,
     /// Inline editor for the text filter under the cursor.
     pub editing: Option<TextInput>,
@@ -41,17 +44,21 @@ pub struct FilterDialog {
 }
 
 impl FilterDialog {
-    pub fn new(query: &ListQuery) -> Self {
+    pub fn new(query: &ListQuery, mixed: bool) -> Self {
         Self {
             query: query.clone(),
+            mixed,
             cursor: 0,
             editing: None,
             multi: None,
         }
     }
 
-    pub fn rows() -> Vec<Row> {
+    pub fn rows(&self) -> Vec<Row> {
         let mut rows = vec![Row::Active];
+        if self.mixed {
+            rows.push(Row::TicketType);
+        }
         rows.extend(Column::filterable().map(Row::Column));
         rows.push(Row::Apply);
         rows
@@ -59,6 +66,14 @@ impl FilterDialog {
 
     pub fn active_only(&self) -> bool {
         self.query.active_only
+    }
+
+    pub fn ticket_type(&self) -> Option<TicketKind> {
+        self.query.ticket_type
+    }
+
+    pub fn state_enabled(&self) -> bool {
+        !self.mixed || self.query.ticket_type.is_some()
     }
 
     pub fn filter(&self, column: Column) -> Option<&Filter> {
@@ -87,7 +102,7 @@ impl FilterDialog {
     }
 
     fn current_row(&self) -> Row {
-        Self::rows()[self.cursor]
+        self.rows()[self.cursor]
     }
 
     fn text_filter(&self, column: Column) -> TextFilter {
@@ -136,7 +151,7 @@ impl FilterDialog {
             return FilterOutcome::None;
         }
 
-        let rows = Self::rows();
+        let rows = self.rows();
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') => FilterOutcome::Cancel,
             KeyCode::Char('a') => FilterOutcome::Apply(self.query.clone()),
@@ -154,6 +169,10 @@ impl FilterDialog {
                         self.query.filters.remove(&column);
                     }
                     Row::Active => self.query.active_only = false,
+                    Row::TicketType => {
+                        self.query.ticket_type = None;
+                        self.query.filters.remove(&Column::State);
+                    }
                     Row::Apply => {}
                 }
                 FilterOutcome::None
@@ -174,7 +193,19 @@ impl FilterDialog {
                     self.query.active_only = !self.query.active_only;
                     FilterOutcome::None
                 }
+                Row::TicketType => {
+                    self.query.ticket_type = match self.query.ticket_type {
+                        None => Some(TicketKind::Incident),
+                        Some(TicketKind::Incident) => Some(TicketKind::UniBeCase),
+                        Some(TicketKind::UniBeCase) => None,
+                    };
+                    self.query.filters.remove(&Column::State);
+                    FilterOutcome::None
+                }
                 Row::Apply => FilterOutcome::Apply(self.query.clone()),
+                Row::Column(column) if column == Column::State && !self.state_enabled() => {
+                    FilterOutcome::None
+                }
                 Row::Column(column) => match column.filter_kind() {
                     Some(FilterKind::Text) => {
                         self.editing = Some(TextInput::new(&self.text_filter(column).value));
@@ -225,6 +256,9 @@ fn filter_is_empty(filter: &Filter) -> bool {
 /// One-line summary of a query for the list title.
 pub fn summary(query: &ListQuery) -> String {
     let mut parts = Vec::new();
+    if let Some(kind) = query.ticket_type {
+        parts.push(format!("type: {}", kind.plural()));
+    }
     if query.active_only {
         parts.push("active".to_owned());
     }
@@ -259,12 +293,16 @@ mod tests {
     }
 
     fn row_index(row: Row) -> usize {
-        FilterDialog::rows().iter().position(|r| *r == row).unwrap()
+        FilterDialog::new(&ListQuery::default(), false)
+            .rows()
+            .iter()
+            .position(|r| *r == row)
+            .unwrap()
     }
 
     #[test]
     fn edits_text_filter_with_operator_and_applies() {
-        let mut dialog = FilterDialog::new(&ListQuery::active());
+        let mut dialog = FilterDialog::new(&ListQuery::active(), false);
         dialog.cursor = row_index(Row::Column(Column::ShortDescription));
         dialog.handle(key(KeyCode::Tab));
         assert_eq!(
@@ -292,7 +330,7 @@ mod tests {
 
     #[test]
     fn operator_without_value_is_not_applied() {
-        let mut dialog = FilterDialog::new(&ListQuery::default());
+        let mut dialog = FilterDialog::new(&ListQuery::default(), false);
         dialog.cursor = row_index(Row::Column(Column::Number));
         dialog.handle(key(KeyCode::Tab));
         assert!(dialog.query().filters.is_empty());
@@ -300,7 +338,7 @@ mod tests {
 
     #[test]
     fn multiselect_maps_empty_item_and_clears_with_backspace() {
-        let mut dialog = FilterDialog::new(&ListQuery::default());
+        let mut dialog = FilterDialog::new(&ListQuery::default(), false);
         dialog.cursor = row_index(Row::Column(Column::State));
         assert_eq!(
             dialog.handle(key(KeyCode::Enter)),
@@ -323,5 +361,41 @@ mod tests {
         dialog.handle(key(KeyCode::Backspace));
         assert!(dialog.query().filters.is_empty());
         assert_eq!(dialog.handle(key(KeyCode::Esc)), FilterOutcome::Cancel);
+    }
+
+    #[test]
+    fn mixed_type_filter_disables_state_for_all_and_clears_it_on_switch() {
+        let mut dialog = FilterDialog::new(&ListQuery::default(), true);
+        assert!(dialog.rows().contains(&Row::TicketType));
+        dialog.cursor = dialog
+            .rows()
+            .iter()
+            .position(|row| *row == Row::Column(Column::State))
+            .unwrap();
+        assert_eq!(dialog.handle(key(KeyCode::Enter)), FilterOutcome::None);
+        dialog.cursor = dialog
+            .rows()
+            .iter()
+            .position(|row| *row == Row::TicketType)
+            .unwrap();
+        dialog.handle(key(KeyCode::Enter));
+        assert_eq!(dialog.ticket_type(), Some(TicketKind::Incident));
+        assert!(dialog.state_enabled());
+        dialog.query.set_filter(
+            Column::State,
+            Filter::Multi(MultiFilter {
+                values: vec![Selection {
+                    value: "1".into(),
+                    label: "New".into(),
+                }],
+                include_empty: false,
+            }),
+        );
+        dialog.handle(key(KeyCode::Enter));
+        assert_eq!(dialog.ticket_type(), Some(TicketKind::UniBeCase));
+        assert!(!dialog.query().filters.contains_key(&Column::State));
+        dialog.handle(key(KeyCode::Enter));
+        assert_eq!(dialog.ticket_type(), None);
+        assert!(!dialog.state_enabled());
     }
 }
