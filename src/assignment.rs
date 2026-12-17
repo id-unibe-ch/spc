@@ -313,7 +313,7 @@ fn search_form<'a>(value: &'a Value, table: &str, sys_id: &str) -> Option<&'a Va
     }
 }
 
-fn parse_field(fields: &Value, name: &str) -> anyhow::Result<AssignmentField> {
+pub(crate) fn parse_field(fields: &Value, name: &str) -> anyhow::Result<AssignmentField> {
     let field = fields
         .get(name)
         .filter(|field| field.is_object())
@@ -362,6 +362,31 @@ pub fn picker_items(choices: &[Choice], current: &str) -> (Vec<String>, usize) {
             .map_or(0, |index| index + 1)
     };
     (labels, default)
+}
+
+/// Picker labels for a mandatory field (no "Unassigned"), and the index of the current value.
+pub fn required_picker_items(choices: &[Choice], current: &str) -> (Vec<String>, usize) {
+    let labels = choices.iter().map(Choice::label).collect();
+    let default = choices
+        .iter()
+        .position(|choice| choice.sys_id == current)
+        .unwrap_or(0);
+    (labels, default)
+}
+
+/// Puts the field's current value first if the choice list does not offer it, so it can be kept.
+pub fn with_current(mut choices: Vec<Choice>, field: &AssignmentField) -> Vec<Choice> {
+    if !field.value.is_empty() && !choices.iter().any(|choice| choice.sys_id == field.value) {
+        choices.insert(
+            0,
+            Choice {
+                sys_id: field.value.clone(),
+                name: field.display().to_owned(),
+                email: String::new(),
+            },
+        );
+    }
+    choices
 }
 
 /// Maps a picker index (0 = "Unassigned") to the chosen target.
@@ -532,6 +557,26 @@ mod tests {
         assert_eq!(selected_target(&choices, 0).unwrap(), Target::unassigned());
         assert_eq!(selected_target(&choices, 2).unwrap().sys_id, OTHER);
         assert!(selected_target(&choices, 3).is_err());
+    }
+
+    #[test]
+    fn required_picker_omits_unassigned_and_keeps_current_value() {
+        let choices = vec![choice(GROUP, "Servicedesk")];
+
+        assert_eq!(
+            required_picker_items(&choices, GROUP),
+            (vec!["Servicedesk".to_owned()], 0)
+        );
+        assert_eq!(required_picker_items(&choices, "unknown").1, 0);
+
+        let kept = with_current(choices.clone(), &field(OTHER, "Systeme"));
+        assert_eq!(
+            kept,
+            vec![choice(OTHER, "Systeme"), choice(GROUP, "Servicedesk")]
+        );
+        assert_eq!(required_picker_items(&kept, GROUP).1, 1);
+        assert_eq!(with_current(choices.clone(), &field(GROUP, "x")), choices);
+        assert_eq!(with_current(choices.clone(), &field("", "")), choices);
     }
 
     #[test]

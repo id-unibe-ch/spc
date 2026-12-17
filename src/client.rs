@@ -14,6 +14,10 @@ use crate::assignment::{
     AssignmentForm, AssignmentUpdate, Choice, UpdatedAssignment, encoded_query,
     parse_assignment_form, parse_choices, parse_member_ids, parse_update_response,
 };
+use crate::categorization::{
+    CategorizationForm, CategorizationUpdate, UpdatedCategorization, parse_categorization_form,
+    parse_categorization_response,
+};
 use crate::credentials::LoginProfile;
 use crate::images::{Attachment, is_valid_sys_id};
 use crate::journal::JournalEntry;
@@ -40,6 +44,10 @@ const FORM_PAGE_ID: &str = "form";
 const GROUP_PATH: &str = "/api/now/table/sys_user_group";
 const GROUP_MEMBER_PATH: &str = "/api/now/table/sys_user_grmember";
 const USER_PATH: &str = "/api/now/table/sys_user";
+const SERVICE_PATH: &str = "/api/now/table/cmdb_ci_service_business";
+const OFFERING_PATH: &str = "/api/now/table/service_offering";
+/// Operational services and offerings only, like the portal's service filters.
+const OPERATIONAL: &str = "operational_status=1^nameISNOTEMPTY^ORDERBYname";
 const CHOICE_LIMIT: &str = "10000";
 /// Keeps `sys_idIN` queries well below common URL length limits.
 const USER_ID_CHUNK: usize = 100;
@@ -214,6 +222,47 @@ impl ServiceNowClient {
         .await
     }
 
+    /// Loads service, service offering, and assignment fields from the portal form.
+    pub async fn categorization_form(
+        &self,
+        kind: TicketKind,
+        sys_id: &str,
+    ) -> anyhow::Result<CategorizationForm> {
+        let body = self.portal_page(FORM_PAGE_ID, kind, sys_id).await?;
+        parse_categorization_form(&body, kind, sys_id)
+    }
+
+    /// Lists operational business services.
+    pub async fn business_services(&self) -> anyhow::Result<Vec<Choice>> {
+        self.choices(SERVICE_PATH, OPERATIONAL.to_owned()).await
+    }
+
+    /// Lists operational offerings of the business service `service_sys_id`.
+    pub async fn service_offerings(&self, service_sys_id: &str) -> anyhow::Result<Vec<Choice>> {
+        if !is_valid_sys_id(service_sys_id) {
+            bail!("service sys_id is invalid");
+        }
+        self.choices(
+            OFFERING_PATH,
+            format!("parent={service_sys_id}^{OPERATIONAL}"),
+        )
+        .await
+    }
+
+    async fn choices(&self, path: &str, query: String) -> anyhow::Result<Vec<Choice>> {
+        let body = self
+            .get(
+                path,
+                &[
+                    ("sysparm_query", query),
+                    ("sysparm_fields", "sys_id,name".to_owned()),
+                    ("sysparm_limit", CHOICE_LIMIT.to_owned()),
+                ],
+            )
+            .await?;
+        parse_choices(&body)
+    }
+
     /// Lists assignment groups permitted by the field's reference qualifier.
     pub async fn assignment_groups(&self, qualifier: &str) -> anyhow::Result<Vec<Choice>> {
         let body = self
@@ -312,6 +361,53 @@ impl ServiceNowClient {
         let updated = parse_update_response(&body)?;
         updated.verify(update)?;
         Ok(updated)
+    }
+
+    /// Updates service, offering, and assignment fields in one request and returns the stored values.
+    pub async fn update_categorization(
+        &self,
+        kind: TicketKind,
+        sys_id: &str,
+        update: &CategorizationUpdate,
+    ) -> anyhow::Result<UpdatedCategorization> {
+        ensure_sys_id(kind, sys_id)?;
+        if update.is_empty() {
+            bail!("no categorization change to apply");
+        }
+        for (field, target) in [
+            ("service", &update.service),
+            ("service offering", &update.offering),
+            ("assignment group", &update.assignment.assignment_group),
+        ] {
+            if let Some(target) = target
+                && !is_valid_sys_id(&target.sys_id)
+            {
+                bail!("{field} sys_id is invalid");
+            }
+        }
+        if let Some(user) = &update.assignment.assigned_to
+            && !user.sys_id.is_empty()
+            && !is_valid_sys_id(&user.sys_id)
+        {
+            bail!("assignee sys_id is invalid");
+        }
+        if update
+            .assignment
+            .work_note
+            .as_deref()
+            .is_none_or(|note| note.trim().is_empty())
+        {
+            bail!("a work note is required when recategorizing");
+        }
+        let body = self
+            .patch_record(
+                kind,
+                sys_id,
+                "number,business_service,service_offering,assignment_group,assigned_to",
+                update.body(),
+            )
+            .await?;
+        parse_categorization_response(&body)
     }
 
     /// Adds a work note or customer-visible comment to a record.
@@ -576,6 +672,7 @@ mod tests {
 
     use super::{CurrentUser, ServiceNowClient};
     use crate::assignment::{AssignmentUpdate, Target};
+    use crate::categorization::CategorizationUpdate;
     use crate::credentials::LoginProfile;
     use crate::journal::{JournalEntry, JournalKind};
     use crate::resolution::{FieldChoice, Resolution};
@@ -869,6 +966,110 @@ mod tests {
         assert!(client.assignable_users("", "x^y").await.is_err());
         members.assert_async().await;
         users.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn lists_operational_services_and_offerings_of_service() {
+        let mut server = Server::new_async().await;
+        let services = server
+            .mock("GET", "/api/now/table/cmdb_ci_service_business")
+            .match_query(Matcher::AllOf(vec![
+                Matcher::UrlEncoded(
+                    "sysparm_query".into(),
+                    "operational_status=1^nameISNOTEMPTY^ORDERBYname".into(),
+                ),
+                Matcher::UrlEncoded("sysparm_fields".into(), "sys_id,name".into()),
+            ]))
+            .with_body(r#"{"result":[{"sys_id":"svc1","name":"Cloud platforms"}]}"#)
+            .create_async()
+            .await;
+        let offerings = server
+            .mock("GET", "/api/now/table/service_offering")
+            .match_query(Matcher::UrlEncoded(
+                "sysparm_query".into(),
+                "parent=svc1^operational_status=1^nameISNOTEMPTY^ORDERBYname".into(),
+            ))
+            .with_body(r#"{"result":[{"sys_id":"so1","name":"Microsoft Azure"}]}"#)
+            .create_async()
+            .await;
+        let client = client(&server);
+
+        assert_eq!(
+            client.business_services().await.unwrap()[0].name,
+            "Cloud platforms"
+        );
+        assert_eq!(
+            client.service_offerings("svc1").await.unwrap()[0].sys_id,
+            "so1"
+        );
+        assert!(client.service_offerings("svc1^ORx").await.is_err());
+        services.assert_async().await;
+        offerings.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn patches_categorization_fields_with_work_note_in_one_request() {
+        let mut server = Server::new_async().await;
+        let patch = server
+            .mock("PATCH", "/api/now/table/sn_customerservice_unibe_case/abc123")
+            .match_query(Matcher::UrlEncoded(
+                "sysparm_fields".into(),
+                "number,business_service,service_offering,assignment_group,assigned_to".into(),
+            ))
+            .match_body(Matcher::Json(serde_json::json!({
+                "business_service": "svc2",
+                "service_offering": "so2",
+                "assignment_group": "grp1",
+                "work_notes": "Recategorized"
+            })))
+            .with_body(r#"{"result":{"number":"UniBe001","business_service":{"value":"svc2","display_value":"Cloud"},"service_offering":{"value":"so2","display_value":"Azure"},"assignment_group":{"value":"grp9","display_value":"Reset"},"assigned_to":""}}"#)
+            .expect(1)
+            .create_async()
+            .await;
+        let target = |sys_id: &str| Target {
+            sys_id: sys_id.into(),
+            label: sys_id.into(),
+        };
+        let update = CategorizationUpdate {
+            service: Some(target("svc2")),
+            offering: Some(target("so2")),
+            assignment: AssignmentUpdate {
+                assignment_group: Some(target("grp1")),
+                work_note: Some("Recategorized".into()),
+                ..AssignmentUpdate::default()
+            },
+        };
+        let client = client(&server);
+
+        let updated = client
+            .update_categorization(TicketKind::UniBeCase, "abc123", &update)
+            .await
+            .unwrap();
+
+        assert_eq!(updated.service_offering.display(), "Azure");
+        assert_eq!(updated.differences(&update).len(), 1);
+        for invalid in [
+            CategorizationUpdate {
+                assignment: AssignmentUpdate {
+                    work_note: None,
+                    ..update.assignment.clone()
+                },
+                ..update.clone()
+            },
+            CategorizationUpdate {
+                offering: Some(Target::unassigned()),
+                ..update.clone()
+            },
+            CategorizationUpdate::default(),
+        ] {
+            assert!(
+                client
+                    .update_categorization(TicketKind::UniBeCase, "abc123", &invalid)
+                    .await
+                    .is_err()
+            );
+        }
+        patch.assert_async().await;
     }
 
     #[tokio::test]

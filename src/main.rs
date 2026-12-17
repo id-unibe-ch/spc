@@ -1,5 +1,6 @@
 mod activity;
 mod assignment;
+mod categorization;
 mod cli;
 mod client;
 mod commands;

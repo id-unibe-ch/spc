@@ -9,8 +9,10 @@ use termimad::MadSkin;
 use crate::activity::{ActivityEntry, activity_markdown, parse_journal};
 use crate::assignment::{
     AssignmentForm, AssignmentUpdate, Choice, Target, assignee_update, default_work_note, find_me,
-    group_update, normalize_work_note, picker_items, selected_target,
+    group_update, normalize_work_note, picker_items, required_picker_items, selected_target,
+    with_current,
 };
+use crate::categorization::{self, CategorizationUpdate};
 use crate::client::ServiceNowClient;
 use crate::credentials::KeyringCredentialStore;
 use crate::description::description_markdown;
@@ -41,6 +43,8 @@ pub enum TicketAction {
     AssignmentGroup(AssignmentGroupArgs),
     /// Change the person a ticket is assigned to
     AssignedTo(AssignedToArgs),
+    /// Change service, service offering, and assignment group in one update
+    Categorize(CategorizeArgs),
     /// Add an internal work note (opens $VISUAL/$EDITOR)
     WorkNote(WorkNoteArgs),
     /// Add an additional comment that is sent to the customer (opens $VISUAL/$EDITOR)
@@ -64,6 +68,7 @@ impl TicketCommand {
             TicketAction::Images(args) => args.run(kind).await,
             TicketAction::AssignmentGroup(args) => args.run(kind).await,
             TicketAction::AssignedTo(args) => args.run(kind).await,
+            TicketAction::Categorize(args) => args.run(kind).await,
             TicketAction::WorkNote(args) => args.run(kind).await,
             TicketAction::Reply(args) => args.run(kind).await,
             TicketAction::Resolve(args) => args.run(kind).await,
@@ -400,6 +405,139 @@ impl AssignedToArgs {
 }
 
 #[derive(Debug, Args)]
+pub struct CategorizeArgs {
+    /// Ticket number (e.g. INC0012345 or UniBe0003963)
+    pub number: String,
+    /// Work note to add (default: editor prefilled with the list of changes)
+    #[arg(long, short = 'm', value_name = "TEXT")]
+    pub work_note: Option<String>,
+}
+
+impl CategorizeArgs {
+    pub async fn run(self, kind: TicketKind) -> anyhow::Result<()> {
+        require_terminal(
+            interactive_terminal(),
+            "choose a service and service offering",
+        )?;
+        let number = normalize_number(kind, &self.number)?;
+        let client = client()?;
+        let ticket = client.ticket(kind, number).await?;
+        let mut form = client.categorization_form(kind, &ticket.sys_id).await?;
+        if form.assignment.number.is_empty() {
+            form.assignment.number = ticket.number.clone();
+        }
+        let number = form.assignment.number.clone();
+        ensure_editable(&number, form.service.readonly, "service")?;
+        ensure_editable(&number, form.offering.readonly, "service offering")?;
+        ensure_editable(
+            &number,
+            form.assignment.assignment_group.readonly,
+            "assignment group",
+        )?;
+
+        let services = client
+            .business_services()
+            .await
+            .context("could not load services")?;
+        let services = with_current(services, &form.service);
+        let Some(service) = pick_required("Service", &services, &form.service.value)? else {
+            return Ok(());
+        };
+
+        let offerings = client
+            .service_offerings(&service.sys_id)
+            .await
+            .context("could not load service offerings")?;
+        let offerings = if service.sys_id == form.service.value {
+            with_current(offerings, &form.offering)
+        } else {
+            offerings
+        };
+        if offerings.is_empty() {
+            bail!(
+                "service {} has no operational service offerings",
+                service.label
+            );
+        }
+        let Some(offering) = pick_required("Service offering", &offerings, &form.offering.value)?
+        else {
+            return Ok(());
+        };
+
+        let group_field = &form.assignment.assignment_group;
+        let groups = client
+            .assignment_groups(&group_field.qualifier)
+            .await
+            .context("could not load assignment groups")?;
+        let groups = with_current(groups, group_field);
+        let Some(group) = pick_required("Assignment group", &groups, &group_field.value)? else {
+            return Ok(());
+        };
+        let valid_users =
+            if group.sys_id == group_field.value || form.assignment.assigned_to.value.is_empty() {
+                None
+            } else {
+                Some(
+                    client
+                        .assignable_users(&form.assignment.assigned_to.qualifier, &group.sys_id)
+                        .await
+                        .context("could not check the assignee against the new group")?,
+                )
+            };
+        let assignment = group_update(&form.assignment, group, valid_users.as_deref());
+        if assignment.assigned_to.is_some() {
+            ensure_editable(&number, form.assignment.assigned_to.readonly, "assignee")?;
+        }
+
+        let mut update = CategorizationUpdate::new(&form, service, offering, assignment);
+        if update.is_empty() {
+            println!("No change.");
+            return Ok(());
+        }
+        let help = editor_help(
+            &ticket_title(&ticket),
+            "Work note (internal) explaining the recategorization.",
+        );
+        let Some(note) = compose(
+            self.work_note,
+            &update.default_work_note(kind, &form),
+            &help,
+        )?
+        else {
+            println!("Aborted: a work note is required.");
+            return Ok(());
+        };
+        update.assignment.work_note = Some(categorization::normalize_work_note(&note)?);
+
+        eprintln!("{number}:");
+        for line in update.describe(&form) {
+            eprintln!("  {line}");
+        }
+        if !confirm("Apply this change?")? {
+            println!("Cancelled.");
+            return Ok(());
+        }
+        let updated = client
+            .update_categorization(kind, &form.assignment.sys_id, &update)
+            .await?;
+        let number = if updated.number.is_empty() {
+            &number
+        } else {
+            &updated.number
+        };
+        println!("Updated {number}:");
+        println!("  Service: {}", display(&updated.business_service));
+        println!("  Service offering: {}", display(&updated.service_offering));
+        println!("  Assignment group: {}", updated.assignment_group.display());
+        println!("  Assigned to: {}", updated.assigned_to.display());
+        for difference in updated.differences(&update) {
+            eprintln!("warning: ServiceNow changed the requested value. {difference}");
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Args)]
 pub struct WorkNoteArgs {
     /// Ticket number (e.g. INC0012345 or UniBe0003963)
     pub number: String,
@@ -638,6 +776,26 @@ fn pick(prompt: &str, choices: &[Choice], current: &str) -> anyhow::Result<Optio
     selection
         .map(|index| selected_target(choices, index))
         .transpose()
+}
+
+/// Opens a picker for a mandatory field (no "Unassigned"); `None` means the user cancelled.
+fn pick_required(
+    prompt: &str,
+    choices: &[Choice],
+    current: &str,
+) -> anyhow::Result<Option<Target>> {
+    if choices.is_empty() {
+        bail!("there is no {} to choose from", prompt.to_lowercase());
+    }
+    let (labels, default) = required_picker_items(choices, current);
+    let selection = dialoguer::FuzzySelect::new()
+        .with_prompt(format!("{prompt} (type to filter, Esc to cancel)"))
+        .items(&labels)
+        .default(default)
+        .interact_opt()?;
+    Ok(selection
+        .and_then(|index| choices.get(index))
+        .map(Target::from_choice))
 }
 
 async fn confirm_and_apply(

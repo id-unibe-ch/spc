@@ -103,6 +103,15 @@ mod tests {
                 "-m",
                 "Fixed",
             ],
+            &["spc", "incident", "categorize", "INC001"],
+            &[
+                "spc",
+                "case",
+                "categorize",
+                "UniBe001",
+                "-m",
+                "Recategorized",
+            ],
             &[
                 "spc",
                 "incident",
@@ -116,6 +125,7 @@ mod tests {
         }
         for args in [
             &["spc", "incident", "work-note"][..],
+            &["spc", "incident", "categorize"],
             &["spc", "incident", "reply", "INC001", "--code", "x"],
             &["spc", "incident", "resolve"],
         ] {
