@@ -4,7 +4,11 @@
 }:
 
 {
-  packages = [ pkgs.git ];
+  packages = [
+    pkgs.git
+    pkgs.google-chrome
+    pkgs.chromedriver
+  ];
   languages.rust.enable = true;
 
   git-hooks.hooks = {
