@@ -16,6 +16,10 @@ If you have [Nix](https://nixos.org/download/) installed, add `spc` to your user
 nix profile install github:id-unibe-ch/spc
 ```
 
+Nix installs include Google Chrome and a matching ChromeDriver for `spc login`.
+Google Chrome has an unfree license; this flake permits it only for that package.
+Compatible browser and driver executables already on your `PATH` take precedence.
+
 Or try it without installing:
 
 ```sh
@@ -34,10 +38,10 @@ Download the archive for your system from [GitHub Releases](https://github.com/i
 
 Extract the archive, then put the `spc` program somewhere on your `PATH`, such as `/usr/local/bin`.
 
-## Requirements
+## Requirements for release archives
 
-- **Google Chrome** installed on your computer.
-- **ChromeDriver** installed and available on your `PATH`.
+If you install a standalone release archive instead of using Nix, install
+**Google Chrome** and make **ChromeDriver** available on your `PATH`.
 
 ## Your first steps
 

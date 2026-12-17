@@ -18,9 +18,10 @@
       mkSpc =
         pkgs:
         let
-          # `spc login` starts chromedriver from PATH. It is appended so a
-          # user-installed chromedriver matching the local Chrome wins.
-          withChromedriver = lib.meta.availableOn pkgs.stdenv.hostPlatform pkgs.chromedriver;
+          browserPkgs = import nixpkgs {
+            system = pkgs.stdenv.hostPlatform.system;
+            config.allowUnfreePredicate = pkg: lib.getName pkg == "google-chrome";
+          };
         in
         pkgs.rustPlatform.buildRustPackage {
           pname = cargoToml.package.name;
@@ -38,7 +39,10 @@
           cargoLock.lockFile = ./Cargo.lock;
 
           buildInputs = [ pkgs.aws-lc ];
-          nativeBuildInputs = [ pkgs.pkg-config ] ++ lib.optional withChromedriver pkgs.makeWrapper;
+          nativeBuildInputs = [
+            pkgs.pkg-config
+            pkgs.makeWrapper
+          ];
           # The HTTP client loads the system CA store even for local mock servers.
           nativeCheckInputs = [ pkgs.cacert ];
           # Nix may run builders on a zero-width pseudo-terminal, which makes
@@ -47,8 +51,15 @@
             if [ -t 1 ]; then stty cols 200 rows 50 <&1 2>/dev/null || true; fi
           '';
 
-          postInstall = lib.optionalString withChromedriver ''
-            wrapProgram $out/bin/spc --suffix PATH : ${lib.makeBinPath [ pkgs.chromedriver ]}
+          postInstall = ''
+            wrapProgram $out/bin/spc \
+              --set-default SPC_CHROME_BINARY ${lib.getExe browserPkgs.google-chrome} \
+              --suffix PATH : ${
+                lib.makeBinPath [
+                  browserPkgs.google-chrome
+                  browserPkgs.chromedriver
+                ]
+              }
           '';
 
           meta = {

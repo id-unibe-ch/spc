@@ -68,3 +68,12 @@ jobs:
       - run: nix flake check -L
       - run: nix build -L
       - run: ./result/bin/spc --help
+      - name: Check bundled browser and driver
+        run: |
+          grep -q 'SPC_CHROME_BINARY' ./result/bin/spc
+          browser=$(grep -oE '/nix/store/[^/]+-google-chrome-[^/]+/bin/google-chrome-stable' ./result/bin/spc | head -n 1)
+          driver_dir=$(grep -oE '/nix/store/[^/]+-chromedriver-[^/]+/bin' ./result/bin/spc | head -n 1)
+          test -x "$browser"
+          test -x "$driver_dir/chromedriver"
+          nix-store --query --requisites ./result | grep -q 'google-chrome-'
+          nix-store --query --requisites ./result | grep -q 'chromedriver-'

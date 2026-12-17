@@ -1,6 +1,12 @@
-use std::time::{Duration, Instant};
+use std::{
+    env,
+    ffi::OsStr,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
 
-use anyhow::bail;
+use anyhow::{Context, bail};
 use clap::Args;
 use thirtyfour::manager::BrowserKind;
 use thirtyfour::prelude::*;
@@ -26,7 +32,16 @@ struct Session {
 
 impl LoginCommand {
     pub async fn run(self) -> anyhow::Result<()> {
-        let caps = DesiredCapabilities::chrome();
+        let mut caps = DesiredCapabilities::chrome();
+        if let Some(bundled) = env::var_os("SPC_CHROME_BINARY") {
+            let path = env::var_os("PATH").unwrap_or_default();
+            let binary = preferred_chrome_binary(Path::new(&bundled), &path);
+            caps.set_binary(
+                binary
+                    .to_str()
+                    .context("Chrome binary path is not valid UTF-8")?,
+            )?;
+        }
         let driver = WebDriver::managed(caps)
             .driver_binary(BrowserKind::Chrome, "chromedriver")
             .await?;
@@ -46,6 +61,40 @@ impl LoginCommand {
         println!("Login saved.");
         Ok(())
     }
+}
+
+fn preferred_chrome_binary(bundled: &Path, path: &OsStr) -> PathBuf {
+    for dir in env::split_paths(path).filter(|dir| Some(dir.as_path()) != bundled.parent()) {
+        for name in ["google-chrome-stable", "google-chrome"] {
+            let binary = dir.join(name);
+            if executable(&binary) {
+                return binary;
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let system_chrome =
+            Path::new("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome");
+        if executable(system_chrome) {
+            return system_chrome.to_path_buf();
+        }
+        if let Some(home) = env::var_os("HOME") {
+            let user_chrome = Path::new(&home)
+                .join("Applications/Google Chrome.app/Contents/MacOS/Google Chrome");
+            if executable(&user_chrome) {
+                return user_chrome;
+            }
+        }
+    }
+
+    bundled.to_path_buf()
+}
+
+fn executable(path: &Path) -> bool {
+    path.metadata()
+        .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
 }
 
 async fn read_js_var(driver: &WebDriver) -> WebDriverResult<Option<String>> {
@@ -81,5 +130,38 @@ async fn wait_for_session(driver: &WebDriver) -> anyhow::Result<Session> {
             );
         }
         tokio::time::sleep(POLL_INTERVAL).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    use super::*;
+
+    #[test]
+    fn local_chrome_overrides_bundled_browser() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let bundled_dir = temp.path().join("bundled");
+        fs::create_dir(&bundled_dir)?;
+        let bundled = bundled_dir.join("google-chrome-stable");
+        let local = temp.path().join("google-chrome");
+        fs::write(&local, "")?;
+        fs::set_permissions(&local, fs::Permissions::from_mode(0o755))?;
+
+        let path = env::join_paths([bundled_dir, temp.path().to_path_buf()])?;
+        assert_eq!(preferred_chrome_binary(&bundled, &path), local);
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn bundled_browser_is_used_without_local_chrome() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let bundled = temp.path().join("google-chrome-stable");
+        let path = env::join_paths([temp.path()])?;
+
+        assert_eq!(preferred_chrome_binary(&bundled, &path), bundled);
+        Ok(())
     }
 }
