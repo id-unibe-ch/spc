@@ -16,25 +16,26 @@ use crate::assignment::{
 };
 use crate::credentials::LoginProfile;
 use crate::images::{Attachment, is_valid_sys_id};
-use crate::incident::{
-    Incident, IncidentListRequest, IncidentSummary, parse_list_response, parse_lookup_response,
-};
 use crate::journal::JournalEntry;
 use crate::resolution::{
-    Resolution, ResolutionForm, ResolvedIncident, parse_resolution_form, parse_resolve_response,
+    Resolution, ResolutionForm, ResolvedTicket, parse_resolution_form, parse_resolve_response,
+};
+use crate::ticket::TicketKind;
+use crate::ticket::{
+    ListRequest, Ticket, TicketSummary, parse_list_response, parse_lookup_response,
 };
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 const CURRENT_USER_PATH: &str = "/api/now/ui/user/current_user";
 const TOKEN_HEADER: &str = "X-UserToken";
 const COOKIE_NAME: &str = "glide_user_activity";
-const INCIDENT_PATH: &str = "/api/now/table/incident";
+const TABLE_PATH: &str = "/api/now/table";
 const ATTACHMENT_PATH: &str = "/api/now/attachment";
 const MAX_DOWNLOAD_BYTES: usize = 25 * 1024 * 1024;
-const INCIDENT_FIELDS: &str = "sys_id,number,short_description,state,priority,impact,urgency,caller_id,u_affected_user,opened_by,company,assigned_to,assignment_group,u_description_html,description,u_technical_service,service_offering,business_service,comments_and_work_notes";
+const TICKET_FIELDS: &str = "sys_id,number,short_description,state,priority,impact,urgency,caller_id,u_affected_user,opened_by,company,assigned_to,assignment_group,u_description_html,description,u_technical_service,service_offering,business_service,comments_and_work_notes";
 const PORTAL_PAGE_PATH: &str = "/api/now/sp/page";
 const TICKET_PAGE_ID: &str = "ticket";
-const INCIDENT_LIST_FIELDS: &str = "number,short_description,state,priority,assignment_group";
+const TICKET_LIST_FIELDS: &str = "number,short_description,state,priority,assignment_group";
 const FORM_PAGE_ID: &str = "form";
 const GROUP_PATH: &str = "/api/now/table/sys_user_group";
 const GROUP_MEMBER_PATH: &str = "/api/now/table/sys_user_grmember";
@@ -129,84 +130,85 @@ impl ServiceNowClient {
         Ok(envelope.result)
     }
 
-    pub async fn list_incidents(
+    pub async fn list(
         &self,
-        request: IncidentListRequest,
-    ) -> anyhow::Result<Vec<IncidentSummary>> {
+        kind: TicketKind,
+        request: ListRequest,
+    ) -> anyhow::Result<Vec<TicketSummary>> {
         let body = self
             .get(
-                INCIDENT_PATH,
+                &table_path(kind),
                 &[
                     ("sysparm_query", "ORDERBYDESCnumber".to_owned()),
                     ("sysparm_limit", request.limit.to_string()),
                     ("sysparm_offset", request.offset.to_string()),
-                    ("sysparm_fields", INCIDENT_LIST_FIELDS.to_owned()),
+                    ("sysparm_fields", TICKET_LIST_FIELDS.to_owned()),
                     ("sysparm_display_value", "true".to_owned()),
                 ],
             )
             .await?;
-        parse_list_response(&body)
+        parse_list_response(&body, kind)
     }
 
-    pub async fn incident(&self, number: &str) -> anyhow::Result<Incident> {
+    pub async fn ticket(&self, kind: TicketKind, number: &str) -> anyhow::Result<Ticket> {
         let body = self
             .get(
-                INCIDENT_PATH,
+                &table_path(kind),
                 &[
                     ("sysparm_query", format!("number={number}")),
                     ("sysparm_limit", "2".to_owned()),
-                    ("sysparm_fields", INCIDENT_FIELDS.to_owned()),
+                    ("sysparm_fields", TICKET_FIELDS.to_owned()),
                     ("sysparm_display_value", "true".to_owned()),
                 ],
             )
             .await?;
-        parse_lookup_response(&body, number)
+        parse_lookup_response(&body, kind, number)
     }
 
-    /// Loads the incident's activity stream from the Service Portal ticket page.
-    /// Returns `None` if the page does not contain a stream for this incident.
-    pub async fn incident_activity(
+    /// Loads the activity stream from the Service Portal ticket page.
+    /// Returns `None` if the page does not contain a stream for this record.
+    pub async fn activity(
         &self,
-        incident_sys_id: &str,
+        kind: TicketKind,
+        sys_id: &str,
     ) -> anyhow::Result<Option<Vec<ActivityEntry>>> {
-        if !is_valid_sys_id(incident_sys_id) {
-            bail!("incident sys_id is invalid");
-        }
-        let body = self
-            .get(
-                PORTAL_PAGE_PATH,
-                &[
-                    ("id", TICKET_PAGE_ID.to_owned()),
-                    ("table", "incident".to_owned()),
-                    ("sys_id", incident_sys_id.to_owned()),
-                ],
-            )
-            .await?;
-        parse_portal_stream(&body, incident_sys_id)
+        let body = self.portal_page(TICKET_PAGE_ID, kind, sys_id).await?;
+        parse_portal_stream(&body, sys_id)
     }
 
     /// Loads current assignment values and evaluated reference qualifiers from the portal form.
-    pub async fn assignment_form(&self, incident_sys_id: &str) -> anyhow::Result<AssignmentForm> {
-        let body = self.form_page(incident_sys_id).await?;
-        parse_assignment_form(&body, incident_sys_id)
+    pub async fn assignment_form(
+        &self,
+        kind: TicketKind,
+        sys_id: &str,
+    ) -> anyhow::Result<AssignmentForm> {
+        let body = self.portal_page(FORM_PAGE_ID, kind, sys_id).await?;
+        parse_assignment_form(&body, kind, sys_id)
     }
 
     /// Loads the current state and the selectable resolution codes from the portal form.
-    pub async fn resolution_form(&self, incident_sys_id: &str) -> anyhow::Result<ResolutionForm> {
-        let body = self.form_page(incident_sys_id).await?;
-        parse_resolution_form(&body, incident_sys_id)
+    pub async fn resolution_form(
+        &self,
+        kind: TicketKind,
+        sys_id: &str,
+    ) -> anyhow::Result<ResolutionForm> {
+        let body = self.portal_page(FORM_PAGE_ID, kind, sys_id).await?;
+        parse_resolution_form(&body, kind, sys_id)
     }
 
-    async fn form_page(&self, incident_sys_id: &str) -> anyhow::Result<Vec<u8>> {
-        if !is_valid_sys_id(incident_sys_id) {
-            bail!("incident sys_id is invalid");
-        }
+    async fn portal_page(
+        &self,
+        page_id: &str,
+        kind: TicketKind,
+        sys_id: &str,
+    ) -> anyhow::Result<Vec<u8>> {
+        ensure_sys_id(kind, sys_id)?;
         self.get(
             PORTAL_PAGE_PATH,
             &[
-                ("id", FORM_PAGE_ID.to_owned()),
-                ("table", "incident".to_owned()),
-                ("sys_id", incident_sys_id.to_owned()),
+                ("id", page_id.to_owned()),
+                ("table", kind.table().to_owned()),
+                ("sys_id", sys_id.to_owned()),
             ],
         )
         .await
@@ -280,15 +282,14 @@ impl ServiceNowClient {
         Ok(users)
     }
 
-    /// Updates only the assignment fields of an incident and returns the stored values.
+    /// Updates only the assignment fields of a record and returns the stored values.
     pub async fn update_assignment(
         &self,
-        incident_sys_id: &str,
+        kind: TicketKind,
+        sys_id: &str,
         update: &AssignmentUpdate,
     ) -> anyhow::Result<UpdatedAssignment> {
-        if !is_valid_sys_id(incident_sys_id) {
-            bail!("incident sys_id is invalid");
-        }
+        ensure_sys_id(kind, sys_id)?;
         if update.is_empty() {
             bail!("no assignment change to apply");
         }
@@ -301,8 +302,9 @@ impl ServiceNowClient {
             }
         }
         let body = self
-            .patch_incident(
-                incident_sys_id,
+            .patch_record(
+                kind,
+                sys_id,
                 "number,assignment_group,assigned_to",
                 update.body(),
             )
@@ -312,56 +314,56 @@ impl ServiceNowClient {
         Ok(updated)
     }
 
-    /// Adds a work note or customer-visible comment to an incident.
+    /// Adds a work note or customer-visible comment to a record.
     pub async fn add_journal(
         &self,
-        incident_sys_id: &str,
+        kind: TicketKind,
+        sys_id: &str,
         entry: &JournalEntry,
     ) -> anyhow::Result<()> {
-        if !is_valid_sys_id(incident_sys_id) {
-            bail!("incident sys_id is invalid");
-        }
+        ensure_sys_id(kind, sys_id)?;
         if entry.text.trim().is_empty() {
             bail!(
                 "refusing to send an empty {}",
                 entry.kind.label().to_lowercase()
             );
         }
-        self.patch_incident(incident_sys_id, "number", entry.body())
+        self.patch_record(kind, sys_id, "number", entry.body())
             .await?;
         Ok(())
     }
 
-    /// Sets the incident to Resolved with a resolution code and notes and returns the stored values.
-    pub async fn resolve_incident(
+    /// Sets the record to Resolved with a resolution code and notes and returns the stored values.
+    pub async fn resolve(
         &self,
-        incident_sys_id: &str,
+        kind: TicketKind,
+        sys_id: &str,
         resolution: &Resolution,
-    ) -> anyhow::Result<ResolvedIncident> {
-        if !is_valid_sys_id(incident_sys_id) {
-            bail!("incident sys_id is invalid");
-        }
+    ) -> anyhow::Result<ResolvedTicket> {
+        ensure_sys_id(kind, sys_id)?;
         let resolution = Resolution::new(resolution.code.clone(), &resolution.notes)?;
         let body = self
-            .patch_incident(
-                incident_sys_id,
-                "number,state,close_code",
-                resolution.body(),
+            .patch_record(
+                kind,
+                sys_id,
+                &format!("number,state,{}", kind.resolution_code_field()),
+                resolution.body(kind),
             )
             .await?;
-        let resolved = parse_resolve_response(&body)?;
+        let resolved = parse_resolve_response(&body, kind)?;
         resolved.verify(&resolution)?;
         Ok(resolved)
     }
 
-    async fn patch_incident(
+    async fn patch_record(
         &self,
-        incident_sys_id: &str,
+        kind: TicketKind,
+        sys_id: &str,
         fields: &str,
         body: serde_json::Value,
     ) -> anyhow::Result<Vec<u8>> {
         let url = self.endpoint(
-            &format!("{INCIDENT_PATH}/{incident_sys_id}"),
+            &format!("{}/{sys_id}", table_path(kind)),
             &[
                 ("sysparm_fields", fields.to_owned()),
                 ("sysparm_display_value", "all".to_owned()),
@@ -377,14 +379,13 @@ impl ServiceNowClient {
         Ok(body.to_vec())
     }
 
-    /// Lists image attachments of an incident.
+    /// Lists image attachments of a record.
     pub async fn image_attachments(
         &self,
-        incident_sys_id: &str,
+        kind: TicketKind,
+        sys_id: &str,
     ) -> anyhow::Result<Vec<Attachment>> {
-        if !is_valid_sys_id(incident_sys_id) {
-            bail!("incident sys_id is invalid");
-        }
+        ensure_sys_id(kind, sys_id)?;
         let body = self
             .get(
                 ATTACHMENT_PATH,
@@ -392,7 +393,8 @@ impl ServiceNowClient {
                     (
                         "sysparm_query",
                         format!(
-                            "table_name=incident^table_sys_id={incident_sys_id}^content_typeSTARTSWITHimage/"
+                            "table_name={}^table_sys_id={sys_id}^content_typeSTARTSWITHimage/",
+                            kind.table()
                         ),
                     ),
                     ("sysparm_fields", "sys_id,file_name,content_type".to_owned()),
@@ -505,6 +507,17 @@ impl ServiceNowClient {
     }
 }
 
+fn table_path(kind: TicketKind) -> String {
+    format!("{TABLE_PATH}/{}", kind.table())
+}
+
+fn ensure_sys_id(kind: TicketKind, sys_id: &str) -> anyhow::Result<()> {
+    if !is_valid_sys_id(sys_id) {
+        bail!("{} sys_id is invalid", kind.noun());
+    }
+    Ok(())
+}
+
 /// Extracts `error.message` and `error.detail` from a ServiceNow error response.
 fn error_message(body: &[u8]) -> Option<String> {
     let value: serde_json::Value = serde_json::from_slice(body).ok()?;
@@ -564,9 +577,9 @@ mod tests {
     use super::{CurrentUser, ServiceNowClient};
     use crate::assignment::{AssignmentUpdate, Target};
     use crate::credentials::LoginProfile;
-    use crate::incident::IncidentListRequest;
     use crate::journal::{JournalEntry, JournalKind};
     use crate::resolution::{FieldChoice, Resolution};
+    use crate::ticket::{ListRequest, TicketKind};
 
     fn client(server: &Server) -> ServiceNowClient {
         let profile = LoginProfile::new(server.url(), "token".into(), "activity".into());
@@ -595,7 +608,7 @@ mod tests {
             .await;
 
         let incidents = client(&server)
-            .list_incidents(IncidentListRequest::new(5, 10).unwrap())
+            .list(TicketKind::Incident, ListRequest::new(5, 10).unwrap())
             .await
             .unwrap();
 
@@ -618,7 +631,10 @@ mod tests {
             .create_async()
             .await;
 
-        let incident = client(&server).incident("INC001").await.unwrap();
+        let incident = client(&server)
+            .ticket(TicketKind::Incident, "INC001")
+            .await
+            .unwrap();
 
         assert_eq!(incident.u_description_html, "<p>Hi</p>");
         mock.assert_async().await;
@@ -640,11 +656,20 @@ mod tests {
             .await;
         let client = client(&server);
 
-        let activity = client.incident_activity("abc123").await.unwrap().unwrap();
+        let activity = client
+            .activity(TicketKind::Incident, "abc123")
+            .await
+            .unwrap()
+            .unwrap();
 
         assert_eq!(activity.len(), 1);
         assert_eq!(activity[0].author, "Caller");
-        assert!(client.incident_activity("a^ORx").await.is_err());
+        assert!(
+            client
+                .activity(TicketKind::Incident, "a^ORx")
+                .await
+                .is_err()
+        );
         mock.assert_async().await;
     }
 
@@ -665,7 +690,10 @@ mod tests {
                 .create_async()
                 .await;
 
-            let error = client(&server).incident("INC001").await.unwrap_err();
+            let error = client(&server)
+                .ticket(TicketKind::Incident, "INC001")
+                .await
+                .unwrap_err();
 
             assert!(error.to_string().contains(expected), "{error}");
         }
@@ -692,7 +720,10 @@ mod tests {
             .await;
         let client = client(&server);
 
-        let attachments = client.image_attachments("abc123").await.unwrap();
+        let attachments = client
+            .image_attachments(TicketKind::Incident, "abc123")
+            .await
+            .unwrap();
         let download = client
             .attachment_file(&attachments[0].sys_id)
             .await
@@ -701,7 +732,12 @@ mod tests {
         assert_eq!(attachments[0].file_name, "shot.png");
         assert_eq!(download.bytes, b"png-bytes");
         assert_eq!(download.content_type.as_deref(), Some("image/png"));
-        assert!(client.image_attachments("a^ORx").await.is_err());
+        assert!(
+            client
+                .image_attachments(TicketKind::Incident, "a^ORx")
+                .await
+                .is_err()
+        );
         list.assert_async().await;
         file.assert_async().await;
     }
@@ -782,7 +818,10 @@ mod tests {
             .await;
         let client = client(&server);
 
-        let form_data = client.assignment_form("abc123").await.unwrap();
+        let form_data = client
+            .assignment_form(TicketKind::Incident, "abc123")
+            .await
+            .unwrap();
         let choices = client
             .assignment_groups(&form_data.assignment_group.qualifier)
             .await
@@ -790,7 +829,12 @@ mod tests {
 
         assert_eq!(form_data.assignment_group.display(), "Desk");
         assert_eq!(choices[0].name, "Desk");
-        assert!(client.assignment_form("a^ORb").await.is_err());
+        assert!(
+            client
+                .assignment_form(TicketKind::Incident, "a^ORb")
+                .await
+                .is_err()
+        );
         form.assert_async().await;
         groups.assert_async().await;
     }
@@ -858,14 +902,22 @@ mod tests {
         };
         let client = client(&server);
 
-        let updated = client.update_assignment("abc123", &update).await.unwrap();
+        let updated = client
+            .update_assignment(TicketKind::Incident, "abc123", &update)
+            .await
+            .unwrap();
 
         assert_eq!(updated.assignment_group.display(), "Systeme");
         assert_eq!(updated.assigned_to.display(), "Unassigned");
-        assert!(client.update_assignment("a^b", &update).await.is_err());
         assert!(
             client
-                .update_assignment("abc123", &AssignmentUpdate::default())
+                .update_assignment(TicketKind::Incident, "a^b", &update)
+                .await
+                .is_err()
+        );
+        assert!(
+            client
+                .update_assignment(TicketKind::Incident, "abc123", &AssignmentUpdate::default())
                 .await
                 .is_err()
         );
@@ -900,7 +952,7 @@ mod tests {
                 .await;
 
             let error = client(&server)
-                .update_assignment("abc123", &update)
+                .update_assignment(TicketKind::Incident, "abc123", &update)
                 .await
                 .unwrap_err();
 
@@ -939,8 +991,16 @@ mod tests {
                     .await,
             );
             let entry = JournalEntry::new(kind, "Line 1\nLine 2\n").unwrap();
-            client(&server).add_journal("abc123", &entry).await.unwrap();
-            assert!(client(&server).add_journal("a^b", &entry).await.is_err());
+            client(&server)
+                .add_journal(TicketKind::Incident, "abc123", &entry)
+                .await
+                .unwrap();
+            assert!(
+                client(&server)
+                    .add_journal(TicketKind::Incident, "a^b", &entry)
+                    .await
+                    .is_err()
+            );
         }
         for mock in mocks {
             mock.assert_async().await;
@@ -974,7 +1034,7 @@ mod tests {
             .await;
 
         let resolved = client(&server)
-            .resolve_incident("abc123", &resolution)
+            .resolve(TicketKind::Incident, "abc123", &resolution)
             .await
             .unwrap();
 
@@ -989,7 +1049,7 @@ mod tests {
             .create_async()
             .await;
         let error = client(&server)
-            .resolve_incident("abc123", &resolution)
+            .resolve(TicketKind::Incident, "abc123", &resolution)
             .await
             .unwrap_err();
         assert!(error.to_string().contains("In Progress"), "{error}");
@@ -1005,9 +1065,80 @@ mod tests {
             .create_async()
             .await;
 
-        let form = client(&server).resolution_form("abc123").await.unwrap();
+        let form = client(&server)
+            .resolution_form(TicketKind::Incident, "abc123")
+            .await
+            .unwrap();
 
-        assert_eq!(form.close_code.choices.len(), 1);
+        assert_eq!(form.code.choices.len(), 1);
         assert!(form.ensure_resolvable().is_ok());
+    }
+
+    #[tokio::test]
+    async fn resolves_unibe_case_on_its_table_with_resolution_code() {
+        const CASE_FORM: &str = r#"{"result":{"f":{"table":"sn_customerservice_unibe_case","sys_id":"abc123","display_value":"UniBe001","_fields":{"state":{"value":"10","choices":[{"label":"Resolved","value":"6"}]},"resolution_code":{"value":"","choices":[{"label":"Solved","value":"Solved"}]}}}}}"#;
+        let mut server = Server::new_async().await;
+        let form_page = server
+            .mock("GET", "/api/now/sp/page")
+            .match_query(Matcher::AllOf(vec![
+                Matcher::UrlEncoded("id".into(), "form".into()),
+                Matcher::UrlEncoded("table".into(), "sn_customerservice_unibe_case".into()),
+            ]))
+            .with_body(CASE_FORM)
+            .create_async()
+            .await;
+        let patch = server
+            .mock("PATCH", "/api/now/table/sn_customerservice_unibe_case/abc123")
+            .match_query(Matcher::UrlEncoded(
+                "sysparm_fields".into(),
+                "number,state,resolution_code".into(),
+            ))
+            .match_body(Matcher::Json(serde_json::json!({
+                "state": "6",
+                "resolution_code": "Solved",
+                "close_notes": "Done"
+            })))
+            .with_body(r#"{"result":{"number":"UniBe001","state":{"value":"6","display_value":"Resolved"},"resolution_code":{"value":"Solved","display_value":"Solved"}}}"#)
+            .create_async()
+            .await;
+        let client = client(&server);
+
+        let form = client
+            .resolution_form(TicketKind::UniBeCase, "abc123")
+            .await
+            .unwrap();
+        let resolution =
+            Resolution::new(form.find_code("solved").unwrap().clone(), "Done").unwrap();
+        let resolved = client
+            .resolve(TicketKind::UniBeCase, "abc123", &resolution)
+            .await
+            .unwrap();
+
+        assert_eq!(form.number, "UniBe001");
+        assert_eq!(resolved.code.display_value, "Solved");
+        form_page.assert_async().await;
+        patch.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn shows_unibe_case_from_its_table() {
+        let mut server = Server::new_async().await;
+        let mock = server
+            .mock("GET", "/api/now/table/sn_customerservice_unibe_case")
+            .match_query(Matcher::UrlEncoded(
+                "sysparm_query".into(),
+                "number=UniBe001".into(),
+            ))
+            .with_body(r#"{"result":[]}"#)
+            .create_async()
+            .await;
+
+        let error = client(&server)
+            .ticket(TicketKind::UniBeCase, "UniBe001")
+            .await
+            .unwrap_err();
+
+        assert_eq!(error.to_string(), "UniBe case UniBe001 was not found");
+        mock.assert_async().await;
     }
 }

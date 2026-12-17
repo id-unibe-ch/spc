@@ -5,7 +5,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::images::is_valid_sys_id;
-use crate::incident::nullable_string;
+use crate::ticket::{TicketKind, nullable_string};
 
 pub const UNASSIGNED: &str = "Unassigned";
 
@@ -64,7 +64,7 @@ impl Choice {
     }
 }
 
-/// Field values to send in an incident update; an empty value clears the field.
+/// Field values to send in a record update; an empty value clears the field.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct AssignmentUpdate {
     pub assignment_group: Option<Target>,
@@ -267,11 +267,15 @@ pub fn parse_member_ids(body: &[u8]) -> anyhow::Result<HashSet<String>> {
         .collect())
 }
 
-/// Finds the incident form in a Service Portal `form` page response.
-pub fn parse_assignment_form(body: &[u8], sys_id: &str) -> anyhow::Result<AssignmentForm> {
+/// Finds the record's form in a Service Portal `form` page response.
+pub fn parse_assignment_form(
+    body: &[u8],
+    kind: TicketKind,
+    sys_id: &str,
+) -> anyhow::Result<AssignmentForm> {
     let page: Value =
         serde_json::from_slice(body).context("service portal returned a malformed form page")?;
-    let form = find_form(&page, sys_id).context("incident form was not found on the portal")?;
+    let form = find_form(&page, kind, sys_id)?;
     let fields = &form["_fields"];
     Ok(AssignmentForm {
         sys_id: sys_id.to_owned(),
@@ -281,18 +285,30 @@ pub fn parse_assignment_form(body: &[u8], sys_id: &str) -> anyhow::Result<Assign
     })
 }
 
-pub(crate) fn find_form<'a>(value: &'a Value, sys_id: &str) -> Option<&'a Value> {
+pub(crate) fn find_form<'a>(
+    page: &'a Value,
+    kind: TicketKind,
+    sys_id: &str,
+) -> anyhow::Result<&'a Value> {
+    search_form(page, kind.table(), sys_id)
+        .with_context(|| format!("{} form was not found on the portal", kind.noun()))
+}
+
+fn search_form<'a>(value: &'a Value, table: &str, sys_id: &str) -> Option<&'a Value> {
     match value {
         Value::Object(map) => {
-            if map.get("table").and_then(Value::as_str) == Some("incident")
+            if map.get("table").and_then(Value::as_str) == Some(table)
                 && map.get("sys_id").and_then(Value::as_str) == Some(sys_id)
                 && map.get("_fields").is_some_and(Value::is_object)
             {
                 return Some(value);
             }
-            map.values().find_map(|child| find_form(child, sys_id))
+            map.values()
+                .find_map(|child| search_form(child, table, sys_id))
         }
-        Value::Array(items) => items.iter().find_map(|child| find_form(child, sys_id)),
+        Value::Array(items) => items
+            .iter()
+            .find_map(|child| search_form(child, table, sys_id)),
         _ => None,
     }
 }
@@ -301,10 +317,10 @@ fn parse_field(fields: &Value, name: &str) -> anyhow::Result<AssignmentField> {
     let field = fields
         .get(name)
         .filter(|field| field.is_object())
-        .with_context(|| format!("incident form does not expose {name}"))?;
+        .with_context(|| format!("form does not expose {name}"))?;
     let value = text(field, "value");
     if !value.is_empty() && !is_valid_sys_id(&value) {
-        bail!("incident form returned an invalid {name} value");
+        bail!("form returned an invalid {name} value");
     }
     let qualifier = field
         .get("ed")
@@ -314,7 +330,7 @@ fn parse_field(fields: &Value, name: &str) -> anyhow::Result<AssignmentField> {
         .unwrap_or_default()
         .to_owned();
     if qualifier.chars().any(char::is_control) {
-        bail!("incident form returned an invalid {name} qualifier");
+        bail!("form returned an invalid {name} qualifier");
     }
     let flag = |key: &str| field.get(key).and_then(Value::as_bool).unwrap_or(false);
     Ok(AssignmentField {
@@ -378,8 +394,8 @@ pub fn group_update(
     }
 }
 
-pub fn default_work_note(group: &Target) -> String {
-    format!("Moving incident to {}", group.label)
+pub fn default_work_note(kind: TicketKind, group: &Target) -> String {
+    format!("Moving {} to {}", kind.noun(), group.label)
 }
 
 /// Trims the note and rejects empty text, which the group-change business rule would refuse.
@@ -401,8 +417,9 @@ pub fn assignee_update(form: &AssignmentForm, user: Target) -> AssignmentUpdate 
     }
 }
 
-/// Finds the current user among the users valid for the incident.
+/// Finds the current user among the users valid for the record.
 pub fn find_me<'a>(
+    kind: TicketKind,
     users: &'a [Choice],
     user_sys_id: &str,
     group: &str,
@@ -410,7 +427,7 @@ pub fn find_me<'a>(
     users
         .iter()
         .find(|user| user.sys_id == user_sys_id)
-        .with_context(|| format!("you cannot be assigned to incidents of {group}"))
+        .with_context(|| format!("you cannot be assigned to {} of {group}", kind.plural()))
 }
 
 /// Joins a server-provided qualifier with additional encoded-query terms.
@@ -462,7 +479,12 @@ mod tests {
             "assignment_group":{"value":"3cb15a42db1f0c5078ed3e48229619c8","displayValue":"Servicedesk","readonly":false,"reference_qual":"fallback","ed":{"qualifier":"active=true^typeLIKEabc"}},
             "assigned_to":{"value":"","displayValue":"","sys_readonly":true,"reference_qual":"roles=itil"}}}}}]}]}}"#;
 
-        let form = parse_assignment_form(body, "9bcd98084791d79029ba2959736d43c0").unwrap();
+        let form = parse_assignment_form(
+            body,
+            TicketKind::Incident,
+            "9bcd98084791d79029ba2959736d43c0",
+        )
+        .unwrap();
 
         assert_eq!(form.number, "INC001");
         assert_eq!(form.assignment_group.value, GROUP);
@@ -478,9 +500,9 @@ mod tests {
         let other = br#"{"result":{"f":{"table":"incident","sys_id":"abc","_fields":{}}}}"#;
         let invalid = br#"{"f":{"table":"incident","sys_id":"abc123","_fields":{"assignment_group":{"value":"x^ORy"},"assigned_to":{"value":""}}}}"#;
 
-        assert!(parse_assignment_form(other, "abc123").is_err());
-        assert!(parse_assignment_form(invalid, "abc123").is_err());
-        assert!(parse_assignment_form(b"{}", "abc123").is_err());
+        assert!(parse_assignment_form(other, TicketKind::Incident, "abc123").is_err());
+        assert!(parse_assignment_form(invalid, TicketKind::Incident, "abc123").is_err());
+        assert!(parse_assignment_form(b"{}", TicketKind::Incident, "abc123").is_err());
     }
 
     #[test]
@@ -548,8 +570,13 @@ mod tests {
             assignee_update(&current, Target::unassigned()).body(),
             serde_json::json!({"assigned_to": ""})
         );
-        assert_eq!(find_me(&users, USER, "Servicedesk").unwrap().name, "Kevin");
-        assert!(find_me(&users, OTHER, "Servicedesk").is_err());
+        assert_eq!(
+            find_me(TicketKind::Incident, &users, USER, "Servicedesk")
+                .unwrap()
+                .name,
+            "Kevin"
+        );
+        assert!(find_me(TicketKind::Incident, &users, OTHER, "Servicedesk").is_err());
     }
 
     #[test]
@@ -580,7 +607,8 @@ mod tests {
         let current = form(GROUP, "");
         let target = Target::from_choice(&choice(OTHER, "Systeme"));
         let mut update = group_update(&current, target.clone(), None);
-        update.work_note = Some(normalize_work_note(&default_work_note(&target)).unwrap());
+        update.work_note =
+            Some(normalize_work_note(&default_work_note(TicketKind::Incident, &target)).unwrap());
 
         assert_eq!(
             update.body(),

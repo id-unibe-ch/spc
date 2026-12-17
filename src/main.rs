@@ -7,9 +7,9 @@ mod credentials;
 mod description;
 mod editor;
 mod images;
-mod incident;
 mod journal;
 mod resolution;
+mod ticket;
 
 use clap::Parser;
 

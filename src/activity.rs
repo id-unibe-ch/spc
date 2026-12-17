@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::description::description_markdown;
-use crate::incident::nullable_string;
+use crate::ticket::nullable_string;
 
 const FIELD_CHANGES_ELEMENT: &str = "$$field_changes$$";
 const WORK_NOTES_LABEL: &str = "Work notes";

@@ -11,7 +11,6 @@ use crate::assignment::{
     AssignmentForm, AssignmentUpdate, Choice, Target, assignee_update, default_work_note, find_me,
     group_update, normalize_work_note, picker_items, selected_target,
 };
-use crate::cli::GlobalArgs;
 use crate::client::ServiceNowClient;
 use crate::credentials::KeyringCredentialStore;
 use crate::description::description_markdown;
@@ -20,35 +19,33 @@ use crate::images::{
     self, ImageRef, collect_images, description_markers, render_in_terminal, temp_file_name,
     terminal_graphics_supported, write_temp_image,
 };
-use crate::incident::{
-    Incident, IncidentListRequest, IncidentSummary, Reference, normalize_incident_number,
-};
 use crate::journal::{JournalEntry, JournalKind, quote};
 use crate::resolution::{Resolution, display};
+use crate::ticket::{ListRequest, Reference, Ticket, TicketKind, TicketSummary, normalize_number};
 
 #[derive(Debug, Args)]
-pub struct IncidentCommand {
+pub struct TicketCommand {
     #[command(subcommand)]
-    pub action: IncidentAction,
+    pub action: TicketAction,
 }
 
 #[derive(Debug, Subcommand)]
-pub enum IncidentAction {
-    /// List incidents
+pub enum TicketAction {
+    /// List tickets, newest first
     List(ListArgs),
-    /// Show a single incident
+    /// Show a single ticket
     Show(ShowArgs),
-    /// List images of an incident and open one in the browser
+    /// List images of a ticket and open one in the browser
     Images(ImagesArgs),
-    /// Change the assignment group of an incident
+    /// Change the assignment group of a ticket
     AssignmentGroup(AssignmentGroupArgs),
-    /// Change the person an incident is assigned to
+    /// Change the person a ticket is assigned to
     AssignedTo(AssignedToArgs),
     /// Add an internal work note (opens $VISUAL/$EDITOR)
     WorkNote(WorkNoteArgs),
     /// Add an additional comment that is sent to the customer (opens $VISUAL/$EDITOR)
     Reply(ReplyArgs),
-    /// Resolve an incident with a resolution code and notes
+    /// Resolve a ticket with a resolution code and notes
     Resolve(ResolveArgs),
 }
 
@@ -59,17 +56,17 @@ pub enum OutputFormat {
     Json,
 }
 
-impl IncidentCommand {
-    pub async fn run(self, global: &GlobalArgs) -> anyhow::Result<()> {
+impl TicketCommand {
+    pub async fn run(self, kind: TicketKind) -> anyhow::Result<()> {
         match self.action {
-            IncidentAction::List(args) => args.run(global).await,
-            IncidentAction::Show(args) => args.run(global).await,
-            IncidentAction::Images(args) => args.run(global).await,
-            IncidentAction::AssignmentGroup(args) => args.run(global).await,
-            IncidentAction::AssignedTo(args) => args.run(global).await,
-            IncidentAction::WorkNote(args) => args.run(global).await,
-            IncidentAction::Reply(args) => args.run(global).await,
-            IncidentAction::Resolve(args) => args.run(global).await,
+            TicketAction::List(args) => args.run(kind).await,
+            TicketAction::Show(args) => args.run(kind).await,
+            TicketAction::Images(args) => args.run(kind).await,
+            TicketAction::AssignmentGroup(args) => args.run(kind).await,
+            TicketAction::AssignedTo(args) => args.run(kind).await,
+            TicketAction::WorkNote(args) => args.run(kind).await,
+            TicketAction::Reply(args) => args.run(kind).await,
+            TicketAction::Resolve(args) => args.run(kind).await,
         }
     }
 }
@@ -79,40 +76,44 @@ fn client() -> anyhow::Result<ServiceNowClient> {
 }
 
 /// Collects description images and image attachments; attachment errors only produce a warning.
-async fn load_images(client: &ServiceNowClient, incident: &Incident) -> Vec<ImageRef> {
-    let attachments = if incident.sys_id.is_empty() {
+async fn load_images(
+    client: &ServiceNowClient,
+    kind: TicketKind,
+    ticket: &Ticket,
+) -> Vec<ImageRef> {
+    let attachments = if ticket.sys_id.is_empty() {
         Vec::new()
     } else {
         client
-            .image_attachments(&incident.sys_id)
+            .image_attachments(kind, &ticket.sys_id)
             .await
             .unwrap_or_else(|error| {
                 eprintln!("warning: could not load attachments: {error:#}");
                 Vec::new()
             })
     };
-    collect_images(
-        &incident.u_description_html,
-        client.base_url(),
-        &attachments,
-    )
+    collect_images(&ticket.u_description_html, client.base_url(), &attachments)
 }
 
 #[derive(Serialize)]
-struct IncidentDetail<'a> {
+struct TicketDetail<'a> {
     #[serde(flatten)]
-    incident: &'a Incident,
+    ticket: &'a Ticket,
     #[serde(skip_serializing_if = "Option::is_none")]
     activity: Option<&'a [ActivityEntry]>,
 }
 
 /// Loads the portal activity stream; falls back to the journal fields with a warning.
-async fn load_activity(client: &ServiceNowClient, incident: &Incident) -> Vec<ActivityEntry> {
-    let fallback = || parse_journal(&incident.comments_and_work_notes);
-    if incident.sys_id.is_empty() {
+async fn load_activity(
+    client: &ServiceNowClient,
+    kind: TicketKind,
+    ticket: &Ticket,
+) -> Vec<ActivityEntry> {
+    let fallback = || parse_journal(&ticket.comments_and_work_notes);
+    if ticket.sys_id.is_empty() {
         return fallback();
     }
-    match client.incident_activity(&incident.sys_id).await {
+    match client.activity(kind, &ticket.sys_id).await {
         Ok(Some(entries)) => entries,
         Ok(None) => {
             eprintln!("warning: activity stream not found; showing notes and comments only");
@@ -129,10 +130,10 @@ async fn load_activity(client: &ServiceNowClient, incident: &Incident) -> Vec<Ac
 
 #[derive(Debug, Args)]
 pub struct ListArgs {
-    /// Maximum number of incidents to return
+    /// Maximum number of tickets to return
     #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(u32).range(1..))]
     pub limit: u32,
-    /// Number of incidents to skip
+    /// Number of tickets to skip
     #[arg(long, default_value_t = 0)]
     pub offset: u32,
     /// Output format
@@ -141,12 +142,12 @@ pub struct ListArgs {
 }
 
 impl ListArgs {
-    pub async fn run(self, _global: &GlobalArgs) -> anyhow::Result<()> {
-        let request = IncidentListRequest::new(self.limit, self.offset)?;
-        let incidents = client()?.list_incidents(request).await?;
+    pub async fn run(self, kind: TicketKind) -> anyhow::Result<()> {
+        let request = ListRequest::new(self.limit, self.offset)?;
+        let tickets = client()?.list(kind, request).await?;
         let output = match self.format {
-            OutputFormat::Json => serde_json::to_string_pretty(&incidents)?,
-            OutputFormat::Text => format_incident_list(&incidents),
+            OutputFormat::Json => serde_json::to_string_pretty(&tickets)?,
+            OutputFormat::Text => format_list(kind, &tickets),
         };
         println!("{output}");
         Ok(())
@@ -155,7 +156,7 @@ impl ListArgs {
 
 #[derive(Debug, Args)]
 pub struct ShowArgs {
-    /// Incident number (e.g. INC0012345)
+    /// Ticket number (e.g. INC0012345 or UniBe0003963)
     pub number: String,
     /// Output format
     #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
@@ -166,36 +167,36 @@ pub struct ShowArgs {
 }
 
 impl ShowArgs {
-    pub async fn run(self, _global: &GlobalArgs) -> anyhow::Result<()> {
-        let number = normalize_incident_number(&self.number)?;
+    pub async fn run(self, kind: TicketKind) -> anyhow::Result<()> {
+        let number = normalize_number(kind, &self.number)?;
         let client = client()?;
-        let incident = client.incident(number).await?;
+        let ticket = client.ticket(kind, number).await?;
         let activity = if self.timeline {
-            Some(load_activity(&client, &incident).await)
+            Some(load_activity(&client, kind, &ticket).await)
         } else {
             None
         };
         match self.format {
             OutputFormat::Json => {
-                let detail = IncidentDetail {
-                    incident: &incident,
+                let detail = TicketDetail {
+                    ticket: &ticket,
                     activity: activity.as_deref(),
                 };
                 println!("{}", serde_json::to_string_pretty(&detail)?);
             }
             OutputFormat::Text => {
-                let images = load_images(&client, &incident).await;
+                let images = load_images(&client, kind, &ticket).await;
                 let styled = std::io::stdout().is_terminal();
-                println!("{}", format_incident_metadata(&incident));
+                println!("{}", format_metadata(kind, &ticket));
                 println!();
-                print!("{}", format_description(&incident, &images, styled));
+                print!("{}", format_description(&ticket, &images, styled));
                 if let Some(activity) = &activity {
                     println!();
                     print!("{}", format_activity(activity, styled));
                 }
                 if !images.is_empty() {
                     println!();
-                    print_images(&client, &incident.number, &images, styled).await;
+                    print_images(&client, kind, &ticket.number, &images, styled).await;
                 }
             }
         }
@@ -204,7 +205,13 @@ impl ShowArgs {
 }
 
 /// Prints the image list and, on terminals with graphics support, the images themselves.
-async fn print_images(client: &ServiceNowClient, number: &str, images: &[ImageRef], styled: bool) {
+async fn print_images(
+    client: &ServiceNowClient,
+    kind: TicketKind,
+    number: &str,
+    images: &[ImageRef],
+    styled: bool,
+) {
     let graphics = styled && terminal_graphics_supported();
     print!("{}", render_markdown("## Images\n", styled));
     for (index, image) in images.iter().enumerate() {
@@ -220,12 +227,15 @@ async fn print_images(client: &ServiceNowClient, number: &str, images: &[ImageRe
         }
     }
     println!();
-    println!("Open in browser: spc incident images {number} [--open <N>]");
+    println!(
+        "Open in browser: spc {} images {number} [--open <N>]",
+        kind.command()
+    );
 }
 
 #[derive(Debug, Args)]
 pub struct ImagesArgs {
-    /// Incident number (e.g. INC0012345)
+    /// Ticket number (e.g. INC0012345 or UniBe0003963)
     pub number: String,
     /// Open image N (1-based) in the browser without prompting
     #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
@@ -233,11 +243,11 @@ pub struct ImagesArgs {
 }
 
 impl ImagesArgs {
-    pub async fn run(self, _global: &GlobalArgs) -> anyhow::Result<()> {
-        let number = normalize_incident_number(&self.number)?;
+    pub async fn run(self, kind: TicketKind) -> anyhow::Result<()> {
+        let number = normalize_number(kind, &self.number)?;
         let client = client()?;
-        let incident = client.incident(number).await?;
-        let images = load_images(&client, &incident).await;
+        let ticket = client.ticket(kind, number).await?;
+        let images = load_images(&client, kind, &ticket).await;
         if images.is_empty() {
             println!("No images found.");
             return Ok(());
@@ -279,7 +289,7 @@ impl ImagesArgs {
         let image = &images[index];
         let download = images::fetch(&client, image).await?;
         let content_type = download.content_type.as_deref().unwrap_or_default();
-        let file_name = temp_file_name(&incident.number, index + 1, &image.name, content_type);
+        let file_name = temp_file_name(&ticket.number, index + 1, &image.name, content_type);
         let path = write_temp_image(&file_name, &download.bytes)?;
         open::that_detached(&path)
             .with_context(|| format!("failed to open {} in the browser", path.display()))?;
@@ -290,18 +300,22 @@ impl ImagesArgs {
 
 #[derive(Debug, Args)]
 pub struct AssignmentGroupArgs {
-    /// Incident number (e.g. INC0012345)
+    /// Ticket number (e.g. INC0012345 or UniBe0003963)
     pub number: String,
-    /// Work note to add (default: editor prefilled with "Moving incident to <group>")
+    /// Work note to add (default: editor prefilled with "Moving <ticket> to <group>")
     #[arg(long, short = 'm', value_name = "TEXT")]
     pub work_note: Option<String>,
 }
 
 impl AssignmentGroupArgs {
-    pub async fn run(self, _global: &GlobalArgs) -> anyhow::Result<()> {
+    pub async fn run(self, kind: TicketKind) -> anyhow::Result<()> {
         require_terminal(interactive_terminal(), "choose an assignment group")?;
-        let (client, form) = load_assignment_form(&self.number).await?;
-        ensure_editable(form.assignment_group.readonly, "assignment group")?;
+        let (client, form) = load_assignment_form(kind, &self.number).await?;
+        ensure_editable(
+            &form.number,
+            form.assignment_group.readonly,
+            "assignment group",
+        )?;
 
         let groups = client
             .assignment_groups(&form.assignment_group.qualifier)
@@ -322,38 +336,39 @@ impl AssignmentGroupArgs {
         };
         let mut update = group_update(&form, group.clone(), valid_users.as_deref());
         if update.assigned_to.is_some() {
-            ensure_editable(form.assigned_to.readonly, "assignee")?;
+            ensure_editable(&form.number, form.assigned_to.readonly, "assignee")?;
         }
         if !update.is_empty() {
             let help = editor_help(
                 &form.number,
                 "Work note (internal) explaining the assignment group change.",
             );
-            let note = compose(self.work_note, &default_work_note(&group), &help)?;
+            let note = compose(self.work_note, &default_work_note(kind, &group), &help)?;
             update.work_note = Some(normalize_work_note(&note.unwrap_or_default())?);
         }
-        confirm_and_apply(&client, &form, update).await
+        confirm_and_apply(&client, kind, &form, update).await
     }
 }
 
 #[derive(Debug, Args)]
 pub struct AssignedToArgs {
-    /// Incident number (e.g. INC0012345)
+    /// Ticket number (e.g. INC0012345 or UniBe0003963)
     pub number: String,
-    /// Assign the incident to yourself without opening the picker
+    /// Assign the ticket to yourself without opening the picker
     #[arg(long)]
     pub me: bool,
 }
 
 impl AssignedToArgs {
-    pub async fn run(self, _global: &GlobalArgs) -> anyhow::Result<()> {
+    pub async fn run(self, kind: TicketKind) -> anyhow::Result<()> {
         require_terminal(interactive_terminal(), "choose and confirm an assignee")?;
-        let (client, form) = load_assignment_form(&self.number).await?;
-        ensure_editable(form.assigned_to.readonly, "assignee")?;
+        let (client, form) = load_assignment_form(kind, &self.number).await?;
+        ensure_editable(&form.number, form.assigned_to.readonly, "assignee")?;
         if form.assignment_group.value.is_empty() {
             bail!(
-                "incident {} has no assignment group; set one with `spc incident assignment-group {}`",
+                "{} has no assignment group; set one with `spc {} assignment-group {}`",
                 form.number,
+                kind.command(),
                 form.number
             );
         }
@@ -368,20 +383,25 @@ impl AssignedToArgs {
                 .user_sys_id
                 .filter(|id| !id.is_empty())
                 .context("could not determine your user id")?;
-            Target::from_choice(find_me(&users, &sys_id, form.assignment_group.display())?)
+            Target::from_choice(find_me(
+                kind,
+                &users,
+                &sys_id,
+                form.assignment_group.display(),
+            )?)
         } else {
             match pick("Assigned to", &users, &form.assigned_to.value)? {
                 Some(user) => user,
                 None => return Ok(()),
             }
         };
-        confirm_and_apply(&client, &form, assignee_update(&form, user)).await
+        confirm_and_apply(&client, kind, &form, assignee_update(&form, user)).await
     }
 }
 
 #[derive(Debug, Args)]
 pub struct WorkNoteArgs {
-    /// Incident number (e.g. INC0012345)
+    /// Ticket number (e.g. INC0012345 or UniBe0003963)
     pub number: String,
     /// Work note text (skips the editor; a preview is still shown)
     #[arg(long, short = 'm', value_name = "TEXT")]
@@ -389,14 +409,14 @@ pub struct WorkNoteArgs {
 }
 
 impl WorkNoteArgs {
-    pub async fn run(self, _global: &GlobalArgs) -> anyhow::Result<()> {
-        add_journal(&self.number, JournalKind::WorkNote, self.message).await
+    pub async fn run(self, kind: TicketKind) -> anyhow::Result<()> {
+        add_journal(kind, &self.number, JournalKind::WorkNote, self.message).await
     }
 }
 
 #[derive(Debug, Args)]
 pub struct ReplyArgs {
-    /// Incident number (e.g. INC0012345)
+    /// Ticket number (e.g. INC0012345 or UniBe0003963)
     pub number: String,
     /// Comment text (skips the editor; a preview is still shown)
     #[arg(long, short = 'm', value_name = "TEXT")]
@@ -404,53 +424,54 @@ pub struct ReplyArgs {
 }
 
 impl ReplyArgs {
-    pub async fn run(self, _global: &GlobalArgs) -> anyhow::Result<()> {
-        add_journal(&self.number, JournalKind::Comment, self.message).await
+    pub async fn run(self, kind: TicketKind) -> anyhow::Result<()> {
+        add_journal(kind, &self.number, JournalKind::Comment, self.message).await
     }
 }
 
 async fn add_journal(
+    kind: TicketKind,
     number: &str,
-    kind: JournalKind,
+    journal: JournalKind,
     message: Option<String>,
 ) -> anyhow::Result<()> {
     require_terminal(interactive_terminal(), "confirm the change")?;
-    let number = normalize_incident_number(number)?;
+    let number = normalize_number(kind, number)?;
     let client = client()?;
-    let incident = client.incident(number).await?;
-    let purpose = match kind {
+    let ticket = client.ticket(kind, number).await?;
+    let purpose = match journal {
         JournalKind::WorkNote => "Work note (internal, only visible to agents).",
         JournalKind::Comment => "Additional comment: this text is SENT TO THE CUSTOMER.",
     };
-    let help = editor_help(&incident_title(&incident), purpose);
+    let help = editor_help(&ticket_title(&ticket), purpose);
     let Some(text) = compose(message, "", &help)? else {
         println!("Aborted: empty message.");
         return Ok(());
     };
-    let entry = JournalEntry::new(kind, &text)?;
+    let entry = JournalEntry::new(journal, &text)?;
     eprintln!(
         "{}",
-        format_preview(&incident_title(&incident), &[], kind.label(), &entry.text)
+        format_preview(&ticket_title(&ticket), &[], journal.label(), &entry.text)
     );
-    if !confirm(match kind {
+    if !confirm(match journal {
         JournalKind::WorkNote => "Add this work note?",
         JournalKind::Comment => "Send this comment to the customer?",
     })? {
         println!("Cancelled.");
         return Ok(());
     }
-    client.add_journal(&incident.sys_id, &entry).await?;
-    let action = match kind {
+    client.add_journal(kind, &ticket.sys_id, &entry).await?;
+    let action = match journal {
         JournalKind::WorkNote => "Added work note to",
         JournalKind::Comment => "Sent comment on",
     };
-    println!("{action} {}.", incident.number);
+    println!("{action} {}.", ticket.number);
     Ok(())
 }
 
 #[derive(Debug, Args)]
 pub struct ResolveArgs {
-    /// Incident number (e.g. INC0012345)
+    /// Ticket number (e.g. INC0012345 or UniBe0003963)
     pub number: String,
     /// Resolution code value or label (skips the picker)
     #[arg(long, value_name = "CODE")]
@@ -461,14 +482,14 @@ pub struct ResolveArgs {
 }
 
 impl ResolveArgs {
-    pub async fn run(self, _global: &GlobalArgs) -> anyhow::Result<()> {
+    pub async fn run(self, kind: TicketKind) -> anyhow::Result<()> {
         require_terminal(interactive_terminal(), "confirm the resolution")?;
-        let number = normalize_incident_number(&self.number)?;
+        let number = normalize_number(kind, &self.number)?;
         let client = client()?;
-        let incident = client.incident(number).await?;
-        let mut form = client.resolution_form(&incident.sys_id).await?;
+        let ticket = client.ticket(kind, number).await?;
+        let mut form = client.resolution_form(kind, &ticket.sys_id).await?;
         if form.number.is_empty() {
-            form.number = incident.number.clone();
+            form.number = ticket.number.clone();
         }
         form.ensure_resolvable()?;
 
@@ -481,14 +502,14 @@ impl ResolveArgs {
                     .items(&labels)
                     .default(default)
                     .interact_opt()?;
-                match selection.and_then(|index| form.close_code.choices.get(index)) {
+                match selection.and_then(|index| form.code.choices.get(index)) {
                     Some(code) => code.clone(),
                     None => return Ok(()),
                 }
             }
         };
 
-        let title = incident_title(&incident);
+        let title = ticket_title(&ticket);
         let help = editor_help(
             &title,
             &format!("Resolution notes for resolution code \"{}\".", code.label()),
@@ -507,11 +528,11 @@ impl ResolveArgs {
                 &resolution.notes
             )
         );
-        if !confirm("Resolve this incident?")? {
+        if !confirm(&format!("Resolve this {}?", kind.noun()))? {
             println!("Cancelled.");
             return Ok(());
         }
-        let resolved = client.resolve_incident(&form.sys_id, &resolution).await?;
+        let resolved = client.resolve(kind, &form.sys_id, &resolution).await?;
         let number = if resolved.number.is_empty() {
             &form.number
         } else {
@@ -519,16 +540,16 @@ impl ResolveArgs {
         };
         println!("Resolved {number}:");
         println!("  State: {}", display(&resolved.state));
-        println!("  Resolution code: {}", display(&resolved.close_code));
+        println!("  Resolution code: {}", display(&resolved.code));
         Ok(())
     }
 }
 
-fn incident_title(incident: &Incident) -> String {
-    if incident.short_description.is_empty() {
-        incident.number.clone()
+fn ticket_title(ticket: &Ticket) -> String {
+    if ticket.short_description.is_empty() {
+        ticket.number.clone()
     } else {
-        format!("{} — {}", incident.number, incident.short_description)
+        format!("{} — {}", ticket.number, ticket.short_description)
     }
 }
 
@@ -585,20 +606,23 @@ fn require_terminal(interactive: bool, action: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn ensure_editable(readonly: bool, field: &str) -> anyhow::Result<()> {
+fn ensure_editable(number: &str, readonly: bool, field: &str) -> anyhow::Result<()> {
     if readonly {
-        bail!("the {field} of this incident cannot be changed");
+        bail!("the {field} of {number} cannot be changed");
     }
     Ok(())
 }
 
-async fn load_assignment_form(number: &str) -> anyhow::Result<(ServiceNowClient, AssignmentForm)> {
-    let number = normalize_incident_number(number)?;
+async fn load_assignment_form(
+    kind: TicketKind,
+    number: &str,
+) -> anyhow::Result<(ServiceNowClient, AssignmentForm)> {
+    let number = normalize_number(kind, number)?;
     let client = client()?;
-    let incident = client.incident(number).await?;
-    let mut form = client.assignment_form(&incident.sys_id).await?;
+    let ticket = client.ticket(kind, number).await?;
+    let mut form = client.assignment_form(kind, &ticket.sys_id).await?;
     if form.number.is_empty() {
-        form.number = incident.number;
+        form.number = ticket.number;
     }
     Ok((client, form))
 }
@@ -618,6 +642,7 @@ fn pick(prompt: &str, choices: &[Choice], current: &str) -> anyhow::Result<Optio
 
 async fn confirm_and_apply(
     client: &ServiceNowClient,
+    kind: TicketKind,
     form: &AssignmentForm,
     update: AssignmentUpdate,
 ) -> anyhow::Result<()> {
@@ -638,7 +663,9 @@ async fn confirm_and_apply(
         println!("Cancelled.");
         return Ok(());
     }
-    let updated = client.update_assignment(&form.sys_id, &update).await?;
+    let updated = client
+        .update_assignment(kind, &form.sys_id, &update)
+        .await?;
     let number = if updated.number.is_empty() {
         &form.number
     } else {
@@ -686,9 +713,9 @@ fn reference(reference: &Option<Reference>, missing: &str) -> String {
         .map_or_else(|| missing.to_owned(), |r| r.display_value.clone())
 }
 
-pub fn format_incident_list(incidents: &[IncidentSummary]) -> String {
-    if incidents.is_empty() {
-        return "No incidents found.".to_owned();
+pub fn format_list(kind: TicketKind, tickets: &[TicketSummary]) -> String {
+    if tickets.is_empty() {
+        return format!("No {} found.", kind.plural());
     }
 
     let mut table = new_table();
@@ -702,64 +729,58 @@ pub fn format_incident_list(incidents: &[IncidentSummary]) -> String {
         ]
         .map(header),
     );
-    for incident in incidents {
+    for ticket in tickets {
         table.add_row([
-            incident.number.clone(),
-            incident.priority.clone(),
-            incident.state.clone(),
-            reference(&incident.assignment_group, "Unassigned"),
-            incident.short_description.clone(),
+            ticket.number.clone(),
+            ticket.priority.clone(),
+            ticket.state.clone(),
+            reference(&ticket.assignment_group, "Unassigned"),
+            ticket.short_description.clone(),
         ]);
     }
     table.to_string()
 }
 
-pub fn format_incident_metadata(incident: &Incident) -> String {
+pub fn format_metadata(kind: TicketKind, ticket: &Ticket) -> String {
     let rows = [
-        ("Number", incident.number.clone()),
-        ("Short description", incident.short_description.clone()),
-        ("State", incident.state.clone()),
-        ("Priority", incident.priority.clone()),
-        ("Impact", text_or(&incident.impact, "-")),
-        ("Urgency", text_or(&incident.urgency, "-")),
-        ("Caller", reference(&incident.caller_id, "-")),
-        ("Affected user", reference(&incident.u_affected_user, "-")),
-        ("Opened by", reference(&incident.opened_by, "-")),
-        ("Company", reference(&incident.company, "-")),
-        (
-            "Assigned to",
-            reference(&incident.assigned_to, "Unassigned"),
-        ),
+        ("Number", ticket.number.clone()),
+        ("Short description", ticket.short_description.clone()),
+        ("State", ticket.state.clone()),
+        ("Priority", ticket.priority.clone()),
+        ("Impact", text_or(&ticket.impact, "-")),
+        ("Urgency", text_or(&ticket.urgency, "-")),
+        ("Caller", reference(&ticket.caller_id, "-")),
+        ("Affected user", reference(&ticket.u_affected_user, "-")),
+        ("Opened by", reference(&ticket.opened_by, "-")),
+        ("Company", reference(&ticket.company, "-")),
+        ("Assigned to", reference(&ticket.assigned_to, "Unassigned")),
         (
             "Assignment group",
-            reference(&incident.assignment_group, "Unassigned"),
+            reference(&ticket.assignment_group, "Unassigned"),
         ),
         (
             "Technical service",
-            reference(&incident.u_technical_service, "-"),
+            reference(&ticket.u_technical_service, "-"),
         ),
-        (
-            "Service offering",
-            reference(&incident.service_offering, "-"),
-        ),
-        (
-            "Business service",
-            reference(&incident.business_service, "-"),
-        ),
+        ("Service offering", reference(&ticket.service_offering, "-")),
+        ("Business service", reference(&ticket.business_service, "-")),
     ];
 
     let mut table = new_table();
     for (label, value) in rows {
+        if label == "Caller" && !kind.has_caller() {
+            continue;
+        }
         table.add_row([header(label), Cell::new(value)]);
     }
     table.to_string()
 }
 
 /// Renders the description as styled Markdown on a terminal, or as raw Markdown otherwise.
-pub fn format_description(incident: &Incident, images: &[ImageRef], styled: bool) -> String {
+pub fn format_description(ticket: &Ticket, images: &[ImageRef], styled: bool) -> String {
     let markdown = description_markdown(
-        &incident.u_description_html,
-        &incident.description,
+        &ticket.u_description_html,
+        &ticket.description,
         &description_markers(images),
     )
     .unwrap_or_else(|| "*No description available.*".to_owned());
@@ -794,7 +815,7 @@ fn render_markdown(markdown: &str, styled: bool) -> String {
 mod tests {
     use super::*;
 
-    fn incident() -> Incident {
+    fn ticket() -> Ticket {
         serde_json::from_str(
             r#"{"number":"INC001","short_description":"Cannot sign in","state":"In Progress","priority":"2 - High","impact":"3 - Low","urgency":"","caller_id":{"display_value":"Grace Hopper"},"u_affected_user":{"display_value":"Alan Turing"},"opened_by":"","company":{"display_value":"Uni Bern"},"assigned_to":{"display_value":"Ada Lovelace","link":"https://x.invalid/u/1"},"assignment_group":"","u_description_html":"<h1>Steps</h1><p>Reset <b>password</b></p>","description":"plain","business_service":{"display_value":"Email","link":"https://x.invalid/s/1"},"comments_and_work_notes":"journal"}"#,
         )
@@ -803,13 +824,16 @@ mod tests {
 
     #[test]
     fn list_renders_table_or_empty_message() {
-        assert_eq!(format_incident_list(&[]), "No incidents found.");
+        assert_eq!(
+            format_list(TicketKind::Incident, &[]),
+            "No incidents found."
+        );
 
-        let summary: IncidentSummary = serde_json::from_str(
+        let summary: TicketSummary = serde_json::from_str(
             r#"{"number":"INC001","short_description":"Broken","state":"New","priority":"3 - Moderate","assignment_group":{"display_value":"Service Desk"}}"#,
         )
         .unwrap();
-        let output = format_incident_list(&[summary]);
+        let output = format_list(TicketKind::Incident, &[summary]);
 
         assert!(output.contains("Assignment group"));
         assert!(output.contains('│'));
@@ -819,8 +843,20 @@ mod tests {
     }
 
     #[test]
+    fn case_metadata_and_list_omit_incident_wording() {
+        let metadata = format_metadata(TicketKind::UniBeCase, &ticket());
+
+        assert!(!metadata.contains("Caller"), "{metadata}");
+        assert!(metadata.contains("Affected user"));
+        assert_eq!(
+            format_list(TicketKind::UniBeCase, &[]),
+            "No UniBe cases found."
+        );
+    }
+
+    #[test]
     fn metadata_table_shows_references_and_placeholders() {
-        let output = format_incident_metadata(&incident());
+        let output = format_metadata(TicketKind::Incident, &ticket());
 
         assert!(output.contains("Ada Lovelace"));
         assert!(output.contains("Unassigned"));
@@ -842,15 +878,15 @@ mod tests {
 
     #[test]
     fn json_detail_includes_activity_only_when_requested() {
-        let incident = incident();
+        let ticket = ticket();
         let activity = parse_journal("10.12.2026 15:57:13 - Tech (Work notes)\nchecked\n");
-        let json = serde_json::to_value(IncidentDetail {
-            incident: &incident,
+        let json = serde_json::to_value(TicketDetail {
+            ticket: &ticket,
             activity: Some(&activity),
         })
         .unwrap();
-        let without = serde_json::to_value(IncidentDetail {
-            incident: &incident,
+        let without = serde_json::to_value(TicketDetail {
+            ticket: &ticket,
             activity: None,
         })
         .unwrap();
@@ -877,7 +913,7 @@ mod tests {
 
     #[test]
     fn plain_description_is_markdown_without_ansi() {
-        let output = format_description(&incident(), &[], false);
+        let output = format_description(&ticket(), &[], false);
 
         assert!(output.contains("# Steps"));
         assert!(output.contains("**password**"));
@@ -886,13 +922,13 @@ mod tests {
 
     #[test]
     fn description_marks_images_and_list_numbers_them() {
-        let mut incident = incident();
-        incident.u_description_html =
+        let mut ticket = ticket();
+        ticket.u_description_html =
             r#"<p>See <img src="https://x.invalid/a.png" alt="Error dialog"></p>"#.into();
         let base = reqwest::Url::parse("https://x.invalid/").unwrap();
-        let images = collect_images(&incident.u_description_html, &base, &[]);
+        let images = collect_images(&ticket.u_description_html, &base, &[]);
 
-        let description = format_description(&incident, &images, false);
+        let description = format_description(&ticket, &images, false);
         let list = format_image_list(&images);
 
         assert!(
@@ -907,7 +943,7 @@ mod tests {
 
     #[test]
     fn styled_description_renders_markdown() {
-        let output = format_description(&incident(), &[], true);
+        let output = format_description(&ticket(), &[], true);
 
         assert!(output.contains("Steps"));
         assert!(output.contains("password"));
@@ -919,8 +955,8 @@ mod tests {
         assert!(require_terminal(true, "pick").is_ok());
         let error = require_terminal(false, "choose an assignee").unwrap_err();
         assert!(error.to_string().contains("interactive terminal"));
-        assert!(ensure_editable(false, "assignee").is_ok());
-        assert!(ensure_editable(true, "assignee").is_err());
+        assert!(ensure_editable("INC001", false, "assignee").is_ok());
+        assert!(ensure_editable("INC001", true, "assignee").is_err());
     }
 
     #[test]

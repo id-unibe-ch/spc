@@ -1,6 +1,7 @@
 use clap::{Args, Parser, Subcommand};
 
-use crate::commands::{incident::IncidentCommand, login::LoginCommand, status::StatusCommand};
+use crate::commands::{login::LoginCommand, status::StatusCommand, ticket::TicketCommand};
+use crate::ticket::TicketKind;
 
 pub const DEFAULT_URL: &str = "https://serviceportaltest.unibe.ch";
 
@@ -28,7 +29,9 @@ pub enum Command {
     /// Check whether the saved session is still valid
     Status(StatusCommand),
     /// Manage incidents
-    Incident(IncidentCommand),
+    Incident(TicketCommand),
+    /// Manage UniBe cases
+    Case(TicketCommand),
 }
 
 impl Command {
@@ -36,7 +39,8 @@ impl Command {
         match self {
             Command::Login(cmd) => cmd.run(global).await,
             Command::Status(cmd) => cmd.run().await,
-            Command::Incident(cmd) => cmd.run(global).await,
+            Command::Incident(cmd) => cmd.run(TicketKind::Incident).await,
+            Command::Case(cmd) => cmd.run(TicketKind::UniBeCase).await,
         }
     }
 }
@@ -117,6 +121,24 @@ mod tests {
         ] {
             assert!(Cli::try_parse_from(args).is_err(), "{args:?}");
         }
+    }
+
+    #[test]
+    fn case_command_offers_the_incident_actions() {
+        for args in [
+            &["spc", "case", "list", "--limit", "5"][..],
+            &["spc", "case", "show", "UniBe0003963", "--timeline"],
+            &["spc", "case", "images", "UniBe0003963", "--open", "1"],
+            &["spc", "case", "assignment-group", "UniBe0003963", "-m", "x"],
+            &["spc", "case", "assigned-to", "UniBe0003963", "--me"],
+            &["spc", "case", "work-note", "UniBe0003963", "-m", "x"],
+            &["spc", "case", "reply", "UniBe0003963", "-m", "x"],
+            &["spc", "case", "resolve", "UniBe0003963", "--code", "Solved"],
+        ] {
+            let cli = Cli::try_parse_from(args).unwrap_or_else(|e| panic!("{args:?}: {e}"));
+            assert!(matches!(cli.command, Command::Case(_)), "{args:?}");
+        }
+        assert!(Cli::try_parse_from(["spc", "case", "show"]).is_err());
     }
 
     #[test]

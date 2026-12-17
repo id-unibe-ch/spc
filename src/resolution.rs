@@ -2,12 +2,13 @@ use anyhow::{Context, bail};
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::assignment::{FieldValue, field_value, find_form, plain_value, text};
+use crate::assignment::{FieldValue, field_value, find_form, text};
+use crate::ticket::TicketKind;
 
-/// Value of the "Resolved" incident state.
+/// Value of the "Resolved" state (shared by incidents and UniBe cases).
 pub const RESOLVED_STATE: &str = "6";
 const STATE_FIELD: &str = "state";
-const CODE_FIELD: &str = "close_code";
+const NOTES_FIELD: &str = "close_notes";
 const MAX_CODE_LENGTH: usize = 40;
 
 /// A selectable value of a choice field.
@@ -62,27 +63,29 @@ pub struct ResolutionForm {
     pub sys_id: String,
     pub number: String,
     pub state: ChoiceField,
-    pub close_code: ChoiceField,
+    /// The resolution code field (`TicketKind::resolution_code_field`).
+    pub code: ChoiceField,
 }
 
 impl ResolutionForm {
-    /// Fails if the incident is already resolved/closed or the fields cannot be edited.
+    /// Fails if the record is already resolved/closed or the fields cannot be edited.
     pub fn ensure_resolvable(&self) -> anyhow::Result<()> {
         let state = &self.state;
+        let number = &self.number;
         if state.value == RESOLVED_STATE || state.close_states.contains(&state.value) {
-            bail!("incident {} is already {}", self.number, state.display());
+            bail!("{number} is already {}", state.display());
         }
         if state.readonly {
-            bail!("the state of this incident cannot be changed");
+            bail!("the state of {number} cannot be changed");
         }
-        if self.close_code.readonly {
-            bail!("the resolution code of this incident cannot be changed");
+        if self.code.readonly {
+            bail!("the resolution code of {number} cannot be changed");
         }
         if state.choice(RESOLVED_STATE).is_none() {
-            bail!("incident {} cannot be set to Resolved", self.number);
+            bail!("{number} cannot be set to Resolved");
         }
-        if self.close_code.choices.is_empty() {
-            bail!("the portal offers no resolution codes for this incident");
+        if self.code.choices.is_empty() {
+            bail!("the portal offers no resolution codes for {number}");
         }
         Ok(())
     }
@@ -96,7 +99,7 @@ impl ResolutionForm {
     /// Matches `--code` against code values and labels, case-insensitively.
     pub fn find_code(&self, input: &str) -> anyhow::Result<&FieldChoice> {
         let input = input.trim();
-        let choices = &self.close_code.choices;
+        let choices = &self.code.choices;
         choices
             .iter()
             .find(|choice| choice.value == input)
@@ -117,17 +120,17 @@ impl ResolutionForm {
 
     /// Picker labels and the index of the current resolution code.
     pub fn code_picker(&self) -> (Vec<String>, usize) {
-        let choices = &self.close_code.choices;
+        let choices = &self.code.choices;
         let labels = choices.iter().map(|c| c.label().to_owned()).collect();
         let default = choices
             .iter()
-            .position(|choice| choice.value == self.close_code.value)
+            .position(|choice| choice.value == self.code.value)
             .unwrap_or(0);
         (labels, default)
     }
 }
 
-/// Field values sent to resolve an incident.
+/// Field values sent to resolve a record.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Resolution {
     pub code: FieldChoice,
@@ -144,7 +147,7 @@ impl Resolution {
         }
         let notes = notes.trim();
         if notes.is_empty() {
-            bail!("resolution notes are required to resolve an incident");
+            bail!("resolution notes are required");
         }
         Ok(Self {
             code,
@@ -152,12 +155,15 @@ impl Resolution {
         })
     }
 
-    pub fn body(&self) -> Value {
-        serde_json::json!({
-            "state": RESOLVED_STATE,
-            "close_code": self.code.value,
-            "close_notes": self.notes,
-        })
+    pub fn body(&self, kind: TicketKind) -> Value {
+        let mut body = serde_json::Map::new();
+        body.insert(STATE_FIELD.into(), RESOLVED_STATE.into());
+        body.insert(
+            kind.resolution_code_field().into(),
+            self.code.value.clone().into(),
+        );
+        body.insert(NOTES_FIELD.into(), self.notes.clone().into());
+        Value::Object(body)
     }
 
     pub fn describe(&self, form: &ResolutionForm) -> Vec<String> {
@@ -173,29 +179,27 @@ impl Resolution {
 }
 
 /// Values returned by ServiceNow after resolving (`sysparm_display_value=all`).
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
-pub struct ResolvedIncident {
-    #[serde(default, deserialize_with = "plain_value")]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ResolvedTicket {
     pub number: String,
-    #[serde(default, deserialize_with = "field_value")]
     pub state: FieldValue,
-    #[serde(default, deserialize_with = "field_value")]
-    pub close_code: FieldValue,
+    pub code: FieldValue,
 }
 
-impl ResolvedIncident {
+impl ResolvedTicket {
     /// Fails if ServiceNow did not store the requested state and code.
     pub fn verify(&self, resolution: &Resolution) -> anyhow::Result<()> {
         if self.state.value != RESOLVED_STATE {
             bail!(
-                "ServiceNow did not resolve the incident (state: {})",
+                "ServiceNow did not resolve {} (state: {})",
+                self.number,
                 display(&self.state)
             );
         }
-        if self.close_code.value != resolution.code.value {
+        if self.code.value != resolution.code.value {
             bail!(
                 "ServiceNow did not apply the resolution code (now: {})",
-                display(&self.close_code)
+                display(&self.code)
             );
         }
         Ok(())
@@ -210,27 +214,44 @@ pub fn display(field: &FieldValue) -> &str {
     }
 }
 
-pub fn parse_resolve_response(body: &[u8]) -> anyhow::Result<ResolvedIncident> {
+pub fn parse_resolve_response(body: &[u8], kind: TicketKind) -> anyhow::Result<ResolvedTicket> {
     #[derive(Deserialize)]
     struct Envelope {
-        result: ResolvedIncident,
+        result: serde_json::Map<String, Value>,
     }
-    serde_json::from_slice::<Envelope>(body)
-        .map(|envelope| envelope.result)
-        .context("service portal returned a malformed update response")
+    let mut result = serde_json::from_slice::<Envelope>(body)
+        .context("service portal returned a malformed update response")?
+        .result;
+    let mut field = |name: &str| -> anyhow::Result<FieldValue> {
+        match result.remove(name) {
+            Some(value) => {
+                field_value(value).context("service portal returned a malformed update response")
+            }
+            None => Ok(FieldValue::default()),
+        }
+    };
+    Ok(ResolvedTicket {
+        number: field("number")?.value,
+        state: field(STATE_FIELD)?,
+        code: field(kind.resolution_code_field())?,
+    })
 }
 
 /// Reads the state and resolution code fields from a Service Portal `form` page.
-pub fn parse_resolution_form(body: &[u8], sys_id: &str) -> anyhow::Result<ResolutionForm> {
+pub fn parse_resolution_form(
+    body: &[u8],
+    kind: TicketKind,
+    sys_id: &str,
+) -> anyhow::Result<ResolutionForm> {
     let page: Value =
         serde_json::from_slice(body).context("service portal returned a malformed form page")?;
-    let form = find_form(&page, sys_id).context("incident form was not found on the portal")?;
+    let form = find_form(&page, kind, sys_id)?;
     let fields = &form["_fields"];
     Ok(ResolutionForm {
         sys_id: sys_id.to_owned(),
         number: text(form, "display_value"),
         state: parse_choice_field(fields, STATE_FIELD)?,
-        close_code: parse_choice_field(fields, CODE_FIELD)?,
+        code: parse_choice_field(fields, kind.resolution_code_field())?,
     })
 }
 
@@ -238,7 +259,7 @@ fn parse_choice_field(fields: &Value, name: &str) -> anyhow::Result<ChoiceField>
     let field = fields
         .get(name)
         .filter(|field| field.is_object())
-        .with_context(|| format!("incident form does not expose {name}"))?;
+        .with_context(|| format!("form does not expose {name}"))?;
     let choices = field
         .get("choices")
         .and_then(Value::as_array)
@@ -289,7 +310,12 @@ mod tests {
     }
 
     fn form(state: &str) -> ResolutionForm {
-        parse_resolution_form(form_page(state, false).as_bytes(), SYS_ID).unwrap()
+        parse_resolution_form(
+            form_page(state, false).as_bytes(),
+            TicketKind::Incident,
+            SYS_ID,
+        )
+        .unwrap()
     }
 
     #[test]
@@ -304,16 +330,21 @@ mod tests {
         assert_eq!(labels, ["Known Error", "Solution provided"]);
         assert_eq!(default, 0);
         assert!(form.ensure_resolvable().is_ok());
-        assert!(parse_resolution_form(b"{}", SYS_ID).is_err());
+        assert!(parse_resolution_form(b"{}", TicketKind::Incident, SYS_ID).is_err());
     }
 
     #[test]
-    fn refuses_resolved_closed_or_readonly_incidents() {
+    fn refuses_resolved_closed_or_readonly_records() {
         for state in ["6", "7"] {
             let error = form(state).ensure_resolvable().unwrap_err();
             assert!(error.to_string().contains("already"), "{error}");
         }
-        let readonly = parse_resolution_form(form_page("2", true).as_bytes(), SYS_ID).unwrap();
+        let readonly = parse_resolution_form(
+            form_page("2", true).as_bytes(),
+            TicketKind::Incident,
+            SYS_ID,
+        )
+        .unwrap();
         assert!(readonly.ensure_resolvable().is_err());
     }
 
@@ -334,13 +365,17 @@ mod tests {
             Resolution::new(form.find_code("Known error").unwrap().clone(), " Fixed \n").unwrap();
         let resolved = parse_resolve_response(
             br#"{"result":{"number":"INC001","state":{"value":"6","display_value":"Resolved"},"close_code":{"value":"Known error","display_value":"Known Error"}}}"#,
+            TicketKind::Incident,
         )
         .unwrap();
-        let ignored =
-            parse_resolve_response(br#"{"result":{"state":"2","close_code":""}}"#).unwrap();
+        let ignored = parse_resolve_response(
+            br#"{"result":{"state":"2","close_code":""}}"#,
+            TicketKind::Incident,
+        )
+        .unwrap();
 
         assert_eq!(
-            resolution.body(),
+            resolution.body(TicketKind::Incident),
             serde_json::json!({"state": "6", "close_code": "Known error", "close_notes": "Fixed"})
         );
         assert_eq!(
@@ -353,6 +388,6 @@ mod tests {
         assert!(resolved.verify(&resolution).is_ok());
         assert!(ignored.verify(&resolution).is_err());
         assert!(Resolution::new(resolution.code.clone(), "  ").is_err());
-        assert!(parse_resolve_response(b"{}").is_err());
+        assert!(parse_resolve_response(b"{}", TicketKind::Incident).is_err());
     }
 }
