@@ -3,8 +3,10 @@ use std::io::IsTerminal;
 use anyhow::{Context, bail};
 use clap::{Args, Subcommand, ValueEnum};
 use comfy_table::{Attribute, Cell, ContentArrangement, Table, presets::UTF8_FULL_CONDENSED};
+use serde::Serialize;
 use termimad::MadSkin;
 
+use crate::activity::{ActivityEntry, activity_markdown, parse_journal};
 use crate::cli::GlobalArgs;
 use crate::client::ServiceNowClient;
 use crate::credentials::KeyringCredentialStore;
@@ -74,6 +76,35 @@ async fn load_images(client: &ServiceNowClient, incident: &Incident) -> Vec<Imag
     )
 }
 
+#[derive(Serialize)]
+struct IncidentDetail<'a> {
+    #[serde(flatten)]
+    incident: &'a Incident,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    activity: Option<&'a [ActivityEntry]>,
+}
+
+/// Loads the portal activity stream; falls back to the journal fields with a warning.
+async fn load_activity(client: &ServiceNowClient, incident: &Incident) -> Vec<ActivityEntry> {
+    let fallback = || parse_journal(&incident.comments_and_work_notes);
+    if incident.sys_id.is_empty() {
+        return fallback();
+    }
+    match client.incident_activity(&incident.sys_id).await {
+        Ok(Some(entries)) => entries,
+        Ok(None) => {
+            eprintln!("warning: activity stream not found; showing notes and comments only");
+            fallback()
+        }
+        Err(error) => {
+            eprintln!(
+                "warning: could not load activity stream ({error:#}); showing notes and comments only"
+            );
+            fallback()
+        }
+    }
+}
+
 #[derive(Debug, Args)]
 pub struct ListArgs {
     /// Maximum number of incidents to return
@@ -107,6 +138,9 @@ pub struct ShowArgs {
     /// Output format
     #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
     pub format: OutputFormat,
+    /// Show the activity timeline (work notes, comments and field changes)
+    #[arg(long)]
+    pub timeline: bool,
 }
 
 impl ShowArgs {
@@ -114,14 +148,29 @@ impl ShowArgs {
         let number = normalize_incident_number(&self.number)?;
         let client = client()?;
         let incident = client.incident(number).await?;
+        let activity = if self.timeline {
+            Some(load_activity(&client, &incident).await)
+        } else {
+            None
+        };
         match self.format {
-            OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&incident)?),
+            OutputFormat::Json => {
+                let detail = IncidentDetail {
+                    incident: &incident,
+                    activity: activity.as_deref(),
+                };
+                println!("{}", serde_json::to_string_pretty(&detail)?);
+            }
             OutputFormat::Text => {
                 let images = load_images(&client, &incident).await;
                 let styled = std::io::stdout().is_terminal();
                 println!("{}", format_incident_metadata(&incident));
                 println!();
                 print!("{}", format_description(&incident, &images, styled));
+                if let Some(activity) = &activity {
+                    println!();
+                    print!("{}", format_activity(activity, styled));
+                }
                 if !images.is_empty() {
                     println!();
                     print_images(&client, &incident.number, &images, styled).await;
@@ -287,6 +336,12 @@ pub fn format_incident_metadata(incident: &Incident) -> String {
         ("Short description", incident.short_description.clone()),
         ("State", incident.state.clone()),
         ("Priority", incident.priority.clone()),
+        ("Impact", text_or(&incident.impact, "-")),
+        ("Urgency", text_or(&incident.urgency, "-")),
+        ("Caller", reference(&incident.caller_id, "-")),
+        ("Affected user", reference(&incident.u_affected_user, "-")),
+        ("Opened by", reference(&incident.opened_by, "-")),
+        ("Company", reference(&incident.company, "-")),
         (
             "Assigned to",
             reference(&incident.assigned_to, "Unassigned"),
@@ -327,6 +382,22 @@ pub fn format_description(incident: &Incident, images: &[ImageRef], styled: bool
     render_markdown(&format!("## Description\n\n{markdown}\n"), styled)
 }
 
+fn text_or(value: &str, missing: &str) -> String {
+    if value.is_empty() {
+        missing.to_owned()
+    } else {
+        value.to_owned()
+    }
+}
+
+/// Renders the activity timeline as styled Markdown on a terminal, or as raw Markdown otherwise.
+pub fn format_activity(entries: &[ActivityEntry], styled: bool) -> String {
+    render_markdown(
+        &format!("## Activity\n\n{}", activity_markdown(entries)),
+        styled,
+    )
+}
+
 fn render_markdown(markdown: &str, styled: bool) -> String {
     if styled {
         MadSkin::default().term_text(markdown).to_string()
@@ -341,7 +412,7 @@ mod tests {
 
     fn incident() -> Incident {
         serde_json::from_str(
-            r#"{"number":"INC001","short_description":"Cannot sign in","state":"In Progress","priority":"2 - High","assigned_to":{"display_value":"Ada Lovelace","link":"https://x.invalid/u/1"},"assignment_group":"","u_description_html":"<h1>Steps</h1><p>Reset <b>password</b></p>","description":"plain","business_service":{"display_value":"Email","link":"https://x.invalid/s/1"}}"#,
+            r#"{"number":"INC001","short_description":"Cannot sign in","state":"In Progress","priority":"2 - High","impact":"3 - Low","urgency":"","caller_id":{"display_value":"Grace Hopper"},"u_affected_user":{"display_value":"Alan Turing"},"opened_by":"","company":{"display_value":"Uni Bern"},"assigned_to":{"display_value":"Ada Lovelace","link":"https://x.invalid/u/1"},"assignment_group":"","u_description_html":"<h1>Steps</h1><p>Reset <b>password</b></p>","description":"plain","business_service":{"display_value":"Email","link":"https://x.invalid/s/1"},"comments_and_work_notes":"journal"}"#,
         )
         .unwrap()
     }
@@ -371,6 +442,53 @@ mod tests {
         assert!(output.contains("Unassigned"));
         assert!(output.contains("Email"));
         assert!(!output.contains("https://x.invalid"));
+        for value in [
+            "Impact",
+            "3 - Low",
+            "Urgency",
+            "Grace Hopper",
+            "Affected user",
+            "Alan Turing",
+            "Opened by",
+            "Uni Bern",
+        ] {
+            assert!(output.contains(value), "{value} missing in {output}");
+        }
+    }
+
+    #[test]
+    fn json_detail_includes_activity_only_when_requested() {
+        let incident = incident();
+        let activity = parse_journal("10.12.2026 15:57:13 - Tech (Work notes)\nchecked\n");
+        let json = serde_json::to_value(IncidentDetail {
+            incident: &incident,
+            activity: Some(&activity),
+        })
+        .unwrap();
+        let without = serde_json::to_value(IncidentDetail {
+            incident: &incident,
+            activity: None,
+        })
+        .unwrap();
+
+        assert!(without.get("activity").is_none());
+
+        assert_eq!(json["number"], "INC001");
+        assert_eq!(json["caller_id"]["display_value"], "Grace Hopper");
+        assert_eq!(json["activity"][0]["type"], "work_note");
+        assert_eq!(json["activity"][0]["text"], "checked");
+        assert!(json.get("comments_and_work_notes").is_none());
+    }
+
+    #[test]
+    fn plain_activity_has_heading_and_no_ansi() {
+        let activity = parse_journal("10.12.2026 15:57:13 - Tech (Additional comments)\nHallo\n");
+
+        let output = format_activity(&activity, false);
+
+        assert!(output.starts_with("## Activity"));
+        assert!(output.contains("> Hallo"));
+        assert!(!output.contains('\u{1b}'));
     }
 
     #[test]

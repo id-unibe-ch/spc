@@ -9,6 +9,7 @@ use reqwest::{
 };
 use serde::Deserialize;
 
+use crate::activity::{ActivityEntry, parse_portal_stream};
 use crate::credentials::LoginProfile;
 use crate::images::{Attachment, is_valid_sys_id};
 use crate::incident::{
@@ -22,7 +23,9 @@ const COOKIE_NAME: &str = "glide_user_activity";
 const INCIDENT_PATH: &str = "/api/now/table/incident";
 const ATTACHMENT_PATH: &str = "/api/now/attachment";
 const MAX_DOWNLOAD_BYTES: usize = 25 * 1024 * 1024;
-const INCIDENT_FIELDS: &str = "sys_id,number,short_description,state,priority,assigned_to,assignment_group,u_description_html,description,u_technical_service,service_offering,business_service";
+const INCIDENT_FIELDS: &str = "sys_id,number,short_description,state,priority,impact,urgency,caller_id,u_affected_user,opened_by,company,assigned_to,assignment_group,u_description_html,description,u_technical_service,service_offering,business_service,comments_and_work_notes";
+const PORTAL_PAGE_PATH: &str = "/api/now/sp/page";
+const TICKET_PAGE_ID: &str = "ticket";
 const INCIDENT_LIST_FIELDS: &str = "number,short_description,state,priority,assignment_group";
 
 #[derive(Debug, Deserialize)]
@@ -141,6 +144,28 @@ impl ServiceNowClient {
             )
             .await?;
         parse_lookup_response(&body, number)
+    }
+
+    /// Loads the incident's activity stream from the Service Portal ticket page.
+    /// Returns `None` if the page does not contain a stream for this incident.
+    pub async fn incident_activity(
+        &self,
+        incident_sys_id: &str,
+    ) -> anyhow::Result<Option<Vec<ActivityEntry>>> {
+        if !is_valid_sys_id(incident_sys_id) {
+            bail!("incident sys_id is invalid");
+        }
+        let body = self
+            .get(
+                PORTAL_PAGE_PATH,
+                &[
+                    ("id", TICKET_PAGE_ID.to_owned()),
+                    ("table", "incident".to_owned()),
+                    ("sys_id", incident_sys_id.to_owned()),
+                ],
+            )
+            .await?;
+        parse_portal_stream(&body, incident_sys_id)
     }
 
     /// Lists image attachments of an incident.
@@ -345,6 +370,30 @@ mod tests {
         let incident = client(&server).incident("INC001").await.unwrap();
 
         assert_eq!(incident.u_description_html, "<p>Hi</p>");
+        mock.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn loads_activity_from_portal_ticket_page() {
+        let mut server = Server::new_async().await;
+        let mock = server
+            .mock("GET", "/api/now/sp/page")
+            .match_header("x-usertoken", "token")
+            .match_query(Matcher::AllOf(vec![
+                Matcher::UrlEncoded("id".into(), "ticket".into()),
+                Matcher::UrlEncoded("table".into(), "incident".into()),
+                Matcher::UrlEncoded("sys_id".into(), "abc123".into()),
+            ]))
+            .with_body(r#"{"result":{"widgets":[{"stream":{"sys_id":"abc123","entries":[{"element":"comments","sys_created_on":"2026-12-10 14:25:32","name":"Caller","value":"Hi"}]}}]}}"#)
+            .create_async()
+            .await;
+        let client = client(&server);
+
+        let activity = client.incident_activity("abc123").await.unwrap().unwrap();
+
+        assert_eq!(activity.len(), 1);
+        assert_eq!(activity[0].author, "Caller");
+        assert!(client.incident_activity("a^ORx").await.is_err());
         mock.assert_async().await;
     }
 

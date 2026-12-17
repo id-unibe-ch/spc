@@ -1,3 +1,4 @@
+mod activity;
 mod cli;
 mod client;
 mod commands;

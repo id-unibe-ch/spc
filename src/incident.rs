@@ -35,6 +35,18 @@ pub struct Incident {
     pub state: String,
     #[serde(default, deserialize_with = "nullable_string")]
     pub priority: String,
+    #[serde(default, deserialize_with = "nullable_string")]
+    pub impact: String,
+    #[serde(default, deserialize_with = "nullable_string")]
+    pub urgency: String,
+    #[serde(default, deserialize_with = "optional_reference")]
+    pub caller_id: Option<Reference>,
+    #[serde(default, deserialize_with = "optional_reference")]
+    pub u_affected_user: Option<Reference>,
+    #[serde(default, deserialize_with = "optional_reference")]
+    pub opened_by: Option<Reference>,
+    #[serde(default, deserialize_with = "optional_reference")]
+    pub company: Option<Reference>,
     #[serde(default, deserialize_with = "optional_reference")]
     pub assigned_to: Option<Reference>,
     #[serde(default, deserialize_with = "optional_reference")]
@@ -49,6 +61,9 @@ pub struct Incident {
     pub service_offering: Option<Reference>,
     #[serde(default, deserialize_with = "optional_reference")]
     pub business_service: Option<Reference>,
+    /// Journal text, only used as a fallback source for the activity timeline.
+    #[serde(default, deserialize_with = "nullable_string", skip_serializing)]
+    pub comments_and_work_notes: String,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -112,7 +127,9 @@ pub fn parse_lookup_response(body: &[u8], requested_number: &str) -> anyhow::Res
     }
 }
 
-fn nullable_string<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+pub(crate) fn nullable_string<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<String, D::Error> {
     Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
 }
 
@@ -174,6 +191,20 @@ mod tests {
         assert_eq!(incident.u_technical_service, None);
         assert_eq!(incident.service_offering.unwrap().display_value, "Portal");
         assert_eq!(incident.business_service, None);
+    }
+
+    #[test]
+    fn parses_people_and_classification_fields() {
+        let body = br#"{"result":[{"number":"INC001","impact":"3 - Low","urgency":null,"caller_id":{"display_value":"Caller"},"u_affected_user":{"value":"Affected"},"opened_by":"","company":{"display_value":"Uni Bern"}}]}"#;
+
+        let incident = parse_lookup_response(body, "INC001").unwrap();
+
+        assert_eq!(incident.impact, "3 - Low");
+        assert_eq!(incident.urgency, "");
+        assert_eq!(incident.caller_id.unwrap().display_value, "Caller");
+        assert_eq!(incident.u_affected_user.unwrap().display_value, "Affected");
+        assert_eq!(incident.opened_by, None);
+        assert_eq!(incident.company.unwrap().display_value, "Uni Bern");
     }
 
     #[test]

@@ -71,6 +71,7 @@ mod tests {
         assert!(
             Cli::try_parse_from(["spc", "incident", "show", "INC001", "--format", "json"]).is_ok()
         );
+        assert!(Cli::try_parse_from(["spc", "incident", "show", "INC001", "--timeline"]).is_ok());
         for args in [
             &["spc", "incident", "list", "--limit", "0"][..],
             &["spc", "incident", "list", "--state", "new"],
