@@ -71,15 +71,26 @@ impl KeyringCredentialStore {
         serde_json::from_str(&serialized).context("saved login profile is invalid")
     }
 
+    pub fn delete() -> anyhow::Result<()> {
+        handle_delete_result(Self::entry()?.delete_credential())
+    }
+
     fn entry() -> anyhow::Result<Entry> {
         Entry::new(KEYRING_SERVICE, KEYRING_USERNAME)
             .context("failed to access the system keychain")
     }
 }
 
+fn handle_delete_result(result: keyring::Result<()>) -> anyhow::Result<()> {
+    match result {
+        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+        Err(error) => Err(error).context("failed to delete login profile from keychain"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::LoginProfile;
+    use super::{LoginProfile, handle_delete_result};
 
     #[test]
     fn serializes_complete_login_profile() {
@@ -95,5 +106,18 @@ mod tests {
         assert_eq!(restored.service_endpoint(), "https://service.example");
         assert!(serialized.contains("\"token\":\"token\""));
         assert!(serialized.contains("\"user_activity\":\"activity\""));
+    }
+
+    #[test]
+    fn deleting_missing_profile_succeeds() {
+        assert!(handle_delete_result(Err(keyring::Error::NoEntry)).is_ok());
+        assert!(handle_delete_result(Ok(())).is_ok());
+    }
+
+    #[test]
+    fn deleting_profile_propagates_keychain_errors() {
+        let error = handle_delete_result(Err(keyring::Error::NoDefaultStore)).unwrap_err();
+        assert!(format!("{error:#}").contains("failed to delete login profile from keychain"));
+        assert!(format!("{error:#}").contains("No default"));
     }
 }
