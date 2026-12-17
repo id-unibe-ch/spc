@@ -1,4 +1,4 @@
-use clap::{Args, Parser, Subcommand};
+use clap::{Parser, Subcommand};
 
 use crate::commands::{
     login::LoginCommand, logout::LogoutCommand, status::StatusCommand, ticket::TicketCommand,
@@ -6,23 +6,11 @@ use crate::commands::{
 };
 use crate::ticket::TicketKind;
 
-pub const DEFAULT_URL: &str = "https://serviceportaltest.unibe.ch";
-
 #[derive(Debug, Parser)]
 #[command(version, about = "Service portal CLI")]
 pub struct Cli {
-    #[command(flatten)]
-    pub global: GlobalArgs,
-
     #[command(subcommand)]
     pub command: Command,
-}
-
-#[derive(Debug, Args)]
-pub struct GlobalArgs {
-    /// Base URL of the service portal
-    #[arg(long, global = true, default_value = DEFAULT_URL)]
-    pub url: String,
 }
 
 #[derive(Debug, Subcommand)]
@@ -42,9 +30,9 @@ pub enum Command {
 }
 
 impl Command {
-    pub async fn run(self, global: &GlobalArgs) -> anyhow::Result<()> {
+    pub async fn run(self) -> anyhow::Result<()> {
         match self {
-            Command::Login(cmd) => cmd.run(global).await,
+            Command::Login(cmd) => cmd.run().await,
             Command::Logout(cmd) => cmd.run().await,
             Command::Status(cmd) => cmd.run().await,
             Command::Incident(cmd) => cmd.run(TicketKind::Incident).await,
@@ -64,6 +52,14 @@ mod tests {
     fn parses_status_command() {
         let cli = Cli::try_parse_from(["spc", "status"]).unwrap();
         assert!(matches!(cli.command, Command::Status(_)));
+        assert!(Cli::try_parse_from(["spc", "status", "--url", "https://example.com"]).is_err());
+    }
+
+    #[test]
+    fn login_requires_positional_url() {
+        assert!(Cli::try_parse_from(["spc", "login"]).is_err());
+        assert!(Cli::try_parse_from(["spc", "login", "https://example.com"]).is_ok());
+        assert!(Cli::try_parse_from(["spc", "login", "--url", "https://example.com"]).is_err());
     }
 
     #[test]

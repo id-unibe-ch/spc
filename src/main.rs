@@ -22,5 +22,5 @@ use crate::cli::Cli;
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
-    cli.command.run(&cli.global).await
+    cli.command.run().await
 }

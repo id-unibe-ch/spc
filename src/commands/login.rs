@@ -5,7 +5,6 @@ use clap::Args;
 use thirtyfour::manager::BrowserKind;
 use thirtyfour::prelude::*;
 
-use crate::cli::GlobalArgs;
 use crate::credentials::{KeyringCredentialStore, LoginProfile};
 
 const JS_VAR: &str = "g_ck";
@@ -14,7 +13,11 @@ const TIMEOUT: Duration = Duration::from_secs(300);
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Args)]
-pub struct LoginCommand {}
+pub struct LoginCommand {
+    /// Base URL of the service portal
+    #[arg(value_name = "URL")]
+    pub url: String,
+}
 
 struct Session {
     token: String,
@@ -22,14 +25,14 @@ struct Session {
 }
 
 impl LoginCommand {
-    pub async fn run(self, global: &GlobalArgs) -> anyhow::Result<()> {
+    pub async fn run(self) -> anyhow::Result<()> {
         let caps = DesiredCapabilities::chrome();
         let driver = WebDriver::managed(caps)
             .driver_binary(BrowserKind::Chrome, "chromedriver")
             .await?;
 
         println!("Starting browser and navigate to url");
-        driver.goto(&global.url).await?;
+        driver.goto(&self.url).await?;
 
         println!("Wait until cookie and header is available");
         let result = wait_for_session(&driver).await;
@@ -38,7 +41,7 @@ impl LoginCommand {
         driver.quit().await?;
 
         let session = result?;
-        let profile = LoginProfile::new(global.url.clone(), session.token, session.cookie);
+        let profile = LoginProfile::new(self.url, session.token, session.cookie);
         KeyringCredentialStore::save(&profile)?;
         println!("Login saved.");
         Ok(())
