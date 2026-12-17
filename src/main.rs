@@ -1,11 +1,15 @@
 mod activity;
+mod assignment;
 mod cli;
 mod client;
 mod commands;
 mod credentials;
 mod description;
+mod editor;
 mod images;
 mod incident;
+mod journal;
+mod resolution;
 
 use clap::Parser;
 

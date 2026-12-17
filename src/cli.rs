@@ -66,7 +66,7 @@ mod tests {
     }
 
     #[test]
-    fn incident_supports_only_list_and_show() {
+    fn incident_rejects_unknown_actions_and_invalid_list_args() {
         assert!(Cli::try_parse_from(["spc", "incident", "list", "--offset", "5"]).is_ok());
         assert!(
             Cli::try_parse_from(["spc", "incident", "show", "INC001", "--format", "json"]).is_ok()
@@ -77,6 +77,68 @@ mod tests {
             &["spc", "incident", "list", "--state", "new"],
             &["spc", "incident", "create"],
             &["spc", "incident", "update", "INC001"],
+        ] {
+            assert!(Cli::try_parse_from(args).is_err(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn parses_journal_and_resolve_commands() {
+        for args in [
+            &["spc", "incident", "work-note", "INC001"][..],
+            &["spc", "incident", "work-note", "INC001", "-m", "checked"],
+            &["spc", "incident", "reply", "INC001", "--message", "Hi"],
+            &["spc", "incident", "resolve", "INC001"],
+            &[
+                "spc",
+                "incident",
+                "resolve",
+                "INC001",
+                "--code",
+                "Known error",
+                "-m",
+                "Fixed",
+            ],
+            &[
+                "spc",
+                "incident",
+                "assignment-group",
+                "INC001",
+                "-m",
+                "Move",
+            ],
+        ] {
+            assert!(Cli::try_parse_from(args).is_ok(), "{args:?}");
+        }
+        for args in [
+            &["spc", "incident", "work-note"][..],
+            &["spc", "incident", "reply", "INC001", "--code", "x"],
+            &["spc", "incident", "resolve"],
+        ] {
+            assert!(Cli::try_parse_from(args).is_err(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn parses_assignment_commands() {
+        assert!(Cli::try_parse_from(["spc", "incident", "assignment-group", "INC001"]).is_ok());
+        assert!(Cli::try_parse_from(["spc", "incident", "assigned-to", "INC001"]).is_ok());
+        assert!(
+            Cli::try_parse_from([
+                "spc",
+                "incident",
+                "assignment-group",
+                "INC001",
+                "--work-note",
+                "Escalating"
+            ])
+            .is_ok()
+        );
+        assert!(Cli::try_parse_from(["spc", "incident", "assigned-to", "INC001", "--me"]).is_ok());
+        for args in [
+            &["spc", "incident", "assignment-group"][..],
+            &["spc", "incident", "assigned-to", "--me"],
+            &["spc", "incident", "assignment-group", "INC001", "--me"],
         ] {
             assert!(Cli::try_parse_from(args).is_err(), "{args:?}");
         }

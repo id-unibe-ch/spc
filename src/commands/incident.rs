@@ -7,10 +7,15 @@ use serde::Serialize;
 use termimad::MadSkin;
 
 use crate::activity::{ActivityEntry, activity_markdown, parse_journal};
+use crate::assignment::{
+    AssignmentForm, AssignmentUpdate, Choice, Target, assignee_update, default_work_note, find_me,
+    group_update, normalize_work_note, picker_items, selected_target,
+};
 use crate::cli::GlobalArgs;
 use crate::client::ServiceNowClient;
 use crate::credentials::KeyringCredentialStore;
 use crate::description::description_markdown;
+use crate::editor;
 use crate::images::{
     self, ImageRef, collect_images, description_markers, render_in_terminal, temp_file_name,
     terminal_graphics_supported, write_temp_image,
@@ -18,6 +23,8 @@ use crate::images::{
 use crate::incident::{
     Incident, IncidentListRequest, IncidentSummary, Reference, normalize_incident_number,
 };
+use crate::journal::{JournalEntry, JournalKind, quote};
+use crate::resolution::{Resolution, display};
 
 #[derive(Debug, Args)]
 pub struct IncidentCommand {
@@ -33,6 +40,16 @@ pub enum IncidentAction {
     Show(ShowArgs),
     /// List images of an incident and open one in the browser
     Images(ImagesArgs),
+    /// Change the assignment group of an incident
+    AssignmentGroup(AssignmentGroupArgs),
+    /// Change the person an incident is assigned to
+    AssignedTo(AssignedToArgs),
+    /// Add an internal work note (opens $VISUAL/$EDITOR)
+    WorkNote(WorkNoteArgs),
+    /// Add an additional comment that is sent to the customer (opens $VISUAL/$EDITOR)
+    Reply(ReplyArgs),
+    /// Resolve an incident with a resolution code and notes
+    Resolve(ResolveArgs),
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
@@ -48,6 +65,11 @@ impl IncidentCommand {
             IncidentAction::List(args) => args.run(global).await,
             IncidentAction::Show(args) => args.run(global).await,
             IncidentAction::Images(args) => args.run(global).await,
+            IncidentAction::AssignmentGroup(args) => args.run(global).await,
+            IncidentAction::AssignedTo(args) => args.run(global).await,
+            IncidentAction::WorkNote(args) => args.run(global).await,
+            IncidentAction::Reply(args) => args.run(global).await,
+            IncidentAction::Resolve(args) => args.run(global).await,
         }
     }
 }
@@ -264,6 +286,368 @@ impl ImagesArgs {
         println!("Opened {}", path.display());
         Ok(())
     }
+}
+
+#[derive(Debug, Args)]
+pub struct AssignmentGroupArgs {
+    /// Incident number (e.g. INC0012345)
+    pub number: String,
+    /// Work note to add (default: editor prefilled with "Moving incident to <group>")
+    #[arg(long, short = 'm', value_name = "TEXT")]
+    pub work_note: Option<String>,
+}
+
+impl AssignmentGroupArgs {
+    pub async fn run(self, _global: &GlobalArgs) -> anyhow::Result<()> {
+        require_terminal(interactive_terminal(), "choose an assignment group")?;
+        let (client, form) = load_assignment_form(&self.number).await?;
+        ensure_editable(form.assignment_group.readonly, "assignment group")?;
+
+        let groups = client
+            .assignment_groups(&form.assignment_group.qualifier)
+            .await
+            .context("could not load assignment groups")?;
+        let Some(group) = pick("Assignment group", &groups, &form.assignment_group.value)? else {
+            return Ok(());
+        };
+        let valid_users = if group.sys_id.is_empty() || form.assigned_to.value.is_empty() {
+            None
+        } else {
+            Some(
+                client
+                    .assignable_users(&form.assigned_to.qualifier, &group.sys_id)
+                    .await
+                    .context("could not check the assignee against the new group")?,
+            )
+        };
+        let mut update = group_update(&form, group.clone(), valid_users.as_deref());
+        if update.assigned_to.is_some() {
+            ensure_editable(form.assigned_to.readonly, "assignee")?;
+        }
+        if !update.is_empty() {
+            let help = editor_help(
+                &form.number,
+                "Work note (internal) explaining the assignment group change.",
+            );
+            let note = compose(self.work_note, &default_work_note(&group), &help)?;
+            update.work_note = Some(normalize_work_note(&note.unwrap_or_default())?);
+        }
+        confirm_and_apply(&client, &form, update).await
+    }
+}
+
+#[derive(Debug, Args)]
+pub struct AssignedToArgs {
+    /// Incident number (e.g. INC0012345)
+    pub number: String,
+    /// Assign the incident to yourself without opening the picker
+    #[arg(long)]
+    pub me: bool,
+}
+
+impl AssignedToArgs {
+    pub async fn run(self, _global: &GlobalArgs) -> anyhow::Result<()> {
+        require_terminal(interactive_terminal(), "choose and confirm an assignee")?;
+        let (client, form) = load_assignment_form(&self.number).await?;
+        ensure_editable(form.assigned_to.readonly, "assignee")?;
+        if form.assignment_group.value.is_empty() {
+            bail!(
+                "incident {} has no assignment group; set one with `spc incident assignment-group {}`",
+                form.number,
+                form.number
+            );
+        }
+
+        let users = client
+            .assignable_users(&form.assigned_to.qualifier, &form.assignment_group.value)
+            .await
+            .context("could not load assignable users")?;
+        let user = if self.me {
+            let me = client.current_user().await?;
+            let sys_id = me
+                .user_sys_id
+                .filter(|id| !id.is_empty())
+                .context("could not determine your user id")?;
+            Target::from_choice(find_me(&users, &sys_id, form.assignment_group.display())?)
+        } else {
+            match pick("Assigned to", &users, &form.assigned_to.value)? {
+                Some(user) => user,
+                None => return Ok(()),
+            }
+        };
+        confirm_and_apply(&client, &form, assignee_update(&form, user)).await
+    }
+}
+
+#[derive(Debug, Args)]
+pub struct WorkNoteArgs {
+    /// Incident number (e.g. INC0012345)
+    pub number: String,
+    /// Work note text (skips the editor; a preview is still shown)
+    #[arg(long, short = 'm', value_name = "TEXT")]
+    pub message: Option<String>,
+}
+
+impl WorkNoteArgs {
+    pub async fn run(self, _global: &GlobalArgs) -> anyhow::Result<()> {
+        add_journal(&self.number, JournalKind::WorkNote, self.message).await
+    }
+}
+
+#[derive(Debug, Args)]
+pub struct ReplyArgs {
+    /// Incident number (e.g. INC0012345)
+    pub number: String,
+    /// Comment text (skips the editor; a preview is still shown)
+    #[arg(long, short = 'm', value_name = "TEXT")]
+    pub message: Option<String>,
+}
+
+impl ReplyArgs {
+    pub async fn run(self, _global: &GlobalArgs) -> anyhow::Result<()> {
+        add_journal(&self.number, JournalKind::Comment, self.message).await
+    }
+}
+
+async fn add_journal(
+    number: &str,
+    kind: JournalKind,
+    message: Option<String>,
+) -> anyhow::Result<()> {
+    require_terminal(interactive_terminal(), "confirm the change")?;
+    let number = normalize_incident_number(number)?;
+    let client = client()?;
+    let incident = client.incident(number).await?;
+    let purpose = match kind {
+        JournalKind::WorkNote => "Work note (internal, only visible to agents).",
+        JournalKind::Comment => "Additional comment: this text is SENT TO THE CUSTOMER.",
+    };
+    let help = editor_help(&incident_title(&incident), purpose);
+    let Some(text) = compose(message, "", &help)? else {
+        println!("Aborted: empty message.");
+        return Ok(());
+    };
+    let entry = JournalEntry::new(kind, &text)?;
+    eprintln!(
+        "{}",
+        format_preview(&incident_title(&incident), &[], kind.label(), &entry.text)
+    );
+    if !confirm(match kind {
+        JournalKind::WorkNote => "Add this work note?",
+        JournalKind::Comment => "Send this comment to the customer?",
+    })? {
+        println!("Cancelled.");
+        return Ok(());
+    }
+    client.add_journal(&incident.sys_id, &entry).await?;
+    let action = match kind {
+        JournalKind::WorkNote => "Added work note to",
+        JournalKind::Comment => "Sent comment on",
+    };
+    println!("{action} {}.", incident.number);
+    Ok(())
+}
+
+#[derive(Debug, Args)]
+pub struct ResolveArgs {
+    /// Incident number (e.g. INC0012345)
+    pub number: String,
+    /// Resolution code value or label (skips the picker)
+    #[arg(long, value_name = "CODE")]
+    pub code: Option<String>,
+    /// Resolution notes (skips the editor; a preview is still shown)
+    #[arg(long, short = 'm', value_name = "TEXT")]
+    pub message: Option<String>,
+}
+
+impl ResolveArgs {
+    pub async fn run(self, _global: &GlobalArgs) -> anyhow::Result<()> {
+        require_terminal(interactive_terminal(), "confirm the resolution")?;
+        let number = normalize_incident_number(&self.number)?;
+        let client = client()?;
+        let incident = client.incident(number).await?;
+        let mut form = client.resolution_form(&incident.sys_id).await?;
+        if form.number.is_empty() {
+            form.number = incident.number.clone();
+        }
+        form.ensure_resolvable()?;
+
+        let code = match &self.code {
+            Some(code) => form.find_code(code)?.clone(),
+            None => {
+                let (labels, default) = form.code_picker();
+                let selection = dialoguer::FuzzySelect::new()
+                    .with_prompt("Resolution code (type to filter, Esc to cancel)")
+                    .items(&labels)
+                    .default(default)
+                    .interact_opt()?;
+                match selection.and_then(|index| form.close_code.choices.get(index)) {
+                    Some(code) => code.clone(),
+                    None => return Ok(()),
+                }
+            }
+        };
+
+        let title = incident_title(&incident);
+        let help = editor_help(
+            &title,
+            &format!("Resolution notes for resolution code \"{}\".", code.label()),
+        );
+        let Some(notes) = compose(self.message, "", &help)? else {
+            println!("Aborted: resolution notes are required.");
+            return Ok(());
+        };
+        let resolution = Resolution::new(code, &notes)?;
+        eprintln!(
+            "{}",
+            format_preview(
+                &title,
+                &resolution.describe(&form),
+                "Resolution notes",
+                &resolution.notes
+            )
+        );
+        if !confirm("Resolve this incident?")? {
+            println!("Cancelled.");
+            return Ok(());
+        }
+        let resolved = client.resolve_incident(&form.sys_id, &resolution).await?;
+        let number = if resolved.number.is_empty() {
+            &form.number
+        } else {
+            &resolved.number
+        };
+        println!("Resolved {number}:");
+        println!("  State: {}", display(&resolved.state));
+        println!("  Resolution code: {}", display(&resolved.close_code));
+        Ok(())
+    }
+}
+
+fn incident_title(incident: &Incident) -> String {
+    if incident.short_description.is_empty() {
+        incident.number.clone()
+    } else {
+        format!("{} — {}", incident.number, incident.short_description)
+    }
+}
+
+/// `#` lines shown below the text in the editor.
+fn editor_help(title: &str, purpose: &str) -> Vec<String> {
+    vec![
+        title.to_owned(),
+        purpose.to_owned(),
+        String::new(),
+        "Lines starting with '#' are ignored; an empty message aborts.".to_owned(),
+        "You will see a preview and confirm before anything is sent.".to_owned(),
+    ]
+}
+
+/// Returns `--message` text, or opens the editor; `None` if the text is empty.
+fn compose(
+    message: Option<String>,
+    initial: &str,
+    help: &[String],
+) -> anyhow::Result<Option<String>> {
+    match message {
+        Some(message) => {
+            let message = message.trim();
+            Ok((!message.is_empty()).then(|| message.to_owned()))
+        }
+        None => editor::edit(initial, help),
+    }
+}
+
+fn format_preview(title: &str, fields: &[String], label: &str, text: &str) -> String {
+    let mut lines = vec![format!("{title}:")];
+    lines.extend(fields.iter().map(|field| format!("  {field}")));
+    lines.push(format!("  {label}:"));
+    lines.push(quote(text));
+    lines.join("\n")
+}
+
+fn confirm(prompt: &str) -> anyhow::Result<bool> {
+    Ok(dialoguer::Confirm::new()
+        .with_prompt(prompt)
+        .default(false)
+        .interact_opt()?
+        .unwrap_or(false))
+}
+
+fn interactive_terminal() -> bool {
+    std::io::stdin().is_terminal() && std::io::stderr().is_terminal()
+}
+
+fn require_terminal(interactive: bool, action: &str) -> anyhow::Result<()> {
+    if !interactive {
+        bail!("an interactive terminal is required to {action}");
+    }
+    Ok(())
+}
+
+fn ensure_editable(readonly: bool, field: &str) -> anyhow::Result<()> {
+    if readonly {
+        bail!("the {field} of this incident cannot be changed");
+    }
+    Ok(())
+}
+
+async fn load_assignment_form(number: &str) -> anyhow::Result<(ServiceNowClient, AssignmentForm)> {
+    let number = normalize_incident_number(number)?;
+    let client = client()?;
+    let incident = client.incident(number).await?;
+    let mut form = client.assignment_form(&incident.sys_id).await?;
+    if form.number.is_empty() {
+        form.number = incident.number;
+    }
+    Ok((client, form))
+}
+
+/// Opens a picker with "Unassigned" first; `None` means the user cancelled.
+fn pick(prompt: &str, choices: &[Choice], current: &str) -> anyhow::Result<Option<Target>> {
+    let (labels, default) = picker_items(choices, current);
+    let selection = dialoguer::FuzzySelect::new()
+        .with_prompt(format!("{prompt} (type to filter, Esc to cancel)"))
+        .items(&labels)
+        .default(default)
+        .interact_opt()?;
+    selection
+        .map(|index| selected_target(choices, index))
+        .transpose()
+}
+
+async fn confirm_and_apply(
+    client: &ServiceNowClient,
+    form: &AssignmentForm,
+    update: AssignmentUpdate,
+) -> anyhow::Result<()> {
+    if update.is_empty() {
+        println!("No change.");
+        return Ok(());
+    }
+    eprintln!("{}:", form.number);
+    for line in update.describe(form) {
+        eprintln!("  {line}");
+    }
+    let confirmed = dialoguer::Confirm::new()
+        .with_prompt("Apply this change?")
+        .default(false)
+        .interact_opt()?
+        .unwrap_or(false);
+    if !confirmed {
+        println!("Cancelled.");
+        return Ok(());
+    }
+    let updated = client.update_assignment(&form.sys_id, &update).await?;
+    let number = if updated.number.is_empty() {
+        &form.number
+    } else {
+        &updated.number
+    };
+    println!("Updated {number}:");
+    println!("  Assignment group: {}", updated.assignment_group.display());
+    println!("  Assigned to: {}", updated.assigned_to.display());
+    Ok(())
 }
 
 fn image_label(number: usize, image: &ImageRef) -> String {
@@ -528,5 +912,40 @@ mod tests {
         assert!(output.contains("Steps"));
         assert!(output.contains("password"));
         assert!(!output.contains("**password**"));
+    }
+
+    #[test]
+    fn assignment_commands_require_terminal_and_editable_fields() {
+        assert!(require_terminal(true, "pick").is_ok());
+        let error = require_terminal(false, "choose an assignee").unwrap_err();
+        assert!(error.to_string().contains("interactive terminal"));
+        assert!(ensure_editable(false, "assignee").is_ok());
+        assert!(ensure_editable(true, "assignee").is_err());
+    }
+
+    #[test]
+    fn message_flag_skips_editor_and_empty_text_aborts() {
+        assert_eq!(
+            compose(Some("  Hello \n".into()), "", &[])
+                .unwrap()
+                .as_deref(),
+            Some("Hello")
+        );
+        assert_eq!(compose(Some(" \n".into()), "", &[]).unwrap(), None);
+    }
+
+    #[test]
+    fn preview_lists_fields_and_quotes_text() {
+        let preview = format_preview(
+            "INC001 — Broken",
+            &["Resolution code: Known Error".into()],
+            "Resolution notes",
+            "line 1\nline 2",
+        );
+
+        assert_eq!(
+            preview,
+            "INC001 — Broken:\n  Resolution code: Known Error\n  Resolution notes:\n    │ line 1\n    │ line 2"
+        );
     }
 }

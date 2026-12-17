@@ -2,7 +2,7 @@ use std::{sync::Arc, time::Duration};
 
 use anyhow::{Context, bail};
 use reqwest::{
-    Client, Response, StatusCode, Url,
+    Client, Method, Response, StatusCode, Url,
     cookie::Jar,
     header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderValue},
     redirect::Policy,
@@ -10,10 +10,18 @@ use reqwest::{
 use serde::Deserialize;
 
 use crate::activity::{ActivityEntry, parse_portal_stream};
+use crate::assignment::{
+    AssignmentForm, AssignmentUpdate, Choice, UpdatedAssignment, encoded_query,
+    parse_assignment_form, parse_choices, parse_member_ids, parse_update_response,
+};
 use crate::credentials::LoginProfile;
 use crate::images::{Attachment, is_valid_sys_id};
 use crate::incident::{
     Incident, IncidentListRequest, IncidentSummary, parse_list_response, parse_lookup_response,
+};
+use crate::journal::JournalEntry;
+use crate::resolution::{
+    Resolution, ResolutionForm, ResolvedIncident, parse_resolution_form, parse_resolve_response,
 };
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
@@ -27,6 +35,13 @@ const INCIDENT_FIELDS: &str = "sys_id,number,short_description,state,priority,im
 const PORTAL_PAGE_PATH: &str = "/api/now/sp/page";
 const TICKET_PAGE_ID: &str = "ticket";
 const INCIDENT_LIST_FIELDS: &str = "number,short_description,state,priority,assignment_group";
+const FORM_PAGE_ID: &str = "form";
+const GROUP_PATH: &str = "/api/now/table/sys_user_group";
+const GROUP_MEMBER_PATH: &str = "/api/now/table/sys_user_grmember";
+const USER_PATH: &str = "/api/now/table/sys_user";
+const CHOICE_LIMIT: &str = "10000";
+/// Keeps `sys_idIN` queries well below common URL length limits.
+const USER_ID_CHUNK: usize = 100;
 
 #[derive(Debug, Deserialize)]
 pub struct CurrentUser {
@@ -34,6 +49,8 @@ pub struct CurrentUser {
     pub user_name: Option<String>,
     #[serde(default)]
     pub user_display_name: Option<String>,
+    #[serde(default)]
+    pub user_sys_id: Option<String>,
 }
 
 impl CurrentUser {
@@ -168,6 +185,198 @@ impl ServiceNowClient {
         parse_portal_stream(&body, incident_sys_id)
     }
 
+    /// Loads current assignment values and evaluated reference qualifiers from the portal form.
+    pub async fn assignment_form(&self, incident_sys_id: &str) -> anyhow::Result<AssignmentForm> {
+        let body = self.form_page(incident_sys_id).await?;
+        parse_assignment_form(&body, incident_sys_id)
+    }
+
+    /// Loads the current state and the selectable resolution codes from the portal form.
+    pub async fn resolution_form(&self, incident_sys_id: &str) -> anyhow::Result<ResolutionForm> {
+        let body = self.form_page(incident_sys_id).await?;
+        parse_resolution_form(&body, incident_sys_id)
+    }
+
+    async fn form_page(&self, incident_sys_id: &str) -> anyhow::Result<Vec<u8>> {
+        if !is_valid_sys_id(incident_sys_id) {
+            bail!("incident sys_id is invalid");
+        }
+        self.get(
+            PORTAL_PAGE_PATH,
+            &[
+                ("id", FORM_PAGE_ID.to_owned()),
+                ("table", "incident".to_owned()),
+                ("sys_id", incident_sys_id.to_owned()),
+            ],
+        )
+        .await
+    }
+
+    /// Lists assignment groups permitted by the field's reference qualifier.
+    pub async fn assignment_groups(&self, qualifier: &str) -> anyhow::Result<Vec<Choice>> {
+        let body = self
+            .get(
+                GROUP_PATH,
+                &[
+                    ("sysparm_query", encoded_query(qualifier, "ORDERBYname")),
+                    ("sysparm_fields", "sys_id,name".to_owned()),
+                    ("sysparm_limit", CHOICE_LIMIT.to_owned()),
+                ],
+            )
+            .await?;
+        parse_choices(&body)
+    }
+
+    /// Lists active members of `group_sys_id` permitted by the assignee reference qualifier.
+    pub async fn assignable_users(
+        &self,
+        qualifier: &str,
+        group_sys_id: &str,
+    ) -> anyhow::Result<Vec<Choice>> {
+        if !is_valid_sys_id(group_sys_id) {
+            bail!("assignment group sys_id is invalid");
+        }
+        let body = self
+            .get(
+                GROUP_MEMBER_PATH,
+                &[
+                    (
+                        "sysparm_query",
+                        format!("group={group_sys_id}^user.active=true"),
+                    ),
+                    ("sysparm_fields", "user".to_owned()),
+                    ("sysparm_limit", CHOICE_LIMIT.to_owned()),
+                ],
+            )
+            .await?;
+        let mut members: Vec<String> = parse_member_ids(&body)?.into_iter().collect();
+        members.sort();
+
+        let mut users = Vec::new();
+        for chunk in members.chunks(USER_ID_CHUNK) {
+            let body = self
+                .get(
+                    USER_PATH,
+                    &[
+                        (
+                            "sysparm_query",
+                            encoded_query(
+                                qualifier,
+                                &format!("sys_idIN{}^ORDERBYname", chunk.join(",")),
+                            ),
+                        ),
+                        ("sysparm_fields", "sys_id,name,email".to_owned()),
+                        ("sysparm_limit", CHOICE_LIMIT.to_owned()),
+                    ],
+                )
+                .await?;
+            users.extend(
+                parse_choices(&body)?
+                    .into_iter()
+                    .filter(|user| chunk.contains(&user.sys_id)),
+            );
+        }
+        users.sort_by_key(|user| user.name.to_lowercase());
+        Ok(users)
+    }
+
+    /// Updates only the assignment fields of an incident and returns the stored values.
+    pub async fn update_assignment(
+        &self,
+        incident_sys_id: &str,
+        update: &AssignmentUpdate,
+    ) -> anyhow::Result<UpdatedAssignment> {
+        if !is_valid_sys_id(incident_sys_id) {
+            bail!("incident sys_id is invalid");
+        }
+        if update.is_empty() {
+            bail!("no assignment change to apply");
+        }
+        for target in [&update.assignment_group, &update.assigned_to]
+            .into_iter()
+            .flatten()
+        {
+            if !target.sys_id.is_empty() && !is_valid_sys_id(&target.sys_id) {
+                bail!("assignment target sys_id is invalid");
+            }
+        }
+        let body = self
+            .patch_incident(
+                incident_sys_id,
+                "number,assignment_group,assigned_to",
+                update.body(),
+            )
+            .await?;
+        let updated = parse_update_response(&body)?;
+        updated.verify(update)?;
+        Ok(updated)
+    }
+
+    /// Adds a work note or customer-visible comment to an incident.
+    pub async fn add_journal(
+        &self,
+        incident_sys_id: &str,
+        entry: &JournalEntry,
+    ) -> anyhow::Result<()> {
+        if !is_valid_sys_id(incident_sys_id) {
+            bail!("incident sys_id is invalid");
+        }
+        if entry.text.trim().is_empty() {
+            bail!(
+                "refusing to send an empty {}",
+                entry.kind.label().to_lowercase()
+            );
+        }
+        self.patch_incident(incident_sys_id, "number", entry.body())
+            .await?;
+        Ok(())
+    }
+
+    /// Sets the incident to Resolved with a resolution code and notes and returns the stored values.
+    pub async fn resolve_incident(
+        &self,
+        incident_sys_id: &str,
+        resolution: &Resolution,
+    ) -> anyhow::Result<ResolvedIncident> {
+        if !is_valid_sys_id(incident_sys_id) {
+            bail!("incident sys_id is invalid");
+        }
+        let resolution = Resolution::new(resolution.code.clone(), &resolution.notes)?;
+        let body = self
+            .patch_incident(
+                incident_sys_id,
+                "number,state,close_code",
+                resolution.body(),
+            )
+            .await?;
+        let resolved = parse_resolve_response(&body)?;
+        resolved.verify(&resolution)?;
+        Ok(resolved)
+    }
+
+    async fn patch_incident(
+        &self,
+        incident_sys_id: &str,
+        fields: &str,
+        body: serde_json::Value,
+    ) -> anyhow::Result<Vec<u8>> {
+        let url = self.endpoint(
+            &format!("{INCIDENT_PATH}/{incident_sys_id}"),
+            &[
+                ("sysparm_fields", fields.to_owned()),
+                ("sysparm_display_value", "all".to_owned()),
+            ],
+        );
+        let response = self
+            .request(Method::PATCH, url, "application/json", Some(body))
+            .await?;
+        let body = response
+            .bytes()
+            .await
+            .context("failed to read service portal response")?;
+        Ok(body.to_vec())
+    }
+
     /// Lists image attachments of an incident.
     pub async fn image_attachments(
         &self,
@@ -259,21 +468,60 @@ impl ServiceNowClient {
     }
 
     async fn send(&self, url: Url, accept: &'static str) -> anyhow::Result<Response> {
-        let response = self
-            .client
-            .get(url)
-            .header(ACCEPT, accept)
+        self.request(Method::GET, url, accept, None).await
+    }
+
+    async fn request(
+        &self,
+        method: Method,
+        url: Url,
+        accept: &'static str,
+        json: Option<serde_json::Value>,
+    ) -> anyhow::Result<Response> {
+        let is_write = method != Method::GET;
+        let mut request = self.client.request(method, url).header(ACCEPT, accept);
+        if let Some(json) = json {
+            request = request.json(&json);
+        }
+        let response = request
             .send()
             .await
             .context("request to service portal failed")?;
 
-        match response.status() {
+        let status = response.status();
+        if is_write && (status.is_client_error() || status.is_server_error()) {
+            let body = response.bytes().await.unwrap_or_default();
+            match error_message(&body) {
+                Some(message) => bail!("ServiceNow refused the update ({status}): {message}"),
+                None => bail!("ServiceNow refused the update ({status})"),
+            }
+        }
+        match status {
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => bail!("session was rejected"),
             status if status.is_redirection() => bail!("session was redirected (expired?)"),
             status if !status.is_success() => bail!("service portal returned {status}"),
             _ => Ok(response),
         }
     }
+}
+
+/// Extracts `error.message` and `error.detail` from a ServiceNow error response.
+fn error_message(body: &[u8]) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let error = value.get("error")?;
+    let parts: Vec<&str> = ["message", "detail"]
+        .iter()
+        .filter_map(|key| error.get(*key)?.as_str())
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .collect();
+    (!parts.is_empty()).then(|| {
+        parts
+            .join(": ")
+            .chars()
+            .filter(|c| !c.is_control())
+            .collect()
+    })
 }
 
 async fn read_download(mut response: Response) -> anyhow::Result<Download> {
@@ -314,8 +562,11 @@ mod tests {
     use reqwest::Url;
 
     use super::{CurrentUser, ServiceNowClient};
+    use crate::assignment::{AssignmentUpdate, Target};
     use crate::credentials::LoginProfile;
     use crate::incident::IncidentListRequest;
+    use crate::journal::{JournalEntry, JournalKind};
+    use crate::resolution::{FieldChoice, Resolution};
 
     fn client(server: &Server) -> ServiceNowClient {
         let profile = LoginProfile::new(server.url(), "token".into(), "activity".into());
@@ -504,5 +755,259 @@ mod tests {
 
         let user: CurrentUser = serde_json::from_str(r#"{"user_name":"jdoe"}"#).unwrap();
         assert_eq!(user.name(), "jdoe");
+    }
+
+    #[tokio::test]
+    async fn loads_assignment_form_and_qualified_groups() {
+        let mut server = Server::new_async().await;
+        let form = server
+            .mock("GET", "/api/now/sp/page")
+            .match_query(Matcher::AllOf(vec![
+                Matcher::UrlEncoded("id".into(), "form".into()),
+                Matcher::UrlEncoded("table".into(), "incident".into()),
+                Matcher::UrlEncoded("sys_id".into(), "abc123".into()),
+            ]))
+            .with_body(r#"{"result":{"f":{"table":"incident","sys_id":"abc123","display_value":"INC001","_fields":{"assignment_group":{"value":"grp1","displayValue":"Desk","ed":{"qualifier":"active=true"}},"assigned_to":{"value":""}}}}}"#)
+            .create_async()
+            .await;
+        let groups = server
+            .mock("GET", "/api/now/table/sys_user_group")
+            .match_header("x-usertoken", "token")
+            .match_query(Matcher::AllOf(vec![
+                Matcher::UrlEncoded("sysparm_query".into(), "active=true^ORDERBYname".into()),
+                Matcher::UrlEncoded("sysparm_fields".into(), "sys_id,name".into()),
+            ]))
+            .with_body(r#"{"result":[{"sys_id":"grp1","name":"Desk"}]}"#)
+            .create_async()
+            .await;
+        let client = client(&server);
+
+        let form_data = client.assignment_form("abc123").await.unwrap();
+        let choices = client
+            .assignment_groups(&form_data.assignment_group.qualifier)
+            .await
+            .unwrap();
+
+        assert_eq!(form_data.assignment_group.display(), "Desk");
+        assert_eq!(choices[0].name, "Desk");
+        assert!(client.assignment_form("a^ORb").await.is_err());
+        form.assert_async().await;
+        groups.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn lists_qualified_members_of_group_only() {
+        let mut server = Server::new_async().await;
+        let members = server
+            .mock("GET", "/api/now/table/sys_user_grmember")
+            .match_query(Matcher::UrlEncoded(
+                "sysparm_query".into(),
+                "group=grp1^user.active=true".into(),
+            ))
+            .with_body(r#"{"result":[{"user":{"value":"u2"}},{"user":{"value":"u1"}}]}"#)
+            .create_async()
+            .await;
+        let users = server
+            .mock("GET", "/api/now/table/sys_user")
+            .match_query(Matcher::UrlEncoded(
+                "sysparm_query".into(),
+                "roles=itil^sys_idINu1,u2^ORDERBYname".into(),
+            ))
+            .with_body(r#"{"result":[{"sys_id":"u2","name":"bob"},{"sys_id":"u9","name":"Intruder"},{"sys_id":"u1","name":"Ada","email":"ada@x.invalid"}]}"#)
+            .create_async()
+            .await;
+        let client = client(&server);
+
+        let result = client.assignable_users("roles=itil", "grp1").await.unwrap();
+
+        let ids: Vec<_> = result.iter().map(|user| user.sys_id.as_str()).collect();
+        assert_eq!(ids, ["u1", "u2"]);
+        assert!(client.assignable_users("", "x^y").await.is_err());
+        members.assert_async().await;
+        users.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn patches_only_assignment_fields_and_verifies_result() {
+        let mut server = Server::new_async().await;
+        let patch = server
+            .mock("PATCH", "/api/now/table/incident/abc123")
+            .match_header("x-usertoken", "token")
+            .match_header("cookie", "glide_user_activity=activity")
+            .match_header("content-type", "application/json")
+            .match_query(Matcher::AllOf(vec![
+                Matcher::UrlEncoded("sysparm_display_value".into(), "all".into()),
+                Matcher::UrlEncoded(
+                    "sysparm_fields".into(),
+                    "number,assignment_group,assigned_to".into(),
+                ),
+            ]))
+            .match_body(Matcher::Json(
+                serde_json::json!({"assignment_group": "grp2", "assigned_to": "", "work_notes": "Moving incident to Systeme"}),
+            ))
+            .with_body(r#"{"result":{"number":"INC001","assignment_group":{"value":"grp2","display_value":"Systeme"},"assigned_to":{"value":"","display_value":""}}}"#)
+            .create_async()
+            .await;
+        let update = AssignmentUpdate {
+            assignment_group: Some(Target {
+                sys_id: "grp2".into(),
+                label: "Systeme".into(),
+            }),
+            assigned_to: Some(Target::unassigned()),
+            work_note: Some("Moving incident to Systeme".into()),
+        };
+        let client = client(&server);
+
+        let updated = client.update_assignment("abc123", &update).await.unwrap();
+
+        assert_eq!(updated.assignment_group.display(), "Systeme");
+        assert_eq!(updated.assigned_to.display(), "Unassigned");
+        assert!(client.update_assignment("a^b", &update).await.is_err());
+        assert!(
+            client
+                .update_assignment("abc123", &AssignmentUpdate::default())
+                .await
+                .is_err()
+        );
+        patch.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn reports_rejected_and_unapplied_updates() {
+        let update = AssignmentUpdate {
+            assigned_to: Some(Target {
+                sys_id: "u1".into(),
+                label: "Ada".into(),
+            }),
+            ..AssignmentUpdate::default()
+        };
+        for (status, body, expected) in [
+            (
+                403,
+                r#"{"error":{"message":"Operation Failed","detail":"ACL denied"},"status":"failure"}"#,
+                "refused the update (403 Forbidden): Operation Failed: ACL denied",
+            ),
+            (400, "{}", "refused the update (400"),
+            (200, r#"{"result":{"assigned_to":""}}"#, "did not apply"),
+        ] {
+            let mut server = Server::new_async().await;
+            server
+                .mock("PATCH", "/api/now/table/incident/abc123")
+                .match_query(Matcher::Any)
+                .with_status(status)
+                .with_body(body)
+                .create_async()
+                .await;
+
+            let error = client(&server)
+                .update_assignment("abc123", &update)
+                .await
+                .unwrap_err();
+
+            assert!(error.to_string().contains(expected), "{error}");
+        }
+    }
+
+    #[test]
+    fn current_user_exposes_sys_id() {
+        let user: CurrentUser =
+            serde_json::from_str(r#"{"user_sys_id":"abc123","user_name":"jdoe"}"#).unwrap();
+        assert_eq!(user.user_sys_id.as_deref(), Some("abc123"));
+    }
+
+    #[tokio::test]
+    async fn patches_only_the_journal_field() {
+        let mut server = Server::new_async().await;
+        let mut mocks = Vec::new();
+        for (field, kind) in [
+            ("work_notes", JournalKind::WorkNote),
+            ("comments", JournalKind::Comment),
+        ] {
+            mocks.push(
+                server
+                    .mock("PATCH", "/api/now/table/incident/abc123")
+                    .match_header("x-usertoken", "token")
+                    .match_query(Matcher::UrlEncoded(
+                        "sysparm_fields".into(),
+                        "number".into(),
+                    ))
+                    .match_body(Matcher::Json(
+                        serde_json::json!({ field: "Line 1\nLine 2" }),
+                    ))
+                    .with_body(r#"{"result":{"number":"INC001"}}"#)
+                    .create_async()
+                    .await,
+            );
+            let entry = JournalEntry::new(kind, "Line 1\nLine 2\n").unwrap();
+            client(&server).add_journal("abc123", &entry).await.unwrap();
+            assert!(client(&server).add_journal("a^b", &entry).await.is_err());
+        }
+        for mock in mocks {
+            mock.assert_async().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn resolves_with_code_and_notes_and_verifies_result() {
+        let resolution = Resolution::new(
+            FieldChoice {
+                value: "Known error".into(),
+                label: "Known Error".into(),
+            },
+            "Restarted the service",
+        )
+        .unwrap();
+        let mut server = Server::new_async().await;
+        let patch = server
+            .mock("PATCH", "/api/now/table/incident/abc123")
+            .match_query(Matcher::AllOf(vec![
+                Matcher::UrlEncoded("sysparm_fields".into(), "number,state,close_code".into()),
+                Matcher::UrlEncoded("sysparm_display_value".into(), "all".into()),
+            ]))
+            .match_body(Matcher::Json(serde_json::json!({
+                "state": "6",
+                "close_code": "Known error",
+                "close_notes": "Restarted the service"
+            })))
+            .with_body(r#"{"result":{"number":"INC001","state":{"value":"6","display_value":"Resolved"},"close_code":{"value":"Known error","display_value":"Known Error"}}}"#)
+            .create_async()
+            .await;
+
+        let resolved = client(&server)
+            .resolve_incident("abc123", &resolution)
+            .await
+            .unwrap();
+
+        assert_eq!(resolved.number, "INC001");
+        patch.assert_async().await;
+
+        let mut server = Server::new_async().await;
+        server
+            .mock("PATCH", "/api/now/table/incident/abc123")
+            .match_query(Matcher::Any)
+            .with_body(r#"{"result":{"state":{"value":"2","display_value":"In Progress"}}}"#)
+            .create_async()
+            .await;
+        let error = client(&server)
+            .resolve_incident("abc123", &resolution)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("In Progress"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn loads_resolution_codes_from_form_page() {
+        let mut server = Server::new_async().await;
+        server
+            .mock("GET", "/api/now/sp/page")
+            .match_query(Matcher::UrlEncoded("id".into(), "form".into()))
+            .with_body(r#"{"result":{"f":{"table":"incident","sys_id":"abc123","display_value":"INC001","_fields":{"state":{"value":"2","choices":[{"label":"Resolved","value":"6"}]},"close_code":{"value":"","choices":[{"label":"-- None --","value":""},{"label":"Duplicate","value":"Duplicate"}]}}}}}"#)
+            .create_async()
+            .await;
+
+        let form = client(&server).resolution_form("abc123").await.unwrap();
+
+        assert_eq!(form.close_code.choices.len(), 1);
+        assert!(form.ensure_resolvable().is_ok());
     }
 }

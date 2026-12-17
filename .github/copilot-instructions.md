@@ -6,9 +6,9 @@
 
 - `login` opens Chrome through WebDriver, waits for the portal's `window.g_ck` token and `glide_user_activity` cookie, then stores them in the system keychain.
 - `status` loads the saved profile and validates it through the current-user endpoint.
-- `incident` retrieves incidents through ServiceNow APIs and renders lists, details, Markdown descriptions, activity timelines, and images.
+- `incident` retrieves incidents through ServiceNow APIs and renders lists, details, Markdown descriptions, activity timelines, and images. `assignment-group` and `assigned-to [--me]` change assignments through pickers fed by the portal form's evaluated reference qualifiers, always confirming before a minimal PATCH (group changes include a required, overridable work note). `work-note` (internal `work_notes`), `reply` (customer-visible `comments`), and `resolve` (state Resolved plus `close_code` from the portal form's choices and `close_notes`) also preview and confirm before a minimal PATCH. All free text (including the group-change work note) is written in `$VISUAL`/`$EDITOR`/`vi` through `editor.rs` like `git commit`: `#` lines are stripped, empty text aborts, and `-m/--message` skips the editor but not the preview.
 
-The main flow is `src/main.rs` -> `src/cli.rs` -> `src/commands/`. `commands/incident.rs` coordinates presentation and user interaction; domain parsing and formatting are kept in `incident.rs`, `activity.rs`, `description.rs`, and `images.rs`. `client.rs` owns authenticated HTTP access, endpoint/query construction, response validation, credential isolation, and download limits. `credentials.rs` is the only keyring integration.
+The main flow is `src/main.rs` -> `src/cli.rs` -> `src/commands/`. `commands/incident.rs` coordinates presentation and user interaction; domain parsing and formatting are kept in `incident.rs`, `activity.rs`, `description.rs`, `images.rs`, `assignment.rs`, `journal.rs`, and `resolution.rs`. `client.rs` owns authenticated HTTP access (GET everywhere; PATCH only in `update_assignment`, `add_journal`, and `resolve_incident` via `patch_incident`), endpoint/query construction, response validation, credential isolation, and download limits. `credentials.rs` is the only keyring integration.
 
 ## Build, test, and lint
 
