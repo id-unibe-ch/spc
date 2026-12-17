@@ -32,7 +32,12 @@ Download the archive for your system from [GitHub Releases](https://github.com/i
 | Linux, ARM 64-bit | `spc-<version>-aarch64-unknown-linux-gnu.tar.gz` |
 | macOS, Apple silicon | `spc-<version>-aarch64-apple-darwin.tar.gz` |
 
-Extract the archive, then put the `spc` program somewhere on your `PATH`, such as `/usr/local/bin`. To sign in, Google Chrome and ChromeDriver must be available on your computer.
+Extract the archive, then put the `spc` program somewhere on your `PATH`, such as `/usr/local/bin`.
+
+## Requirements
+
+- **Google Chrome** installed on your computer.
+- **ChromeDriver** installed and available on your `PATH`.
 
 ## Your first steps
 
