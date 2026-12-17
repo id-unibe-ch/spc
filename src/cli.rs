@@ -54,6 +54,18 @@ mod tests {
     }
 
     #[test]
+    fn incident_images_accepts_optional_positive_open_index() {
+        assert!(Cli::try_parse_from(["spc", "incident", "images", "INC001"]).is_ok());
+        assert!(
+            Cli::try_parse_from(["spc", "incident", "images", "INC001", "--open", "2"]).is_ok()
+        );
+        assert!(
+            Cli::try_parse_from(["spc", "incident", "images", "INC001", "--open", "0"]).is_err()
+        );
+        assert!(Cli::try_parse_from(["spc", "incident", "images"]).is_err());
+    }
+
+    #[test]
     fn incident_supports_only_list_and_show() {
         assert!(Cli::try_parse_from(["spc", "incident", "list", "--offset", "5"]).is_ok());
         assert!(

@@ -1,5 +1,6 @@
 use std::io::IsTerminal;
 
+use anyhow::{Context, bail};
 use clap::{Args, Subcommand, ValueEnum};
 use comfy_table::{Attribute, Cell, ContentArrangement, Table, presets::UTF8_FULL_CONDENSED};
 use termimad::MadSkin;
@@ -8,6 +9,10 @@ use crate::cli::GlobalArgs;
 use crate::client::ServiceNowClient;
 use crate::credentials::KeyringCredentialStore;
 use crate::description::description_markdown;
+use crate::images::{
+    self, ImageRef, collect_images, description_markers, render_in_terminal, temp_file_name,
+    terminal_graphics_supported, write_temp_image,
+};
 use crate::incident::{
     Incident, IncidentListRequest, IncidentSummary, Reference, normalize_incident_number,
 };
@@ -24,6 +29,8 @@ pub enum IncidentAction {
     List(ListArgs),
     /// Show a single incident
     Show(ShowArgs),
+    /// List images of an incident and open one in the browser
+    Images(ImagesArgs),
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
@@ -38,12 +45,33 @@ impl IncidentCommand {
         match self.action {
             IncidentAction::List(args) => args.run(global).await,
             IncidentAction::Show(args) => args.run(global).await,
+            IncidentAction::Images(args) => args.run(global).await,
         }
     }
 }
 
 fn client() -> anyhow::Result<ServiceNowClient> {
     ServiceNowClient::new(&KeyringCredentialStore::load()?)
+}
+
+/// Collects description images and image attachments; attachment errors only produce a warning.
+async fn load_images(client: &ServiceNowClient, incident: &Incident) -> Vec<ImageRef> {
+    let attachments = if incident.sys_id.is_empty() {
+        Vec::new()
+    } else {
+        client
+            .image_attachments(&incident.sys_id)
+            .await
+            .unwrap_or_else(|error| {
+                eprintln!("warning: could not load attachments: {error:#}");
+                Vec::new()
+            })
+    };
+    collect_images(
+        &incident.u_description_html,
+        client.base_url(),
+        &attachments,
+    )
 }
 
 #[derive(Debug, Args)]
@@ -84,18 +112,127 @@ pub struct ShowArgs {
 impl ShowArgs {
     pub async fn run(self, _global: &GlobalArgs) -> anyhow::Result<()> {
         let number = normalize_incident_number(&self.number)?;
-        let incident = client()?.incident(number).await?;
+        let client = client()?;
+        let incident = client.incident(number).await?;
         match self.format {
             OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&incident)?),
             OutputFormat::Text => {
+                let images = load_images(&client, &incident).await;
                 let styled = std::io::stdout().is_terminal();
                 println!("{}", format_incident_metadata(&incident));
                 println!();
-                print!("{}", format_description(&incident, styled));
+                print!("{}", format_description(&incident, &images, styled));
+                if !images.is_empty() {
+                    println!();
+                    print_images(&client, &incident.number, &images, styled).await;
+                }
             }
         }
         Ok(())
     }
+}
+
+/// Prints the image list and, on terminals with graphics support, the images themselves.
+async fn print_images(client: &ServiceNowClient, number: &str, images: &[ImageRef], styled: bool) {
+    let graphics = styled && terminal_graphics_supported();
+    print!("{}", render_markdown("## Images\n", styled));
+    for (index, image) in images.iter().enumerate() {
+        println!("{}", image_label(index + 1, image));
+        if graphics {
+            let rendered = match images::fetch(client, image).await {
+                Ok(download) => render_in_terminal(&download.bytes),
+                Err(error) => Err(error),
+            };
+            if let Err(error) = rendered {
+                println!("  could not display image: {error:#}");
+            }
+        }
+    }
+    println!();
+    println!("Open in browser: spc incident images {number} [--open <N>]");
+}
+
+#[derive(Debug, Args)]
+pub struct ImagesArgs {
+    /// Incident number (e.g. INC0012345)
+    pub number: String,
+    /// Open image N (1-based) in the browser without prompting
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
+    pub open: Option<u32>,
+}
+
+impl ImagesArgs {
+    pub async fn run(self, _global: &GlobalArgs) -> anyhow::Result<()> {
+        let number = normalize_incident_number(&self.number)?;
+        let client = client()?;
+        let incident = client.incident(number).await?;
+        let images = load_images(&client, &incident).await;
+        if images.is_empty() {
+            println!("No images found.");
+            return Ok(());
+        }
+
+        let index = match self.open {
+            Some(open) => {
+                let open = open as usize;
+                if open > images.len() {
+                    bail!(
+                        "image {open} does not exist; choose between 1 and {}",
+                        images.len()
+                    );
+                }
+                open - 1
+            }
+            None if std::io::stdin().is_terminal() && std::io::stderr().is_terminal() => {
+                let labels: Vec<String> = images
+                    .iter()
+                    .enumerate()
+                    .map(|(index, image)| image_label(index + 1, image))
+                    .collect();
+                let selection = dialoguer::Select::new()
+                    .with_prompt("Open image in browser (Esc to cancel)")
+                    .items(&labels)
+                    .default(0)
+                    .interact_opt()?;
+                match selection {
+                    Some(index) => index,
+                    None => return Ok(()),
+                }
+            }
+            None => {
+                println!("{}", format_image_list(&images));
+                return Ok(());
+            }
+        };
+
+        let image = &images[index];
+        let download = images::fetch(&client, image).await?;
+        let content_type = download.content_type.as_deref().unwrap_or_default();
+        let file_name = temp_file_name(&incident.number, index + 1, &image.name, content_type);
+        let path = write_temp_image(&file_name, &download.bytes)?;
+        open::that_detached(&path)
+            .with_context(|| format!("failed to open {} in the browser", path.display()))?;
+        println!("Opened {}", path.display());
+        Ok(())
+    }
+}
+
+fn image_label(number: usize, image: &ImageRef) -> String {
+    format!("[{number}] {} ({})", image.name, image.source.label())
+}
+
+pub fn format_image_list(images: &[ImageRef]) -> String {
+    let mut table = new_table();
+    table.set_header(["#", "Name", "Source", "Type"].map(header));
+    for (index, image) in images.iter().enumerate() {
+        table.add_row([
+            (index + 1).to_string(),
+            image.name.clone(),
+            image.source.label().to_owned(),
+            image.content_type.clone().unwrap_or_else(|| "-".to_owned()),
+        ]);
+    }
+    table.to_string()
 }
 
 fn new_table() -> Table {
@@ -180,14 +317,21 @@ pub fn format_incident_metadata(incident: &Incident) -> String {
 }
 
 /// Renders the description as styled Markdown on a terminal, or as raw Markdown otherwise.
-pub fn format_description(incident: &Incident, styled: bool) -> String {
-    let markdown = description_markdown(&incident.u_description_html, &incident.description)
-        .unwrap_or_else(|| "*No description available.*".to_owned());
-    let markdown = format!("## Description\n\n{markdown}\n");
+pub fn format_description(incident: &Incident, images: &[ImageRef], styled: bool) -> String {
+    let markdown = description_markdown(
+        &incident.u_description_html,
+        &incident.description,
+        &description_markers(images),
+    )
+    .unwrap_or_else(|| "*No description available.*".to_owned());
+    render_markdown(&format!("## Description\n\n{markdown}\n"), styled)
+}
+
+fn render_markdown(markdown: &str, styled: bool) -> String {
     if styled {
-        MadSkin::default().term_text(&markdown).to_string()
+        MadSkin::default().term_text(markdown).to_string()
     } else {
-        markdown
+        markdown.to_owned()
     }
 }
 
@@ -231,7 +375,7 @@ mod tests {
 
     #[test]
     fn plain_description_is_markdown_without_ansi() {
-        let output = format_description(&incident(), false);
+        let output = format_description(&incident(), &[], false);
 
         assert!(output.contains("# Steps"));
         assert!(output.contains("**password**"));
@@ -239,8 +383,29 @@ mod tests {
     }
 
     #[test]
+    fn description_marks_images_and_list_numbers_them() {
+        let mut incident = incident();
+        incident.u_description_html =
+            r#"<p>See <img src="https://x.invalid/a.png" alt="Error dialog"></p>"#.into();
+        let base = reqwest::Url::parse("https://x.invalid/").unwrap();
+        let images = collect_images(&incident.u_description_html, &base, &[]);
+
+        let description = format_description(&incident, &images, false);
+        let list = format_image_list(&images);
+
+        assert!(
+            description.contains("See [image 1: Error dialog]"),
+            "{description}"
+        );
+        assert!(
+            list.contains("Error dialog") && list.contains("description"),
+            "{list}"
+        );
+    }
+
+    #[test]
     fn styled_description_renders_markdown() {
-        let output = format_description(&incident(), true);
+        let output = format_description(&incident(), &[], true);
 
         assert!(output.contains("Steps"));
         assert!(output.contains("password"));

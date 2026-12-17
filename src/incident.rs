@@ -26,6 +26,8 @@ pub struct IncidentSummary {
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Incident {
+    #[serde(default, deserialize_with = "nullable_string")]
+    pub sys_id: String,
     pub number: String,
     #[serde(default, deserialize_with = "nullable_string")]
     pub short_description: String,
