@@ -40,6 +40,22 @@ cargo clippy --all-targets --all-features -- -D warnings
 
 Tests are predominantly module-local unit tests. HTTP behavior is tested with `mockito`; do not require a live portal for normal test runs. A useful CLI smoke check is `cargo run -- --help`.
 
+## CI, releases, and Nix
+
+Only Linux (`x86_64`, `aarch64`) and macOS (`aarch64`) are supported.
+
+- `.github/workflows/ci.yml` runs on pushes to `main` and pull requests: rustfmt and Clippy (`-D warnings`), `cargo test --locked` plus a release build on each supported platform (binaries uploaded as workflow artifacts), and `nix flake check`/`nix build` on Linux and macOS.
+- `.github/workflows/release.yml` runs when a GitHub Release is published. The release tag (`vX.Y.Z`, semver) is the version source: the workflow writes it into `Cargo.toml`/`Cargo.lock` (`cargo update --workspace`) before testing and building, so the committed `Cargo.toml` version is not bumped by hand. It uploads `spc-<tag>-<target>.tar.gz` plus `.sha256` files to that release.
+- `flake.nix` packages `spc` with `rustPlatform.buildRustPackage` from `Cargo.lock`; the Nix build also runs the tests (with `cacert` for the HTTP client and a widened PTY for comfy-table output) and links nixpkgs' `aws-lc`. When dependencies change, `Cargo.lock` is all the flake needs. Where nixpkgs provides `chromedriver` (Linux), the binary is wrapped to append it to `PATH`, so a user-installed chromedriver still wins. The flake exposes `packages.<system>.default`, `apps`, `overlays.default`, `checks`, and `formatter` (`nixfmt`). Update inputs with `nix flake update`.
+
+```sh
+nix build            # result/bin/spc
+nix run . -- --help
+nix profile install github:<owner>/spc
+```
+
+On NixOS/home-manager, add the flake as an input and use `inputs.spc.packages.${pkgs.stdenv.hostPlatform.system}.default` or apply `inputs.spc.overlays.default` and use `pkgs.spc`.
+
 ## Repository conventions
 
 - Propagate operational failures with `anyhow::Result`, `Context`, and `bail!`; preserve actionable error messages instead of silently converting errors to success.

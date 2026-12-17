@@ -1,0 +1,66 @@
+name: Release
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-and-upload:
+    name: Build and upload (${{ matrix.target }})
+    strategy:
+      matrix:
+        include:
+          # Older Ubuntu images keep the glibc requirement of the binary low.
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-22.04
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-22.04-arm
+          - target: aarch64-apple-darwin
+            os: macos-latest
+    runs-on: ${{ matrix.os }}
+    env:
+      TAG: ${{ github.event.release.tag_name }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Set Cargo.toml version from release tag
+        shell: bash
+        run: |
+          version="${TAG#v}"
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Release tag '$TAG' is not a semantic version (expected vX.Y.Z)"
+            exit 1
+          fi
+          # Only the [package] version line, which is the first top-level `version =`.
+          awk -v v="$version" '!done && /^version = "/ { sub(/"[^"]*"/, "\"" v "\""); done=1 } { print }' \
+            Cargo.toml > Cargo.toml.tmp && mv Cargo.toml.tmp Cargo.toml
+          cargo update --workspace
+          grep -m1 '^version = ' Cargo.toml
+
+      - run: cargo test --locked
+      - run: cargo build --locked --release
+
+      - name: Check binary version
+        shell: bash
+        run: ./target/release/spc --version | grep -F "${TAG#v}"
+
+      - name: Package and upload
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          name="spc-${TAG}-${{ matrix.target }}"
+          mkdir -p dist
+          strip target/release/spc
+          tar -C target/release -czf "dist/$name.tar.gz" spc
+          (cd dist && shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256")
+          gh release upload "$TAG" dist/* --clobber --repo "$GITHUB_REPOSITORY"
