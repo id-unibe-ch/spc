@@ -1,0 +1,99 @@
+use anyhow::{Context, bail};
+use keyring::Entry;
+use serde::{Deserialize, Serialize};
+use std::fmt;
+
+const KEYRING_SERVICE: &str = "serviceportal-cli";
+const KEYRING_USERNAME: &str = "default";
+
+#[derive(Deserialize, Serialize)]
+pub struct LoginProfile {
+    service_endpoint: String,
+    token: String,
+    user_activity: String,
+}
+
+impl fmt::Debug for LoginProfile {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("LoginProfile")
+            .field("service_endpoint", &self.service_endpoint)
+            .field("token", &"[REDACTED]")
+            .field("user_activity", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl LoginProfile {
+    pub fn new(service_endpoint: String, token: String, user_activity: String) -> Self {
+        Self {
+            service_endpoint,
+            token,
+            user_activity,
+        }
+    }
+
+    pub fn service_endpoint(&self) -> &str {
+        &self.service_endpoint
+    }
+
+    pub fn token(&self) -> &str {
+        &self.token
+    }
+
+    pub fn user_activity(&self) -> &str {
+        &self.user_activity
+    }
+}
+
+pub struct KeyringCredentialStore;
+
+impl KeyringCredentialStore {
+    pub fn save(profile: &LoginProfile) -> anyhow::Result<()> {
+        let serialized =
+            serde_json::to_string(profile).context("failed to serialize login profile")?;
+        Self::entry()?
+            .set_password(&serialized)
+            .context("failed to save login profile to keychain")
+    }
+
+    pub fn load() -> anyhow::Result<LoginProfile> {
+        let serialized = match Self::entry()?.get_password() {
+            Ok(serialized) => serialized,
+            Err(keyring::Error::NoEntry) => {
+                bail!("no saved login; run `spc login` first")
+            }
+            Err(error) => {
+                return Err(error).context("failed to load login profile from keychain");
+            }
+        };
+
+        serde_json::from_str(&serialized).context("saved login profile is invalid")
+    }
+
+    fn entry() -> anyhow::Result<Entry> {
+        Entry::new(KEYRING_SERVICE, KEYRING_USERNAME)
+            .context("failed to access the system keychain")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::LoginProfile;
+
+    #[test]
+    fn serializes_complete_login_profile() {
+        let profile = LoginProfile::new(
+            "https://service.example".into(),
+            "token".into(),
+            "activity".into(),
+        );
+
+        let serialized = serde_json::to_string(&profile).unwrap();
+        let restored: LoginProfile = serde_json::from_str(&serialized).unwrap();
+
+        assert_eq!(restored.service_endpoint(), "https://service.example");
+        assert!(serialized.contains("\"token\":\"token\""));
+        assert!(serialized.contains("\"user_activity\":\"activity\""));
+    }
+}

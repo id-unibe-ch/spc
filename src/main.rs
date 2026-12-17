@@ -1,5 +1,7 @@
 mod cli;
+mod client;
 mod commands;
+mod credentials;
 
 use clap::Parser;
 

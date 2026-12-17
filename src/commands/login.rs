@@ -6,6 +6,7 @@ use thirtyfour::manager::BrowserKind;
 use thirtyfour::prelude::*;
 
 use crate::cli::GlobalArgs;
+use crate::credentials::{KeyringCredentialStore, LoginProfile};
 
 const JS_VAR: &str = "g_ck";
 const COOKIE_NAME: &str = "glide_user_activity";
@@ -37,8 +38,9 @@ impl LoginCommand {
         driver.quit().await?;
 
         let session = result?;
-        println!("{JS_VAR}: {}", session.token);
-        println!("{COOKIE_NAME}: {}", session.cookie);
+        let profile = LoginProfile::new(global.url.clone(), session.token, session.cookie);
+        KeyringCredentialStore::save(&profile)?;
+        println!("Login saved.");
         Ok(())
     }
 }

@@ -1,6 +1,6 @@
 use clap::{Args, Parser, Subcommand};
 
-use crate::commands::{incident::IncidentCommand, login::LoginCommand};
+use crate::commands::{incident::IncidentCommand, login::LoginCommand, status::StatusCommand};
 
 pub const DEFAULT_URL: &str = "https://serviceportaltest.unibe.ch";
 
@@ -23,8 +23,10 @@ pub struct GlobalArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    /// Log in via browser and print session token and cookie
+    /// Log in via browser and save the session
     Login(LoginCommand),
+    /// Check whether the saved session is still valid
+    Status(StatusCommand),
     /// Manage incidents
     Incident(IncidentCommand),
 }
@@ -33,7 +35,21 @@ impl Command {
     pub async fn run(self, global: &GlobalArgs) -> anyhow::Result<()> {
         match self {
             Command::Login(cmd) => cmd.run(global).await,
+            Command::Status(cmd) => cmd.run().await,
             Command::Incident(cmd) => cmd.run(global).await,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+
+    use super::{Cli, Command};
+
+    #[test]
+    fn parses_status_command() {
+        let cli = Cli::try_parse_from(["spc", "status"]).unwrap();
+        assert!(matches!(cli.command, Command::Status(_)));
     }
 }
