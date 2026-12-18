@@ -17,6 +17,7 @@ htmd = "0.8.0"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
 keyring = "4.2.0"
 open = "5.4.5"
+pulldown-cmark = "0.13"
 ratatui = "0.30"
 ratatui-image = { version = "12", default-features = false, features = ["crossterm"] }
 reqwest = { version = "0.13.5", features = ["json", "cookies"] }

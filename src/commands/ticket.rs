@@ -195,8 +195,9 @@ impl Interaction for Terminal {
         &mut self,
         initial: &str,
         help: Vec<String>,
+        style: editor::CommentStyle,
     ) -> anyhow::Result<Option<String>> {
-        editor::edit(initial, &help)
+        editor::edit(initial, &help, style)
     }
 
     async fn confirm(&mut self, preview: String, prompt: &str) -> anyhow::Result<bool> {

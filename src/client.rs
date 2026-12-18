@@ -2259,7 +2259,7 @@ mod tests {
             .match_header("content-type", "application/json")
             .match_body(Matcher::Json(serde_json::json!({
                 "short_description": "Printer broken",
-                "description": "It jams.",
+                "u_description_html": "<p>It jams.</p>\n",
                 "u_affected_user": id(1),
                 "caller_id": id(1),
                 "contact_type": "phone",

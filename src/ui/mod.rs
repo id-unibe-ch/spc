@@ -155,7 +155,7 @@ fn suspend_for_editor(
     }
     disable_raw_mode()?;
     execute!(stdout(), LeaveAlternateScreen, Show)?;
-    let result = editor::edit(&compose.initial, &compose.help);
+    let result = editor::edit(&compose.initial, &compose.help, compose.style);
     enable_raw_mode()?;
     execute!(stdout(), EnterAlternateScreen)?;
     terminal.hide_cursor()?;
