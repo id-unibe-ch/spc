@@ -4,7 +4,7 @@
 
 `spc` is an asynchronous Rust CLI for the University of Bern ServiceNow portal. The binary is organized around these user-facing command groups:
 
-- `login` opens Chrome through WebDriver, waits for the portal's `window.g_ck` token and `glide_user_activity` cookie, then stores them in the system keychain.
+- `login` opens a native Wry webview (WebKitGTK on Linux, WKWebView on macOS), waits for the portal's `window.g_ck` token and `glide_user_activity` cookie, then stores them in the system keychain.
 - `status` loads the saved profile and validates it through the current-user endpoint.
 - `incident` and `case` (UniBe cases) share one implementation and retrieve tickets through ServiceNow APIs and renders lists, details, Markdown descriptions, activity timelines, and images. `assignment-group` and `assigned-to [--me]` change assignments through pickers fed by the portal form's evaluated reference qualifiers, always confirming before a minimal PATCH (group changes include a required, overridable work note). `categorize` picks the service (`business_service`, operational `cmdb_ci_service_business`), then its operational offerings (`service_offering` with `parent=<service>`), then the assignment group (current value preselected; the form's own value is kept selectable), and sends all changes plus a required work note in one PATCH, warning if ServiceNow stored different values (the portal's client script resets the group when the offering changes; the API does not run it). `work-note` (internal `work_notes`), `reply` (customer-visible `comments`), and `resolve` (state Resolved plus the resolution code from the portal form's choices — `close_code` for incidents, `resolution_code` for cases — and `close_notes`) also preview and confirm before a minimal PATCH. All free text (including the group-change and categorize work notes) is written in `$VISUAL`/`$EDITOR`/`vi` through `editor.rs` like `git commit`: `#` lines are stripped, empty text aborts, and `-m/--message` skips the editor but not the preview.
 - `incident list`/`case list` show active tickets by default (`--all` includes inactive). `--filter` takes a qualifier language (`list_filter.rs`: `assignee:`, `group:`, `state:`, `priority:`, `number:`, `short:`; `,` = OR, `-` negates, bare words = full-text search); `--assigned-to-me`/`--assigned-to-group` are shortcuts for `assignee:me`/`group:mine`. Terms become `query::Condition`s on the shared `ListQuery`; assignee/group names match by dot-walked display name, and the current user, their groups (`sys_user_grmember`), or state choices are fetched only when a term needs them. `--sort <column> --sort-direction asc|desc` sets the order.
@@ -16,7 +16,7 @@ Action flows (assignment, categorize, journal, resolve) live once in `actions.rs
 
 ## Build, test, and lint
 
-The project uses Cargo and provides a `devenv` environment (`devenv.nix`) with Chrome, ChromeDriver, Rust, and git hooks.
+The project uses Cargo and provides a `devenv` environment (`devenv.nix`) with WebKitGTK on Linux, Rust, and git hooks.
 
 ```sh
 # Enter the reproducible development environment
@@ -47,7 +47,7 @@ Only Linux (`x86_64`, `aarch64`) and macOS (`aarch64`) are supported.
 
 - `.github/workflows/ci.yml` runs on pushes to `main` and pull requests: rustfmt and Clippy (`-D warnings`), `cargo test --locked` plus a release build on each supported platform (binaries uploaded as workflow artifacts), and `nix flake check`/`nix build` on Linux and macOS.
 - `.github/workflows/release.yml` runs when a GitHub Release is published. The release tag (`vX.Y.Z`, semver) is the version source: the workflow writes it into `Cargo.toml`/`Cargo.lock` (`cargo update --workspace`) before testing and building, so the committed `Cargo.toml` version is not bumped by hand. It uploads `spc-<tag>-<target>.tar.gz` plus `.sha256` files to that release.
-- `flake.nix` packages `spc` with `rustPlatform.buildRustPackage` from `Cargo.lock`; the Nix build also runs the tests (with `cacert` for the HTTP client and a widened PTY for comfy-table output) and links nixpkgs' `aws-lc`. When dependencies change, `Cargo.lock` is all the flake needs. Where nixpkgs provides `chromedriver` (Linux), the binary is wrapped to append it to `PATH`, so a user-installed chromedriver still wins. The flake exposes `packages.<system>.default`, `apps`, `overlays.default`, `checks`, and `formatter` (`nixfmt`). Update inputs with `nix flake update`.
+- `flake.nix` packages `spc` with `rustPlatform.buildRustPackage` from `Cargo.lock`; the Nix build also runs the tests (with `cacert` for the HTTP client and a widened PTY for comfy-table output) and links nixpkgs' `aws-lc` and Linux WebKitGTK; on Linux `wrapGAppsHook3` adds `glib-networking` (WebKitGTK's TLS backend) to the runtime environment. When Rust dependencies change, update `Cargo.lock`. The flake exposes `packages.<system>.default`, `apps`, `overlays.default`, `checks`, and `formatter` (`nixfmt`). Update inputs with `nix flake update`.
 
 ```sh
 nix build            # result/bin/spc
