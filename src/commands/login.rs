@@ -1,4 +1,5 @@
 use std::{
+    io::IsTerminal,
     sync::mpsc,
     time::{Duration, Instant},
 };
@@ -25,6 +26,7 @@ use webkit2gtk::{
 #[cfg(target_os = "linux")]
 use wry::{WebViewBuilderExtUnix, WebViewExtUnix};
 
+use crate::client::{CurrentUser, ServiceNowClient};
 use crate::credentials::{KeyringCredentialStore, LoginProfile};
 
 const COOKIE_NAME: &str = "glide_user_activity";
@@ -38,6 +40,20 @@ pub struct LoginCommand {
     /// Base URL of the service portal
     #[arg(value_name = "URL")]
     pub url: String,
+
+    /// Skip the login window; enter the token and cookie copied from your browser
+    #[arg(long)]
+    pub manual: bool,
+
+    /// Portal token (`g_ck`); implies --manual. Arguments are visible in shell
+    /// history, so omit it to be prompted
+    #[arg(long, value_name = "G_CK")]
+    pub token: Option<String>,
+
+    /// Value of the `glide_user_activity` cookie; implies --manual. Arguments are
+    /// visible in shell history, so omit it to be prompted
+    #[arg(long, value_name = "VALUE")]
+    pub cookie: Option<String>,
 }
 
 struct Session {
@@ -58,6 +74,20 @@ impl LoginCommand {
             bail!("service portal URL must use HTTPS");
         }
 
+        if self.manual || self.token.is_some() || self.cookie.is_some() {
+            let token = credential(self.token, "Token (g_ck)", None)?;
+            let cookie = credential(
+                self.cookie,
+                &format!("Cookie ({COOKIE_NAME})"),
+                Some(COOKIE_NAME),
+            )?;
+            let profile = LoginProfile::new(self.url, token, cookie);
+            let user = validate_profile(&profile).await?;
+            KeyringCredentialStore::save(&profile)?;
+            println!("Login saved for {}.", user.name());
+            return Ok(());
+        }
+
         println!("Starting browser and navigating to URL");
         let session = login_in_webview(&url)?;
         let profile = LoginProfile::new(self.url, session.token, session.cookie);
@@ -65,6 +95,45 @@ impl LoginCommand {
         println!("Login saved.");
         Ok(())
     }
+}
+
+/// Uses the given value or asks for it with a hidden prompt.
+fn credential(value: Option<String>, prompt: &str, name: Option<&str>) -> anyhow::Result<String> {
+    let value = match value {
+        Some(value) => value,
+        None => {
+            if !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
+                bail!("{prompt} is required; pass it as an option or run in a terminal");
+            }
+            dialoguer::Password::new()
+                .with_prompt(prompt)
+                .allow_empty_password(true)
+                .interact()
+                .context("failed to read input")?
+        }
+    };
+    normalize_credential(&value, name).with_context(|| format!("{prompt} must not be empty"))
+}
+
+/// Trims pasted input, including quotes from a console result and a `name=` prefix.
+fn normalize_credential(value: &str, name: Option<&str>) -> Option<String> {
+    let mut value = value.trim();
+    if let Some(name) = name {
+        value = value
+            .strip_prefix(name)
+            .and_then(|rest| rest.strip_prefix('='))
+            .unwrap_or(value)
+            .trim_end_matches(';');
+    }
+    let value = value.trim_matches(|c| c == '"' || c == '\'').trim();
+    (!value.is_empty()).then(|| value.to_owned())
+}
+
+async fn validate_profile(profile: &LoginProfile) -> anyhow::Result<CurrentUser> {
+    ServiceNowClient::new(profile)?
+        .current_user()
+        .await
+        .context("the portal did not accept the token and cookie; nothing was saved")
 }
 
 fn page_token(response: &str, portal: &Url) -> Option<String> {
@@ -222,5 +291,54 @@ mod tests {
         ] {
             assert!(page_token(response, &portal).is_none(), "{response}");
         }
+    }
+
+    #[test]
+    fn normalizes_pasted_credentials() {
+        assert_eq!(normalize_credential("  'abc'\n", None), Some("abc".into()));
+        assert_eq!(
+            normalize_credential("glide_user_activity=xyz;", Some(COOKIE_NAME)),
+            Some("xyz".into())
+        );
+        assert_eq!(
+            normalize_credential("xyz=", Some(COOKIE_NAME)),
+            Some("xyz=".into())
+        );
+        for empty in ["", "  ", "\"\"", "glide_user_activity="] {
+            assert!(
+                normalize_credential(empty, Some(COOKIE_NAME)).is_none(),
+                "{empty}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn validates_manual_profile_with_both_credentials() {
+        let mut server = mockito::Server::new_async().await;
+        let accepted = server
+            .mock("GET", "/api/now/ui/user/current_user")
+            .match_header("x-usertoken", "token")
+            .match_header("cookie", "glide_user_activity=activity")
+            .with_body(r#"{"result":{"user_name":"jdoe"}}"#)
+            .create_async()
+            .await;
+        let profile = LoginProfile::new(server.url(), "token".into(), "activity".into());
+        assert_eq!(
+            validate_profile(&profile).await.unwrap().user_name,
+            Some("jdoe".into())
+        );
+        accepted.assert_async().await;
+
+        server
+            .mock("GET", "/api/now/ui/user/current_user")
+            .with_status(401)
+            .create_async()
+            .await;
+        let profile = LoginProfile::new(server.url(), "wrong".into(), "activity".into());
+        let error = validate_profile(&profile).await.unwrap_err();
+        assert!(
+            format!("{error:#}").contains("nothing was saved"),
+            "{error:#}"
+        );
     }
 }
