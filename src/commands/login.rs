@@ -1,5 +1,9 @@
 use std::{
+    env,
+    ffi::OsStr,
     io::IsTerminal,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
     sync::mpsc,
     time::{Duration, Instant},
 };
@@ -13,6 +17,8 @@ use tao::{
     platform::run_return::EventLoopExtRunReturn,
     window::WindowBuilder,
 };
+use thirtyfour::manager::BrowserKind;
+use thirtyfour::prelude::*;
 use url::Url;
 use wry::WebViewBuilder;
 
@@ -40,6 +46,10 @@ pub struct LoginCommand {
     /// Base URL of the service portal
     #[arg(value_name = "URL")]
     pub url: String,
+
+    /// Use Chrome via ChromeDriver instead of the native login window
+    #[arg(long)]
+    pub chrome: bool,
 
     /// Skip the login window; enter the token and cookie copied from your browser
     #[arg(long)]
@@ -88,12 +98,113 @@ impl LoginCommand {
             return Ok(());
         }
 
-        println!("Starting browser and navigating to URL");
-        let session = login_in_webview(&url)?;
+        let session = if self.chrome {
+            login_in_chrome(&url).await?
+        } else {
+            println!("Starting browser and navigating to URL");
+            login_in_webview(&url)?
+        };
         let profile = LoginProfile::new(self.url, session.token, session.cookie);
         KeyringCredentialStore::save(&profile)?;
         println!("Login saved.");
         Ok(())
+    }
+}
+
+fn preferred_chrome_binary(bundled: &Path, path: &OsStr) -> PathBuf {
+    for dir in env::split_paths(path).filter(|dir| Some(dir.as_path()) != bundled.parent()) {
+        for name in ["google-chrome-stable", "google-chrome"] {
+            let binary = dir.join(name);
+            if executable(&binary) {
+                return binary;
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let system_chrome =
+            Path::new("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome");
+        if executable(system_chrome) {
+            return system_chrome.to_path_buf();
+        }
+        if let Some(home) = env::var_os("HOME") {
+            let user_chrome = Path::new(&home)
+                .join("Applications/Google Chrome.app/Contents/MacOS/Google Chrome");
+            if executable(&user_chrome) {
+                return user_chrome;
+            }
+        }
+    }
+
+    bundled.to_path_buf()
+}
+
+fn executable(path: &Path) -> bool {
+    path.metadata()
+        .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+}
+
+async fn login_in_chrome(portal: &Url) -> anyhow::Result<Session> {
+    let mut caps = DesiredCapabilities::chrome();
+    if let Some(bundled) = env::var_os("SPC_CHROME_BINARY") {
+        let path = env::var_os("PATH").unwrap_or_default();
+        let binary = preferred_chrome_binary(Path::new(&bundled), &path);
+        caps.set_binary(
+            binary
+                .to_str()
+                .context("Chrome binary path is not valid UTF-8")?,
+        )?;
+    }
+    let driver = WebDriver::managed(caps)
+        .driver_binary(BrowserKind::Chrome, "chromedriver")
+        .await
+        .context("failed to start ChromeDriver; ensure chromedriver is available on PATH")?;
+
+    println!("Starting Chrome and navigating to URL");
+    driver
+        .goto(portal.as_str())
+        .await
+        .context("failed to navigate to the service portal in Chrome")?;
+
+    println!("Waiting for portal login");
+    let result = wait_for_session(&driver).await;
+
+    println!("Exiting Chrome");
+    driver.quit().await.context("failed to close Chrome")?;
+    result
+}
+
+async fn read_js_var(driver: &WebDriver) -> WebDriverResult<Option<String>> {
+    let ret = driver
+        .execute(
+            "const v = window[arguments[0]]; return typeof v === 'string' && v.length > 0 ? v : null;",
+            vec!["g_ck".into()],
+        )
+        .await?;
+    ret.convert()
+}
+
+async fn read_cookie(driver: &WebDriver) -> WebDriverResult<Option<String>> {
+    let cookies = driver.get_all_cookies().await?;
+    Ok(cookies
+        .into_iter()
+        .find(|cookie| cookie.name == COOKIE_NAME && !cookie.value.is_empty())
+        .map(|cookie| cookie.value))
+}
+
+async fn wait_for_session(driver: &WebDriver) -> anyhow::Result<Session> {
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        let token = read_js_var(driver).await.ok().flatten();
+        let cookie = read_cookie(driver).await.ok().flatten();
+        if let (Some(token), Some(cookie)) = (token, cookie) {
+            return Ok(Session { token, cookie });
+        }
+        if Instant::now() >= deadline {
+            bail!("timed out after {TIMEOUT:?} waiting for window.g_ck and cookie {COOKIE_NAME}");
+        }
+        tokio::time::sleep(POLL_INTERVAL).await;
     }
 }
 
@@ -268,7 +379,35 @@ fn login_in_webview(portal: &Url) -> anyhow::Result<Session> {
 
 #[cfg(test)]
 mod tests {
+    use std::{fs, os::unix::fs::PermissionsExt};
+
     use super::*;
+
+    #[test]
+    fn local_chrome_overrides_fallback_binary() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let fallback_dir = temp.path().join("fallback");
+        fs::create_dir(&fallback_dir)?;
+        let fallback = fallback_dir.join("google-chrome-stable");
+        let local = temp.path().join("google-chrome");
+        fs::write(&local, "")?;
+        fs::set_permissions(&local, fs::Permissions::from_mode(0o755))?;
+
+        let path = env::join_paths([fallback_dir, temp.path().to_path_buf()])?;
+        assert_eq!(preferred_chrome_binary(&fallback, &path), local);
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn fallback_chrome_is_used_without_local_chrome() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let fallback = temp.path().join("google-chrome-stable");
+        let path = env::join_paths([temp.path()])?;
+
+        assert_eq!(preferred_chrome_binary(&fallback, &path), fallback);
+        Ok(())
+    }
 
     #[test]
     fn reads_token_only_from_portal_origin() {

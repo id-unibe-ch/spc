@@ -75,8 +75,11 @@ mod tests {
     #[test]
     fn login_requires_positional_url() {
         assert!(Cli::try_parse_from(["spc", "login"]).is_err());
-        assert!(Cli::try_parse_from(["spc", "login", "https://example.com"]).is_ok());
+        let cli = Cli::try_parse_from(["spc", "login", "https://example.com"]).unwrap();
+        assert!(matches!(cli.command, Command::Login(cmd) if !cmd.chrome));
         assert!(Cli::try_parse_from(["spc", "login", "--url", "https://example.com"]).is_err());
+        let cli = Cli::try_parse_from(["spc", "login", "--chrome", "https://example.com"]).unwrap();
+        assert!(matches!(cli.command, Command::Login(cmd) if cmd.chrome));
     }
 
     #[test]
