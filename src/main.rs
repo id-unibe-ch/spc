@@ -5,6 +5,7 @@ mod categorization;
 mod cli;
 mod client;
 mod commands;
+mod creation;
 mod credentials;
 mod description;
 mod editor;

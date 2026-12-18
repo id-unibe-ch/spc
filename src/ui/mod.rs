@@ -2,6 +2,7 @@
 
 mod app;
 mod bridge;
+mod create;
 mod detail;
 mod filter;
 mod picker;

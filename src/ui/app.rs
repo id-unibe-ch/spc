@@ -16,12 +16,14 @@ use ratatui_image::protocol::Protocol;
 use tokio::sync::{mpsc::UnboundedSender, oneshot};
 
 use super::bridge::{Bridge, Note, Prompt};
+use super::create::{CreateDialog, CreateOutcome};
 use super::filter::{EMPTY_LABEL, EMPTY_VALUE, FilterDialog, FilterOutcome};
 use super::picker::{Item, Picker, PickerOutcome, TextInput};
 use crate::actions::{self, load_activity, load_images};
 use crate::activity::ActivityEntry;
 use crate::assignment::Choice;
 use crate::client::{CurrentUser, ServiceNowClient};
+use crate::creation::{CreateField, CreateForm, CreatedTicket};
 use crate::images::{self, ImageRef};
 use crate::journal::JournalKind;
 use crate::query::{Column, ListQuery, Sort};
@@ -77,6 +79,25 @@ pub enum Message {
     },
     ImageOpened(anyhow::Result<PathBuf>),
     Prompt(Prompt),
+    CreateFormLoaded {
+        generation: u64,
+        result: anyhow::Result<CreateForm>,
+    },
+    CreateOptionsLoaded {
+        generation: u64,
+        field: CreateField,
+        result: anyhow::Result<Vec<FieldChoice>>,
+    },
+    CreateUserSearchDue {
+        generation: u64,
+        text: String,
+    },
+    CreateDescription(anyhow::Result<Option<String>>),
+    Created {
+        kind: TicketKind,
+        result: anyhow::Result<Option<CreatedTicket>>,
+        notes: Vec<Note>,
+    },
     ActionDone {
         kind: TicketKind,
         number: String,
@@ -183,8 +204,14 @@ pub struct ImageViewer {
 pub enum Modal {
     Help,
     Search(TextInput),
+    Input {
+        title: String,
+        input: TextInput,
+        reply: oneshot::Sender<Option<String>>,
+    },
     Sort(Picker),
     Filter(Box<FilterDialog>),
+    Create(Box<CreateDialog>),
     Pick {
         picker: Picker,
         reply: oneshot::Sender<Option<usize>>,
@@ -241,6 +268,10 @@ pub struct App {
     user_search_generation: u64,
     image_generation: u64,
     compose: Option<Compose>,
+    /// The create dialog while its confirmation and request run.
+    create_stash: Option<Box<CreateDialog>>,
+    /// List index and number to select once that list's first page has loaded.
+    pending_select: Option<(usize, String)>,
     clear: bool,
     pub quit: bool,
     /// Visible list rows and detail lines at the last render, for paging and scrolling.
@@ -280,6 +311,8 @@ impl App {
             user_search_generation: 0,
             image_generation: 0,
             compose: None,
+            create_stash: None,
+            pending_select: None,
             clear: false,
             quit: false,
             list_height: 10,
@@ -414,7 +447,20 @@ impl App {
                 list.exhausted = rows.len() < PAGE_SIZE as usize;
                 list.rows.extend(rows);
                 list.error = None;
-                if list.table.selected().is_none() && !list.rows.is_empty() {
+                let pending = self
+                    .pending_select
+                    .take_if(|(pending, _)| *pending == index && offset == 0)
+                    .and_then(|(_, number)| {
+                        list.rows
+                            .iter()
+                            .position(|row| row.summary.number == number)
+                    });
+                if let Some(position) = pending {
+                    list.table.select(Some(position));
+                    if index == self.kind {
+                        self.schedule_detail();
+                    }
+                } else if list.table.selected().is_none() && !list.rows.is_empty() {
                     list.table.select(Some(0));
                     if index == self.kind {
                         self.schedule_detail();
@@ -1040,6 +1086,226 @@ impl App {
         }
     }
 
+    // ----- create -----
+
+    fn open_create(&mut self) {
+        if let Some(running) = &self.action {
+            self.warn(format!("wait until “{running}” has finished"));
+            return;
+        }
+        let kind = match self.sources[self.kind].kind {
+            SourceKind::Single(kind) => kind,
+            _ => self.list().selected().map_or(KINDS[0], |row| row.kind),
+        };
+        let mut dialog = Box::new(CreateDialog::new(kind));
+        self.load_create_form(&mut dialog);
+        self.modal = Some(Modal::Create(dialog));
+    }
+
+    fn create_dialog(&mut self) -> Option<&mut CreateDialog> {
+        match &mut self.modal {
+            Some(Modal::Create(dialog)) => Some(dialog),
+            _ => None,
+        }
+    }
+
+    fn load_create_form(&self, dialog: &mut CreateDialog) {
+        dialog.generation += 1;
+        let generation = dialog.generation;
+        let kind = dialog.kind;
+        let client = self.client.clone();
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let result = client.create_form(kind).await;
+            Self::send(&tx, Message::CreateFormLoaded { generation, result });
+        });
+    }
+
+    fn load_create_options(&self, dialog: &mut CreateDialog, field: CreateField) {
+        let Some(form) = dialog.form.clone() else {
+            return;
+        };
+        dialog.generation += 1;
+        let generation = dialog.generation;
+        let draft = dialog.draft.clone();
+        let client = self.client.clone();
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let result = actions::field_options(&client, &form, field, &draft).await;
+            Self::send(
+                &tx,
+                Message::CreateOptionsLoaded {
+                    generation,
+                    field,
+                    result,
+                },
+            );
+        });
+    }
+
+    fn create_user_query(&self, dialog: &mut CreateDialog, text: String) {
+        dialog.generation += 1;
+        let generation = dialog.generation;
+        let Some(open) = dialog.picker.as_mut() else {
+            return;
+        };
+        if text.chars().count() < MIN_USER_SEARCH {
+            open.picker.set_items(Vec::new());
+            open.picker.hint = Some(super::create::USER_SEARCH_HINT.to_owned());
+            return;
+        }
+        open.picker.loading = true;
+        open.picker.hint = None;
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(USER_SEARCH_DELAY).await;
+            Self::send(&tx, Message::CreateUserSearchDue { generation, text });
+        });
+    }
+
+    fn create_search_users(&mut self, generation: u64, text: String) {
+        if self.create_dialog().map(|dialog| dialog.generation) != Some(generation) {
+            return;
+        }
+        let client = self.client.clone();
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let result = client
+                .search_users(&text)
+                .await
+                .map(|users| users.iter().map(actions::field_choice).collect());
+            Self::send(
+                &tx,
+                Message::CreateOptionsLoaded {
+                    generation,
+                    field: CreateField::AffectedUser,
+                    result,
+                },
+            );
+        });
+    }
+
+    fn create_key(&mut self, mut dialog: Box<CreateDialog>, key: KeyEvent) {
+        match dialog.handle(key) {
+            CreateOutcome::Cancel => return,
+            CreateOutcome::None => {}
+            CreateOutcome::LoadForm => self.load_create_form(&mut dialog),
+            CreateOutcome::LoadOptions(field) => self.load_create_options(&mut dialog, field),
+            CreateOutcome::SearchUsers(text) => self.create_user_query(&mut dialog, text),
+            CreateOutcome::EditDescription => {
+                let (reply, answer) = oneshot::channel();
+                let help = actions::editor_help(
+                    &format!(
+                        "New {}: {}",
+                        dialog.kind.noun(),
+                        dialog.draft.short_description
+                    ),
+                    "Description of the ticket.",
+                );
+                self.compose = Some(Compose {
+                    initial: dialog.draft.description.clone(),
+                    help,
+                    reply,
+                });
+                let tx = self.tx.clone();
+                tokio::spawn(async move {
+                    let result = answer
+                        .await
+                        .unwrap_or_else(|_| Err(anyhow::anyhow!("the editor was dismissed")));
+                    Self::send(&tx, Message::CreateDescription(result));
+                });
+            }
+            CreateOutcome::Submit => {
+                let request = dialog.form.as_ref().map(|form| dialog.draft.request(form));
+                match request {
+                    Some(Ok(request)) => {
+                        self.submit_create(dialog, request);
+                        return;
+                    }
+                    Some(Err(error)) => dialog.error = Some(format!("{error:#}")),
+                    None => {}
+                }
+            }
+        }
+        self.modal = Some(Modal::Create(dialog));
+    }
+
+    fn submit_create(
+        &mut self,
+        dialog: Box<CreateDialog>,
+        request: crate::creation::CreateRequest,
+    ) {
+        if let Some(running) = &self.action {
+            let running = running.clone();
+            self.modal = Some(Modal::Create(dialog));
+            self.warn(format!("wait until “{running}” has finished"));
+            return;
+        }
+        let kind = request.kind;
+        self.action = Some(format!("create {}", kind.noun()));
+        self.status = None;
+        self.create_stash = Some(dialog);
+        let client = self.client.clone();
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let mut ui = Bridge::new(tx.clone());
+            let result = actions::submit_create(&client, &request, &mut ui).await;
+            Self::send(
+                &tx,
+                Message::Created {
+                    kind,
+                    result,
+                    notes: ui.notes,
+                },
+            );
+        });
+    }
+
+    fn created(
+        &mut self,
+        kind: TicketKind,
+        result: anyhow::Result<Option<CreatedTicket>>,
+        notes: Vec<Note>,
+    ) {
+        let action = self.action.take().unwrap_or_default();
+        let mut dialog = self.create_stash.take();
+        let created = match result {
+            Ok(Some(created)) => created,
+            Ok(None) => {
+                self.modal = dialog.map(Modal::Create);
+                return;
+            }
+            Err(error) => {
+                if let Some(dialog) = &mut dialog {
+                    dialog.error = Some(format!("{error:#}"));
+                }
+                self.modal = dialog.map(Modal::Create);
+                return;
+            }
+        };
+        let index = match self.sources[self.kind].kind {
+            SourceKind::Single(current) if current == kind => self.kind,
+            SourceKind::Mixed if self.sources[self.kind].saved.is_some() => self.kind,
+            _ => kind_index(kind),
+        };
+        self.pending_select = Some((index, created.number.clone()));
+        let started = self.lists[index].started;
+        self.switch_kind(index);
+        if started {
+            self.load_page(index, true);
+        }
+        self.focus = Focus::List;
+        if notes.iter().any(|note| matches!(note, Note::Warning(_))) {
+            self.modal = Some(Modal::Message {
+                title: action,
+                notes,
+                scroll: 0,
+            });
+        } else {
+            self.status = notes.into_iter().last();
+        }
+    }
+
     fn prompt(&mut self, prompt: Prompt) {
         match prompt {
             Prompt::Pick {
@@ -1062,6 +1328,17 @@ impl App {
                     preview,
                     prompt,
                     scroll: 0,
+                    reply,
+                });
+            }
+            Prompt::Input {
+                prompt,
+                initial,
+                reply,
+            } => {
+                self.modal = Some(Modal::Input {
+                    title: prompt,
+                    input: TextInput::new(&initial),
                     reply,
                 });
             }
@@ -1137,6 +1414,46 @@ impl App {
                 Err(error) => self.warn(format!("could not open the image: {error:#}")),
             },
             Message::Prompt(prompt) => self.prompt(prompt),
+            Message::CreateFormLoaded { generation, result } => {
+                if let Some(dialog) = self.create_dialog()
+                    && dialog.generation == generation
+                {
+                    match result {
+                        Ok(form) => dialog.form_loaded(form),
+                        Err(error) => dialog.error = Some(format!("{error:#}")),
+                    }
+                }
+            }
+            Message::CreateOptionsLoaded {
+                generation,
+                field,
+                result,
+            } => {
+                if let Some(dialog) = self.create_dialog()
+                    && dialog.generation == generation
+                {
+                    match result {
+                        Ok(options) => dialog.options_loaded(field, options),
+                        Err(error) => dialog.options_failed(field, format!("{error:#}")),
+                    }
+                }
+            }
+            Message::CreateUserSearchDue { generation, text } => {
+                self.create_search_users(generation, text);
+            }
+            Message::CreateDescription(result) => {
+                if let Some(dialog) = self.create_dialog() {
+                    match result {
+                        Ok(text) => dialog.draft.description = text.unwrap_or_default(),
+                        Err(error) => dialog.error = Some(format!("{error:#}")),
+                    }
+                }
+            }
+            Message::Created {
+                kind,
+                result,
+                notes,
+            } => self.created(kind, result, notes),
             Message::ActionDone {
                 kind,
                 number,
@@ -1195,6 +1512,7 @@ impl App {
             KeyCode::Char('a') => self.start_action(Action::AssignedTo),
             KeyCode::Char('A') => self.start_action(Action::AssignToMe),
             KeyCode::Char('g') => self.start_action(Action::AssignmentGroup),
+            KeyCode::Char('n') => self.open_create(),
             _ => {}
         }
     }
@@ -1312,6 +1630,32 @@ impl App {
                     Some(Modal::Search(input))
                 }
             },
+            Modal::Input {
+                title,
+                mut input,
+                reply,
+            } => match key.code {
+                KeyCode::Esc => {
+                    let _ = reply.send(None);
+                    None
+                }
+                KeyCode::Enter => {
+                    let _ = reply.send(Some(input.text));
+                    None
+                }
+                _ => {
+                    input.handle(key);
+                    Some(Modal::Input {
+                        title,
+                        input,
+                        reply,
+                    })
+                }
+            },
+            Modal::Create(dialog) => {
+                self.create_key(dialog, key);
+                return;
+            }
             Modal::Sort(mut picker) => match picker.handle(key) {
                 PickerOutcome::Accept(Some(index)) => {
                     let column = Column::ALL[index];
@@ -1809,5 +2153,147 @@ mod tests {
     fn kind_labels_are_capitalized() {
         assert_eq!(kind_label(TicketKind::Incident), "Incidents");
         assert_eq!(kind_label(TicketKind::UniBeCase), "UniBe cases");
+    }
+
+    #[tokio::test]
+    async fn create_dialog_previews_and_only_posts_after_yes_then_selects_the_ticket() {
+        use crate::creation::tests::{CASE_FORM, INCIDENT_FORM, id};
+        let mut server = Server::new_async().await;
+        let _incidents = server
+            .mock("GET", "/api/now/table/incident")
+            .match_query(Matcher::Any)
+            .with_body(rows(0, 1))
+            .create_async()
+            .await;
+        let _cases = server
+            .mock("GET", "/api/now/table/sn_customerservice_unibe_case")
+            .match_query(Matcher::Any)
+            .with_body(r#"{"result":[{"number":"UniBe0000041"},{"number":"UniBe0000042"}]}"#)
+            .create_async()
+            .await;
+        for (table, form) in [
+            ("incident", INCIDENT_FORM),
+            ("sn_customerservice_unibe_case", CASE_FORM),
+        ] {
+            server
+                .mock("GET", "/api/now/sp/page")
+                .match_query(Matcher::UrlEncoded("table".into(), table.into()))
+                .with_body(form)
+                .create_async()
+                .await;
+        }
+        let _groups = server
+            .mock("GET", "/api/now/table/sys_user_group")
+            .match_query(Matcher::Any)
+            .with_body(format!(
+                r#"{{"result":[{{"sys_id":"{}","name":"Desk"}}]}}"#,
+                id(6)
+            ))
+            .create_async()
+            .await;
+        let post = server
+            .mock("POST", "/api/now/table/sn_customerservice_unibe_case")
+            .match_query(Matcher::Any)
+            .match_body(Matcher::Json(serde_json::json!({
+                "short_description": "Jam",
+                "contact_type": "web",
+                "assignment_group": id(6),
+            })))
+            .with_body(format!(
+                r#"{{"result":{{"sys_id":"{}","number":"UniBe0000042"}}}}"#,
+                id(9)
+            ))
+            .expect(1)
+            .create_async()
+            .await;
+        let (mut app, mut rx) = app(&server);
+        app.start();
+        pump(&mut app, &mut rx, |app| app.list().rows.len() == 1).await;
+
+        app.handle(key(KeyCode::Char('n')));
+        app.handle(key(KeyCode::Up));
+        app.handle(key(KeyCode::Right));
+        pump(&mut app, &mut rx, |app| match &app.modal {
+            Some(Modal::Create(dialog)) => {
+                dialog.form.as_ref().map(|form| form.kind) == Some(TicketKind::UniBeCase)
+            }
+            _ => false,
+        })
+        .await;
+        let rows = app.create_dialog().unwrap().rows();
+        let row_of = |field| {
+            rows.iter()
+                .position(|row| *row == super::super::create::Row::Field(field))
+                .unwrap()
+        };
+        let (short, group) = (
+            row_of(CreateField::ShortDescription),
+            row_of(CreateField::AssignmentGroup),
+        );
+        for _ in 0..short {
+            app.handle(key(KeyCode::Down));
+        }
+        app.handle(key(KeyCode::Enter));
+        for c in "Jam".chars() {
+            app.handle(key(KeyCode::Char(c)));
+        }
+        app.handle(key(KeyCode::Enter));
+        for _ in short..group {
+            app.handle(key(KeyCode::Down));
+        }
+        app.handle(key(KeyCode::Enter));
+        pump(&mut app, &mut rx, |app| match &app.modal {
+            Some(Modal::Create(dialog)) => {
+                dialog.picker.as_ref().is_some_and(|p| !p.picker.loading)
+            }
+            _ => false,
+        })
+        .await;
+        app.handle(key(KeyCode::Enter));
+        for _ in group..rows.len() {
+            app.handle(key(KeyCode::Down));
+        }
+
+        for answer in ['n', 'y'] {
+            app.handle(key(KeyCode::Enter));
+            assert!(app.action.is_some());
+            pump(&mut app, &mut rx, |app| {
+                matches!(app.modal, Some(Modal::Confirm { .. }))
+            })
+            .await;
+            let Some(Modal::Confirm { preview, .. }) = &app.modal else {
+                unreachable!()
+            };
+            for expected in [
+                "New UniBe case:",
+                "Short description: Jam",
+                "Channel: Web",
+                "Assignment group: Desk",
+            ] {
+                assert!(
+                    preview.contains(expected),
+                    "{expected} missing in\n{preview}"
+                );
+            }
+            app.handle(key(KeyCode::Char(answer)));
+            pump(&mut app, &mut rx, |app| app.action.is_none()).await;
+            if answer == 'n' {
+                assert!(matches!(app.modal, Some(Modal::Create(_))));
+                assert!(!post.matched_async().await);
+            }
+        }
+        post.assert_async().await;
+        assert!(app.modal.is_none());
+        assert_eq!(
+            app.status,
+            Some(Note::Info("Created UniBe case UniBe0000042.".into()))
+        );
+        pump(&mut app, &mut rx, |app| {
+            app.list()
+                .selected()
+                .is_some_and(|row| row.summary.number == "UniBe0000042")
+        })
+        .await;
+        assert_eq!(app.kind, kind_index(TicketKind::UniBeCase));
     }
 }

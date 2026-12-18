@@ -19,6 +19,9 @@ use crate::categorization::{
     CategorizationForm, CategorizationUpdate, UpdatedCategorization, parse_categorization_form,
     parse_categorization_response,
 };
+use crate::creation::{
+    CreateForm, CreateRequest, CreatedTicket, parse_create_form, parse_create_response,
+};
 use crate::credentials::LoginProfile;
 use crate::images::{Attachment, is_valid_sys_id};
 use crate::journal::JournalEntry;
@@ -40,7 +43,7 @@ const COOKIE_NAME: &str = "glide_user_activity";
 const TABLE_PATH: &str = "/api/now/table";
 const ATTACHMENT_PATH: &str = "/api/now/attachment";
 const MAX_DOWNLOAD_BYTES: usize = 25 * 1024 * 1024;
-const TICKET_FIELDS: &str = "sys_id,number,short_description,state,priority,impact,urgency,caller_id,u_affected_user,opened_by,company,assigned_to,assignment_group,u_description_html,description,u_technical_service,service_offering,business_service,comments_and_work_notes";
+const TICKET_FIELDS: &str = "sys_id,number,short_description,state,priority,impact,urgency,caller_id,u_affected_user,opened_by,company,assigned_to,assignment_group,u_description_html,description,u_technical_service,service_offering,business_service,contact_type,u_competence_center,comments_and_work_notes";
 const PORTAL_PAGE_PATH: &str = "/api/now/sp/page";
 const TICKET_PAGE_ID: &str = "ticket";
 const TICKET_LIST_FIELDS: &str =
@@ -56,6 +59,10 @@ const USER_PATH: &str = "/api/now/table/sys_user";
 const USER_ROLE_PATH: &str = "/api/now/table/sys_user_has_role";
 const SERVICE_PATH: &str = "/api/now/table/cmdb_ci_service_business";
 const OFFERING_PATH: &str = "/api/now/table/service_offering";
+const COMPETENCE_CENTER_PATH: &str = "/api/now/table/u_competence_center";
+/// All services; business services are those classified as such.
+const CI_SERVICE_PATH: &str = "/api/now/table/cmdb_ci_service";
+const BUSINESS_SERVICES: &str = "service_classification=Business Service";
 /// Operational services and offerings only, like the portal's service filters.
 const OPERATIONAL: &str = "operational_status=1^nameISNOTEMPTY^ORDERBYname";
 const CHOICE_LIMIT: &str = "10000";
@@ -434,6 +441,78 @@ impl ServiceNowClient {
             )
             .await?;
         parse_state_choices(&body, kind)
+    }
+
+    /// Loads the new-record portal form; opening it does not create anything.
+    pub async fn create_form(&self, kind: TicketKind) -> anyhow::Result<CreateForm> {
+        let body = self
+            .get(
+                PORTAL_PAGE_PATH,
+                &[
+                    ("id", FORM_PAGE_ID.to_owned()),
+                    ("table", kind.table().to_owned()),
+                    ("sys_id", NEW_RECORD_ID.to_owned()),
+                ],
+            )
+            .await?;
+        parse_create_form(&body, kind)
+    }
+
+    /// Lists operational competence centers.
+    pub async fn competence_centers(&self) -> anyhow::Result<Vec<Choice>> {
+        self.choices(COMPETENCE_CENTER_PATH, OPERATIONAL.to_owned())
+            .await
+    }
+
+    /// Lists the operational business services a new ticket can use: those in the domain of
+    /// the competence center `competence_center_sys_id`, or all without a competence center.
+    pub async fn create_services(
+        &self,
+        competence_center_sys_id: Option<&str>,
+    ) -> anyhow::Result<Vec<Choice>> {
+        let domain = match competence_center_sys_id {
+            Some(sys_id) => self.competence_center_domain(sys_id).await?,
+            None => String::new(),
+        };
+        let query = if domain.is_empty() {
+            format!("{BUSINESS_SERVICES}^{OPERATIONAL}")
+        } else {
+            format!("{BUSINESS_SERVICES}^u_domain={domain}^{OPERATIONAL}")
+        };
+        self.choices(CI_SERVICE_PATH, query).await
+    }
+
+    /// The `u_domain` of a competence center, which its business services share.
+    async fn competence_center_domain(&self, sys_id: &str) -> anyhow::Result<String> {
+        if !is_valid_sys_id(sys_id) {
+            bail!("competence center sys_id is invalid");
+        }
+        let body = self
+            .get(
+                &format!("{COMPETENCE_CENTER_PATH}/{sys_id}"),
+                &[("sysparm_fields", "u_domain".to_owned())],
+            )
+            .await?;
+        parse_domain(&body)
+    }
+
+    /// Creates a record and returns its number and the stored reference values.
+    pub async fn create(&self, request: &CreateRequest) -> anyhow::Result<CreatedTicket> {
+        let url = self.endpoint(
+            &table_path(request.kind),
+            &[
+                ("sysparm_fields", request.response_fields()),
+                ("sysparm_display_value", "all".to_owned()),
+            ],
+        );
+        let response = self
+            .request(Method::POST, url, "application/json", Some(request.body()))
+            .await?;
+        let body = response
+            .bytes()
+            .await
+            .context("failed to read service portal response")?;
+        parse_create_response(&body, request.kind)
     }
 
     /// Lists all active assignment groups.
@@ -865,6 +944,11 @@ impl ServiceNowClient {
         json: Option<serde_json::Value>,
     ) -> anyhow::Result<Response> {
         let is_write = method != Method::GET;
+        let refused = if method == Method::POST {
+            "the new record"
+        } else {
+            "the update"
+        };
         let mut request = self.client.request(method, url).header(ACCEPT, accept);
         if let Some(json) = json {
             request = request.json(&json);
@@ -878,8 +962,8 @@ impl ServiceNowClient {
         if is_write && (status.is_client_error() || status.is_server_error()) {
             let body = response.bytes().await.unwrap_or_default();
             match error_message(&body) {
-                Some(message) => bail!("ServiceNow refused the update ({status}): {message}"),
-                None => bail!("ServiceNow refused the update ({status})"),
+                Some(message) => bail!("ServiceNow refused {refused} ({status}): {message}"),
+                None => bail!("ServiceNow refused {refused} ({status})"),
             }
         }
         match status {
@@ -941,6 +1025,21 @@ fn ensure_sys_id(kind: TicketKind, sys_id: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Reads `result.u_domain` (a choice value such as `id`) of a competence center.
+fn parse_domain(body: &[u8]) -> anyhow::Result<String> {
+    let value: serde_json::Value =
+        serde_json::from_slice(body).context("failed to parse competence center")?;
+    let domain = value
+        .pointer("/result/u_domain")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .trim();
+    if domain.contains('^') || domain.chars().any(char::is_control) {
+        bail!("competence center domain {domain:?} is invalid");
+    }
+    Ok(domain.to_owned())
+}
+
 /// Extracts `error.message` and `error.detail` from a ServiceNow error response.
 fn error_message(body: &[u8]) -> Option<String> {
     let value: serde_json::Value = serde_json::from_slice(body).ok()?;
@@ -1000,6 +1099,8 @@ mod tests {
     use super::{CurrentUser, ServiceNowClient, SourceKind};
     use crate::assignment::{AssignmentUpdate, Target};
     use crate::categorization::CategorizationUpdate;
+    use crate::creation::parse_create_form;
+    use crate::creation::tests::{INCIDENT_FORM, id, incident_draft};
     use crate::credentials::LoginProfile;
     use crate::journal::{JournalEntry, JournalKind};
     use crate::query::ListQuery;
@@ -2002,5 +2103,109 @@ mod tests {
         assert!(client.search_users("a^ORactive=false").await.is_err());
         groups.assert_async().await;
         users.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn create_services_are_filtered_by_the_competence_center_domain() {
+        let mut server = Server::new_async().await;
+        let center = server
+            .mock(
+                "GET",
+                format!("/api/now/table/u_competence_center/{}", id(2)).as_str(),
+            )
+            .match_query(Matcher::UrlEncoded(
+                "sysparm_fields".into(),
+                "u_domain".into(),
+            ))
+            .with_body(r#"{"result":{"u_domain":"pers"}}"#)
+            .create_async()
+            .await;
+        let filtered = server
+            .mock("GET", "/api/now/table/cmdb_ci_service")
+            .match_query(Matcher::UrlEncoded(
+                "sysparm_query".into(),
+                "service_classification=Business Service^u_domain=pers^operational_status=1^nameISNOTEMPTY^ORDERBYname".into(),
+            ))
+            .with_body(r#"{"result":[{"sys_id":"svc1","name":"Services PERS"}]}"#)
+            .create_async()
+            .await;
+        let all = server
+            .mock("GET", "/api/now/table/cmdb_ci_service")
+            .match_query(Matcher::UrlEncoded(
+                "sysparm_query".into(),
+                "service_classification=Business Service^operational_status=1^nameISNOTEMPTY^ORDERBYname".into(),
+            ))
+            .with_body(r#"{"result":[{"sys_id":"svc2","name":"Arbeitsplatz"}]}"#)
+            .create_async()
+            .await;
+        let client = client(&server);
+
+        let services = client.create_services(Some(&id(2))).await.unwrap();
+        assert_eq!(services[0].name, "Services PERS");
+        let services = client.create_services(None).await.unwrap();
+        assert_eq!(services[0].name, "Arbeitsplatz");
+        assert!(client.create_services(Some("x'")).await.is_err());
+        center.assert_async().await;
+        filtered.assert_async().await;
+        all.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn create_posts_fields_defaults_and_caller_and_reports_refusals() {
+        let mut server = Server::new_async().await;
+        let form = parse_create_form(INCIDENT_FORM.as_bytes(), TicketKind::Incident).unwrap();
+        let request = incident_draft().request(&form).unwrap();
+        let created = server
+            .mock("POST", "/api/now/table/incident")
+            .match_query(Matcher::AllOf(vec![
+                Matcher::UrlEncoded("sysparm_display_value".into(), "all".into()),
+                Matcher::UrlEncoded(
+                    "sysparm_fields".into(),
+                    "sys_id,number,u_affected_user,contact_type,u_competence_center,business_service,service_offering,assignment_group".into(),
+                ),
+            ]))
+            .match_header("x-usertoken", "token")
+            .match_header("content-type", "application/json")
+            .match_body(Matcher::Json(serde_json::json!({
+                "short_description": "Printer broken",
+                "description": "It jams.",
+                "u_affected_user": id(1),
+                "caller_id": id(1),
+                "contact_type": "phone",
+                "u_competence_center": id(2),
+                "business_service": id(4),
+                "service_offering": id(5),
+                "assignment_group": id(6),
+                "impact": "3",
+            })))
+            .with_status(201)
+            .with_body(format!(
+                r#"{{"result":{{"sys_id":"{}","number":"INC0000042","assignment_group":{{"value":"{}","display_value":"Other"}}}}}}"#,
+                id(9),
+                id(7)
+            ))
+            .create_async()
+            .await;
+        let ticket = client(&server).create(&request).await.unwrap();
+        created.assert_async().await;
+        assert_eq!(ticket.number, "INC0000042");
+        assert_eq!(
+            ticket.differences(&request),
+            vec!["Assignment group: requested Desk, stored Other".to_owned()]
+        );
+
+        server.reset();
+        let _refused = server
+            .mock("POST", "/api/now/table/incident")
+            .match_query(Matcher::Any)
+            .with_status(403)
+            .with_body(r#"{"error":{"message":"Operation Failed","detail":"ACL denied"}}"#)
+            .create_async()
+            .await;
+        let error = client(&server).create(&request).await.unwrap_err();
+        assert!(
+            format!("{error:#}").contains("refused the new record (403 Forbidden)"),
+            "{error:#}"
+        );
     }
 }

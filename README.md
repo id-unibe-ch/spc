@@ -132,6 +132,15 @@ spc incident resolve INC0012345
 
 Before an update is sent, `spc` shows you a preview and asks you to confirm. Work notes are internal; replies are visible to the customer. For notes and replies, your editor opens so you can write comfortably.
 
+### Create a ticket
+
+```sh
+spc incident create
+spc case create -s "Printer jams" --channel phone --group "Service Desk"
+```
+
+`create` asks for everything the new-record form needs: affected user, channel (how the user contacted the service desk), short description, description (in your editor), competence center, business service (only those of the competence center's domain; all if no competence center is chosen), service offering (of that service), and assignment group. Any value given as an option skips its prompt; the record is always previewed before it is created. In `spc ui`, press `n` to fill in the same fields in a form; submitting shows the preview, and only `y` creates the ticket.
+
 To see all options for any command, add `--help`:
 
 ```sh

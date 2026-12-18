@@ -1,0 +1,346 @@
+//! The "new ticket" form: one row per field of the new-record form, edited inline
+//! (short description), in `$EDITOR` (description), or through a picker.
+
+use crossterm::event::{KeyCode, KeyEvent};
+
+use super::picker::{Item, Picker, PickerOutcome, TextInput};
+use crate::actions::{choice_labels, chosen};
+use crate::creation::{CreateDraft, CreateField, CreateForm};
+use crate::resolution::FieldChoice;
+use crate::ticket::TicketKind;
+
+pub const USER_SEARCH_HINT: &str = "type at least 2 characters of a name";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Row {
+    TicketType,
+    Field(CreateField),
+    Submit,
+}
+
+pub struct FieldPicker {
+    pub field: CreateField,
+    pub picker: Picker,
+    options: Vec<FieldChoice>,
+    required: bool,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum CreateOutcome {
+    None,
+    Cancel,
+    /// The ticket type changed: load its new-record form.
+    LoadForm,
+    /// A picker was opened: load its options.
+    LoadOptions(CreateField),
+    /// The affected-user search text changed.
+    SearchUsers(String),
+    EditDescription,
+    Submit,
+}
+
+pub struct CreateDialog {
+    pub kind: TicketKind,
+    pub form: Option<CreateForm>,
+    pub draft: CreateDraft,
+    pub cursor: usize,
+    pub editing: Option<TextInput>,
+    pub picker: Option<FieldPicker>,
+    pub error: Option<String>,
+    /// Identifies the latest form, options, or search request.
+    pub generation: u64,
+}
+
+impl CreateDialog {
+    pub fn new(kind: TicketKind) -> Self {
+        Self {
+            kind,
+            form: None,
+            draft: CreateDraft::default(),
+            cursor: 1,
+            editing: None,
+            picker: None,
+            error: None,
+            generation: 0,
+        }
+    }
+
+    pub fn rows(&self) -> Vec<Row> {
+        let mut rows = vec![Row::TicketType];
+        if let Some(form) = &self.form {
+            rows.extend(form.offered().into_iter().map(Row::Field));
+            rows.push(Row::Submit);
+        }
+        rows
+    }
+
+    pub fn required(&self, field: CreateField) -> bool {
+        self.form.as_ref().is_some_and(|form| form.required(field))
+    }
+
+    pub fn label(&self, field: CreateField) -> String {
+        self.form
+            .as_ref()
+            .map(|form| form.label(field).to_owned())
+            .unwrap_or_default()
+    }
+
+    /// Sets the loaded form and preselects its defaults (e.g. the channel of cases).
+    pub fn form_loaded(&mut self, form: CreateForm) {
+        for field in form.offered() {
+            if self.draft.get(field).is_none()
+                && let Some(default) = form.default_choice(field)
+            {
+                self.draft.set(field, Some(default));
+            }
+        }
+        self.form = Some(form);
+        self.error = None;
+        self.cursor = self.cursor.min(self.rows().len() - 1);
+    }
+
+    pub fn options_loaded(&mut self, field: CreateField, options: Vec<FieldChoice>) {
+        let current = self.draft.get(field).map(|value| value.value.clone());
+        let Some(open) = self.picker.as_mut().filter(|open| open.field == field) else {
+            return;
+        };
+        let (labels, default) = choice_labels(&options, open.required, current.as_deref());
+        open.picker.set_items(
+            labels
+                .into_iter()
+                .enumerate()
+                .map(|(index, label)| Item::new(index.to_string(), label))
+                .collect(),
+        );
+        if field == CreateField::AffectedUser && options.is_empty() {
+            open.picker.hint = Some("no matching active users".to_owned());
+        }
+        if open.picker.query.text.is_empty() {
+            open.picker.cursor = default;
+        }
+        open.options = options;
+    }
+
+    pub fn options_failed(&mut self, field: CreateField, error: String) {
+        if let Some(open) = self.picker.as_mut().filter(|open| open.field == field) {
+            open.picker.loading = false;
+            open.picker.hint = Some(error);
+        }
+    }
+
+    fn switch_kind(&mut self) -> CreateOutcome {
+        self.kind = match self.kind {
+            TicketKind::Incident => TicketKind::UniBeCase,
+            TicketKind::UniBeCase => TicketKind::Incident,
+        };
+        self.form = None;
+        self.error = None;
+        let draft = std::mem::take(&mut self.draft);
+        self.draft.short_description = draft.short_description;
+        self.draft.description = draft.description;
+        CreateOutcome::LoadForm
+    }
+
+    fn open_picker(&mut self, field: CreateField) -> CreateOutcome {
+        if field == CreateField::Offering && self.draft.get(CreateField::Service).is_none() {
+            self.error = Some("choose a service first".to_owned());
+            return CreateOutcome::None;
+        }
+        let mut picker = Picker::single(self.label(field), Vec::new(), 0);
+        let outcome = if field == CreateField::AffectedUser {
+            picker.hint = Some(USER_SEARCH_HINT.to_owned());
+            CreateOutcome::None
+        } else {
+            picker.loading = true;
+            CreateOutcome::LoadOptions(field)
+        };
+        self.picker = Some(FieldPicker {
+            field,
+            picker,
+            options: Vec::new(),
+            required: self.required(field),
+        });
+        outcome
+    }
+
+    pub fn handle(&mut self, key: KeyEvent) -> CreateOutcome {
+        if let Some(mut open) = self.picker.take() {
+            match open.picker.handle(key) {
+                PickerOutcome::Accept(Some(index)) => {
+                    if index < open.options.len() + usize::from(!open.required) {
+                        let value = chosen(&open.options, open.required, index);
+                        self.draft.set(open.field, value);
+                    }
+                }
+                PickerOutcome::Accept(None) | PickerOutcome::Cancel => {}
+                PickerOutcome::QueryChanged if open.field == CreateField::AffectedUser => {
+                    let text = open.picker.query.text.trim().to_owned();
+                    self.picker = Some(open);
+                    return CreateOutcome::SearchUsers(text);
+                }
+                PickerOutcome::QueryChanged | PickerOutcome::None => self.picker = Some(open),
+            }
+            return CreateOutcome::None;
+        }
+        if let Some(mut input) = self.editing.take() {
+            match key.code {
+                KeyCode::Enter => self.draft.short_description = input.text.trim().to_owned(),
+                KeyCode::Esc => {}
+                _ => {
+                    input.handle(key);
+                    self.editing = Some(input);
+                }
+            }
+            return CreateOutcome::None;
+        }
+        let rows = self.rows();
+        let row = rows[self.cursor.min(rows.len() - 1)];
+        self.error = None;
+        match key.code {
+            KeyCode::Esc => CreateOutcome::Cancel,
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.cursor = self.cursor.saturating_sub(1);
+                CreateOutcome::None
+            }
+            KeyCode::Down | KeyCode::Char('j') | KeyCode::Tab => {
+                self.cursor = (self.cursor + 1).min(rows.len() - 1);
+                CreateOutcome::None
+            }
+            KeyCode::Left | KeyCode::Right | KeyCode::Char(' ') if row == Row::TicketType => {
+                self.switch_kind()
+            }
+            KeyCode::Delete | KeyCode::Backspace => {
+                match row {
+                    Row::Field(CreateField::ShortDescription) => {
+                        self.draft.short_description.clear();
+                    }
+                    Row::Field(CreateField::Description) => self.draft.description.clear(),
+                    Row::Field(field) => self.draft.set(field, None),
+                    Row::TicketType | Row::Submit => {}
+                }
+                CreateOutcome::None
+            }
+            KeyCode::Enter => match row {
+                Row::TicketType => self.switch_kind(),
+                Row::Field(CreateField::ShortDescription) => {
+                    self.editing = Some(TextInput::new(&self.draft.short_description));
+                    CreateOutcome::None
+                }
+                Row::Field(CreateField::Description) => CreateOutcome::EditDescription,
+                Row::Field(field) => self.open_picker(field),
+                Row::Submit => CreateOutcome::Submit,
+            },
+            _ => CreateOutcome::None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crossterm::event::KeyModifiers;
+
+    use super::*;
+    use crate::creation::parse_create_form;
+    use crate::creation::tests::{INCIDENT_FORM, id};
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn dialog() -> CreateDialog {
+        let mut dialog = CreateDialog::new(TicketKind::Incident);
+        dialog.form_loaded(
+            parse_create_form(INCIDENT_FORM.as_bytes(), TicketKind::Incident).unwrap(),
+        );
+        dialog
+    }
+
+    fn row_of(dialog: &CreateDialog, field: CreateField) -> usize {
+        dialog
+            .rows()
+            .iter()
+            .position(|row| *row == Row::Field(field))
+            .unwrap()
+    }
+
+    #[test]
+    fn edits_text_inline_and_picks_values_and_service_change_clears_offering() {
+        let mut dialog = dialog();
+        assert_eq!(dialog.rows()[1], Row::Field(CreateField::AffectedUser));
+        dialog.cursor = row_of(&dialog, CreateField::ShortDescription);
+        assert_eq!(dialog.handle(key(KeyCode::Enter)), CreateOutcome::None);
+        for c in "Printer".chars() {
+            dialog.handle(key(KeyCode::Char(c)));
+        }
+        dialog.handle(key(KeyCode::Enter));
+        assert_eq!(dialog.draft.short_description, "Printer");
+
+        dialog.handle(key(KeyCode::Down));
+        assert_eq!(
+            dialog.handle(key(KeyCode::Enter)),
+            CreateOutcome::EditDescription
+        );
+
+        dialog.cursor = row_of(&dialog, CreateField::Offering);
+        dialog.handle(key(KeyCode::Enter));
+        assert_eq!(dialog.error.as_deref(), Some("choose a service first"));
+
+        dialog.cursor = row_of(&dialog, CreateField::Service);
+        assert_eq!(
+            dialog.handle(key(KeyCode::Enter)),
+            CreateOutcome::LoadOptions(CreateField::Service)
+        );
+        let service = FieldChoice {
+            value: id(1),
+            label: "Printing".into(),
+        };
+        dialog.options_loaded(CreateField::Service, vec![service.clone()]);
+        dialog.handle(key(KeyCode::Enter));
+        assert!(dialog.picker.is_none());
+        assert_eq!(dialog.draft.get(CreateField::Service), Some(&service));
+
+        dialog.draft.set(
+            CreateField::Offering,
+            Some(FieldChoice {
+                value: id(2),
+                label: "Office".into(),
+            }),
+        );
+        dialog.handle(key(KeyCode::Delete));
+        assert_eq!(dialog.draft.get(CreateField::Service), None);
+        assert_eq!(dialog.draft.get(CreateField::Offering), None);
+    }
+
+    #[test]
+    fn user_picker_searches_and_type_switch_keeps_texts() {
+        let mut dialog = dialog();
+        dialog.cursor = row_of(&dialog, CreateField::AffectedUser);
+        assert_eq!(dialog.handle(key(KeyCode::Enter)), CreateOutcome::None);
+        assert_eq!(
+            dialog.handle(key(KeyCode::Char('m'))),
+            CreateOutcome::SearchUsers("m".into())
+        );
+        dialog.options_loaded(
+            CreateField::AffectedUser,
+            vec![FieldChoice {
+                value: id(3),
+                label: "Max Muster".into(),
+            }],
+        );
+        dialog.handle(key(KeyCode::Down));
+        dialog.handle(key(KeyCode::Enter));
+        assert_eq!(
+            dialog.draft.display(CreateField::AffectedUser),
+            "Max Muster"
+        );
+
+        dialog.draft.short_description = "Kept".into();
+        dialog.cursor = 0;
+        assert_eq!(dialog.handle(key(KeyCode::Right)), CreateOutcome::LoadForm);
+        assert_eq!(dialog.kind, TicketKind::UniBeCase);
+        assert!(dialog.form.is_none());
+        assert_eq!(dialog.draft.short_description, "Kept");
+        assert_eq!(dialog.draft.get(CreateField::AffectedUser), None);
+        assert_eq!(dialog.handle(key(KeyCode::Esc)), CreateOutcome::Cancel);
+    }
+}

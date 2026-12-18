@@ -12,10 +12,12 @@ use ratatui_image::Image;
 
 use super::app::{App, Focus, ImageViewer, Modal, kind_label};
 use super::bridge::Note;
+use super::create::{CreateDialog, Row as CreateRow};
 use super::detail;
 use super::filter::{self, EMPTY_LABEL, FilterDialog, Row as FilterRow};
 use super::picker::Picker;
 use crate::commands::ticket::image_label;
+use crate::creation::CreateField;
 use crate::images::ImageRef;
 use crate::query::{Column, Filter, FilterKind};
 use crate::saved_lists::SourceKind;
@@ -40,6 +42,7 @@ const KEY_HELP: &[(&str, &str)] = &[
     ("g", "change the assignment group"),
     ("a", "change the assignee"),
     ("A", "assign to me"),
+    ("n", "create a ticket"),
     ("i", "view images"),
     ("o", "open an image in the browser"),
     ("?", "this help"),
@@ -327,10 +330,23 @@ fn draw_modal(frame: &mut Frame, app: &mut App) {
                 rect,
             );
         }
+        Modal::Input { title, input, .. } => {
+            let rect = popup(area, 70, 4);
+            frame.render_widget(Clear, rect);
+            let lines = vec![
+                Line::from(format!("{}█", input.text)),
+                Line::from("Enter accept · Esc cancel".dim()),
+            ];
+            frame.render_widget(
+                Paragraph::new(lines).block(Block::bordered().title(format!(" {title} "))),
+                rect,
+            );
+        }
         Modal::Sort(picker) | Modal::OpenImage(picker) | Modal::Pick { picker, .. } => {
             draw_picker(frame, picker, area);
         }
         Modal::Filter(dialog) => draw_filter(frame, dialog, area),
+        Modal::Create(dialog) => draw_create(frame, dialog, area),
         Modal::Confirm {
             preview,
             prompt,
@@ -507,6 +523,84 @@ fn draw_filter(frame: &mut Frame, dialog: &FilterDialog, area: Rect) {
     }
 }
 
+fn draw_create(frame: &mut Frame, dialog: &CreateDialog, area: Rect) {
+    let rows = dialog.rows();
+    let mut lines = vec![Line::default()];
+    for (index, row) in rows.iter().enumerate() {
+        let line = match row {
+            CreateRow::TicketType => Line::from(format!(
+                "  {:<22}{}  (←/→ change)",
+                "Ticket type",
+                kind_label(dialog.kind)
+            )),
+            CreateRow::Submit => Line::from("  [ Create… ]".bold()),
+            CreateRow::Field(field) => create_line(dialog, *field, index == dialog.cursor),
+        };
+        lines.push(if index == dialog.cursor {
+            line.patch_style(Style::default().add_modifier(Modifier::REVERSED))
+        } else {
+            line
+        });
+    }
+    if dialog.form.is_none() && dialog.error.is_none() {
+        lines.push(Line::from(
+            format!("  Loading the new {} form…", dialog.kind.noun()).dim(),
+        ));
+    }
+    if let Some(error) = &dialog.error {
+        lines.push(Line::default());
+        lines.push(Line::from(format!("  {error}").red()));
+    }
+    lines.push(Line::default());
+    lines.push(Line::from(
+        "  * mandatory · the record is previewed before it is created".dim(),
+    ));
+    let rect = popup(area, 100, lines.len() as u16 + 2);
+    frame.render_widget(Clear, rect);
+    let block = Block::bordered()
+        .title(format!(" New {} ", dialog.kind.noun()))
+        .title_bottom(" Enter edit/choose · Del clear · ↑/↓ move · Esc cancel ");
+    frame.render_widget(
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .block(block),
+        rect,
+    );
+    if let Some(open) = &dialog.picker {
+        draw_picker(frame, &open.picker, area);
+    }
+}
+
+fn create_line(dialog: &CreateDialog, field: CreateField, selected: bool) -> Line<'static> {
+    let mark = if dialog.required(field) { "*" } else { " " };
+    let label = format!("{mark} {:<22}", dialog.label(field));
+    let value = match (&dialog.editing, field) {
+        (Some(input), CreateField::ShortDescription) if selected => {
+            return Line::from(format!("{label}{}█", input.text));
+        }
+        (_, CreateField::Description) => {
+            let text = &dialog.draft.description;
+            match text.lines().next() {
+                Some(first) if text.lines().nth(1).is_some() => {
+                    format!("{first} … ({} lines)", text.lines().count())
+                }
+                Some(first) => first.to_owned(),
+                None => String::new(),
+            }
+        }
+        _ => dialog.draft.display(field),
+    };
+    if value.is_empty() {
+        let hint = match field {
+            CreateField::Description => "- (Enter opens $EDITOR)",
+            _ => "-",
+        };
+        Line::from(vec![Span::raw(label), Span::raw(hint).dim()])
+    } else {
+        Line::from(format!("{label}{value}"))
+    }
+}
+
 fn filter_line(dialog: &FilterDialog, column: Column, selected: bool) -> Line<'static> {
     let label = format!("{:<18}", column.label());
     match column.filter_kind() {
@@ -648,5 +742,28 @@ mod tests {
         let text = screen(&terminal);
         assert!(text.contains("Ticket type         All"));
         assert!(text.contains("select a ticket type first"));
+
+        let mut dialog = CreateDialog::new(TicketKind::Incident);
+        dialog.form_loaded(
+            crate::creation::parse_create_form(
+                crate::creation::tests::INCIDENT_FORM.as_bytes(),
+                TicketKind::Incident,
+            )
+            .unwrap(),
+        );
+        app.modal = Some(Modal::Create(Box::new(dialog)));
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let text = screen(&terminal);
+        for expected in [
+            "New incident",
+            "Ticket type           Incidents",
+            "* Channel",
+            "* Competence Center",
+            "  Affected user",
+            "(Enter opens $EDITOR)",
+            "[ Create… ]",
+        ] {
+            assert!(text.contains(expected), "{expected} missing in\n{text}");
+        }
     }
 }

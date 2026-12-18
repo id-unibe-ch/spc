@@ -141,6 +141,11 @@ pub struct Ticket {
     pub service_offering: Option<Reference>,
     #[serde(default, deserialize_with = "optional_reference")]
     pub business_service: Option<Reference>,
+    /// How the customer contacted the service desk (`contact_type`, shown as "Channel").
+    #[serde(default, deserialize_with = "nullable_string")]
+    pub contact_type: String,
+    #[serde(default, deserialize_with = "optional_reference")]
+    pub u_competence_center: Option<Reference>,
     /// Journal text, only used as a fallback source for the activity timeline.
     #[serde(default, deserialize_with = "nullable_string", skip_serializing)]
     pub comments_and_work_notes: String,

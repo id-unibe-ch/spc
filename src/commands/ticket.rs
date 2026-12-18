@@ -9,6 +9,7 @@ use termimad::MadSkin;
 use crate::actions::{self, Interaction, load_activity, load_images};
 use crate::activity::{ActivityEntry, activity_markdown};
 use crate::client::ServiceNowClient;
+use crate::creation::CreateField;
 use crate::credentials::KeyringCredentialStore;
 use crate::description::description_markdown;
 use crate::editor;
@@ -46,6 +47,8 @@ pub enum TicketAction {
     Reply(ReplyArgs),
     /// Resolve a ticket with a resolution code and notes
     Resolve(ResolveArgs),
+    /// Create a ticket (asks for missing values; always shows a preview)
+    Create(CreateArgs),
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
@@ -67,6 +70,7 @@ impl TicketCommand {
             TicketAction::WorkNote(args) => args.run(kind).await,
             TicketAction::Reply(args) => args.run(kind).await,
             TicketAction::Resolve(args) => args.run(kind).await,
+            TicketAction::Create(args) => args.run(kind).await,
         }
     }
 }
@@ -94,6 +98,16 @@ impl Interaction for Terminal {
             .items(&labels)
             .default(default)
             .interact_opt()?)
+    }
+
+    async fn input(&mut self, prompt: &str, initial: &str) -> anyhow::Result<Option<String>> {
+        Ok(Some(
+            dialoguer::Input::<String>::new()
+                .with_prompt(prompt)
+                .with_initial_text(initial)
+                .allow_empty(true)
+                .interact_text()?,
+        ))
     }
 
     async fn compose(
@@ -520,6 +534,64 @@ impl ResolveArgs {
     }
 }
 
+#[derive(Debug, Args)]
+pub struct CreateArgs {
+    /// Affected user: name to search for (picker if several match)
+    #[arg(long, value_name = "NAME")]
+    pub affected_user: Option<String>,
+    /// Channel the user contacted the service desk through (value or label)
+    #[arg(long, value_name = "CHANNEL")]
+    pub channel: Option<String>,
+    /// Short description (single line)
+    #[arg(long, short = 's', value_name = "TEXT")]
+    pub short_description: Option<String>,
+    /// Description (skips the editor; a preview is still shown)
+    #[arg(long, short = 'm', value_name = "TEXT")]
+    pub description: Option<String>,
+    /// Competence center (name or sys_id); limits the services to its domain
+    #[arg(long, value_name = "NAME")]
+    pub competence_center: Option<String>,
+    /// Business service of the competence center (name or sys_id)
+    #[arg(long, value_name = "NAME")]
+    pub service: Option<String>,
+    /// Service offering of the service (name or sys_id)
+    #[arg(long, value_name = "NAME")]
+    pub offering: Option<String>,
+    /// Assignment group (name or sys_id)
+    #[arg(long, value_name = "NAME")]
+    pub group: Option<String>,
+}
+
+impl CreateArgs {
+    fn input(self) -> actions::CreateInput {
+        let values = [
+            (CreateField::AffectedUser, self.affected_user),
+            (CreateField::Channel, self.channel),
+            (CreateField::CompetenceCenter, self.competence_center),
+            (CreateField::Service, self.service),
+            (CreateField::Offering, self.offering),
+            (CreateField::AssignmentGroup, self.group),
+        ]
+        .into_iter()
+        .filter_map(|(field, value)| value.map(|value| (field, value)))
+        .collect();
+        actions::CreateInput {
+            short_description: self.short_description,
+            description: self.description,
+            values,
+        }
+    }
+
+    pub async fn run(self, kind: TicketKind) -> anyhow::Result<()> {
+        require_terminal(
+            interactive_terminal(),
+            &format!("create the {}", kind.noun()),
+        )?;
+        actions::create(&client()?, kind, self.input(), &mut Terminal).await?;
+        Ok(())
+    }
+}
+
 fn interactive_terminal() -> bool {
     std::io::stdin().is_terminal() && std::io::stderr().is_terminal()
 }
@@ -621,6 +693,11 @@ fn metadata_rows(kind: TicketKind, ticket: &Ticket) -> Vec<(&'static str, String
         ),
         ("Service offering", reference(&ticket.service_offering, "-")),
         ("Business service", reference(&ticket.business_service, "-")),
+        ("Channel", text_or(&ticket.contact_type, "-")),
+        (
+            "Competence center",
+            reference(&ticket.u_competence_center, "-"),
+        ),
     ];
     if !kind.has_caller() {
         rows.retain(|(label, _)| *label != "Caller");
