@@ -43,6 +43,18 @@ cargo clippy --all-targets --all-features -- -D warnings
 
 Tests are predominantly module-local unit tests. HTTP behavior is tested with `mockito`; do not require a live portal for normal test runs. A useful CLI smoke check is `cargo run -- --help`.
 
+### Probing the live portal
+
+To inspect real ServiceNow request/response shapes, use the dev-only example `examples/probe.rs` (not shipped in the binary) instead of curl. It loads the token and cookie saved by `spc login` from the keychain (sharing `src/credentials.rs`), sends exactly one `GET` with the same headers/cookie as `ServiceNowClient`, and refuses URLs outside the portal origin. The status line goes to stderr, the body to stdout (JSON pretty-printed); non-2xx exits with 1.
+
+```sh
+cargo run -q --example probe -- /api/now/table/incident -q sysparm_limit=1 -q sysparm_fields=number,state
+cargo run -q --example probe -- /api/now/ui/user/current_user --include   # also print response headers
+cargo run -q --example probe -- '/some/page.do?sys_id=…' --raw            # body verbatim
+```
+
+`-q KEY=VALUE` is repeatable and URL-encoded automatically. If it fails with "no saved login", ask the user to run `spc login`.
+
 ## CI, releases, and Nix
 
 Only Linux (`x86_64`, `aarch64`) and macOS (`aarch64`) are supported.
@@ -72,4 +84,4 @@ On NixOS/home-manager, add the flake as an input and use `inputs.spc.packages.${
 - Activity streams are normalized to oldest-first order. If the portal stream is unavailable, fall back to `comments_and_work_notes` and warn the user.
 - Avoid exposing secrets in diagnostics: `LoginProfile` redacts token and cookie values in `Debug`, and saved credentials belong in the system keychain rather than repository files.
 - Use the existing `devenv.nix` git-hook configuration when changing code; it enables trailing-whitespace, large-file, JSON/YAML/TOML, shell shebang, Clippy, and rustfmt checks.
-- Never probe a live ServiceNow endpoint with a command that can alter backend data. Live probing is restricted to safe `GET` requests; use mocked HTTP tests for all other behavior.
+- Never probe a live ServiceNow endpoint with a command that can alter backend data. Live probing is restricted to safe `GET` requests (use `cargo run --example probe`); use mocked HTTP tests for all other behavior.
