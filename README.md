@@ -64,6 +64,20 @@ spc status
 
 The sign-in opens a native webview window. Once you finish signing in, `spc` saves your session securely in your system keychain.
 
+Passkeys do not work in that window. You can instead sign in with your
+normal browser and copy the session into `spc`:
+
+1. Sign in to the portal in your browser.
+2. Open the developer tools console on a portal page, enter `g_ck`, and copy the result (the token).
+3. Under Storage (Firefox) or Application → Cookies (Chrome, Safari), copy the
+   value of the `glide_user_activity` cookie for the portal.
+4. Run `spc login --manual https://your-service-portal.example` and paste both
+   values at the hidden prompts.
+
+`--token <G_CK>` and `--cookie <VALUE>` pass the values directly and imply
+`--manual`, but they stay in your shell history. `spc` checks the values with
+the portal before saving them.
+
 `spc info` checks the saved login. `spc status` shows your 20 newest active
 incidents and UniBe cases assigned directly to you, plus 20 per type assigned
 to your groups (without repeating your own tickets). Sections appear side by
