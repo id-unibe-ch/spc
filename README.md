@@ -16,9 +16,9 @@ If you have [Nix](https://nixos.org/download/) installed, add `spc` to your user
 nix profile install github:id-unibe-ch/spc
 ```
 
-Nix installs include Google Chrome and a matching ChromeDriver for `spc login`.
-Google Chrome has an unfree license; this flake permits it only for that package.
-Compatible browser and driver executables already on your `PATH` take precedence.
+`spc login` uses a native webview: GTK3 and WebKitGTK 4.1 on Linux, and
+WKWebView on macOS. Nix supplies the Linux webview libraries; no browser or
+driver is needed.
 
 Or try it without installing:
 
@@ -40,8 +40,17 @@ Extract the archive, then put the `spc` program somewhere on your `PATH`, such a
 
 ## Requirements for release archives
 
-If you install a standalone release archive instead of using Nix, install
-**Google Chrome** and make **ChromeDriver** available on your `PATH`.
+Standalone Linux release archives dynamically link against **GTK3** and
+**WebKitGTK 4.1**. Install your distribution's GTK3 and WebKitGTK 4.1 runtime
+packages (for example, `libgtk-3-0` and `libwebkit2gtk-4.1-0` on Ubuntu 22.04)
+plus `glib-networking`, which WebKitGTK needs to load HTTPS pages, and run
+`spc login` in a graphical desktop session. On macOS, WKWebView is
+provided by the operating system; no additional browser or driver is needed.
+
+To build from source on Linux, install the GTK3 and WebKitGTK 4.1 development
+packages (on Ubuntu: `libgtk-3-dev` and `libwebkit2gtk-4.1-dev`) and
+`pkg-config`. On macOS, build with the Apple SDK, which provides the WebKit
+framework.
 
 ## Your first steps
 
@@ -53,7 +62,8 @@ spc info
 spc status
 ```
 
-The sign-in opens a browser. Once you finish signing in, `spc` saves your session securely in your system keychain.
+The sign-in opens a native webview window. Once you finish signing in, `spc` saves your session securely in your system keychain.
+
 `spc info` checks the saved login. `spc status` shows your 20 newest active
 incidents and UniBe cases assigned directly to you, plus 20 per type assigned
 to your groups (without repeating your own tickets). Sections appear side by

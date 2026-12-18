@@ -26,6 +26,10 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+      - name: Install Linux webview development libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libgtk-3-dev libwebkit2gtk-4.1-dev pkg-config
       - run: cargo fmt -- --check
       - run: cargo clippy --locked --all-targets --all-features -- -D warnings
 
@@ -46,6 +50,14 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - name: Install Linux webview development libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libgtk-3-dev libwebkit2gtk-4.1-dev pkg-config
+      - name: Check macOS WKWebView SDK
+        if: runner.os == 'macOS'
+        run: test -d "$(xcrun --sdk macosx --show-sdk-path)/System/Library/Frameworks/WebKit.framework"
       - run: cargo test --locked
       - run: cargo build --locked --release
       - run: ./target/release/spc --help
@@ -68,12 +80,3 @@ jobs:
       - run: nix flake check -L
       - run: nix build -L
       - run: ./result/bin/spc --help
-      - name: Check bundled browser and driver
-        run: |
-          grep -q 'SPC_CHROME_BINARY' ./result/bin/spc
-          browser=$(grep -oE '/nix/store/[^/]+-google-chrome-[^/]+/bin/google-chrome-stable' ./result/bin/spc | head -n 1)
-          driver_dir=$(grep -oE '/nix/store/[^/]+-chromedriver-[^/]+/bin' ./result/bin/spc | head -n 1)
-          test -x "$browser"
-          test -x "$driver_dir/chromedriver"
-          nix-store --query --requisites ./result | grep -q 'google-chrome-'
-          nix-store --query --requisites ./result | grep -q 'chromedriver-'

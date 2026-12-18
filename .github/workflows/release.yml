@@ -32,6 +32,15 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
+      - name: Install Linux webview development libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libgtk-3-dev libwebkit2gtk-4.1-dev pkg-config
+      - name: Check macOS WKWebView SDK
+        if: runner.os == 'macOS'
+        run: test -d "$(xcrun --sdk macosx --show-sdk-path)/System/Library/Frameworks/WebKit.framework"
+
       - name: Set Cargo.toml version from release tag
         shell: bash
         run: |

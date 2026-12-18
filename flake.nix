@@ -17,12 +17,6 @@
 
       mkSpc =
         pkgs:
-        let
-          browserPkgs = import nixpkgs {
-            system = pkgs.stdenv.hostPlatform.system;
-            config.allowUnfreePredicate = pkg: lib.getName pkg == "google-chrome";
-          };
-        in
         pkgs.rustPlatform.buildRustPackage {
           pname = cargoToml.package.name;
           inherit (cargoToml.package) version;
@@ -38,28 +32,27 @@
 
           cargoLock.lockFile = ./Cargo.lock;
 
-          buildInputs = [ pkgs.aws-lc ];
+          buildInputs = [
+            pkgs.aws-lc
+          ]
+          ++ lib.optionals pkgs.stdenv.hostPlatform.isLinux [
+            pkgs.gtk3
+            pkgs.webkitgtk_4_1
+            # TLS backend for WebKitGTK; without it HTTPS pages stay blank.
+            pkgs.glib-networking
+          ];
+          # Darwin's stdenv provides the Apple SDK frameworks for WKWebView.
+          # wrapGAppsHook3 exposes glib-networking and GSettings schemas at runtime.
           nativeBuildInputs = [
             pkgs.pkg-config
-            pkgs.makeWrapper
-          ];
+          ]
+          ++ lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.wrapGAppsHook3 ];
           # The HTTP client loads the system CA store even for local mock servers.
           nativeCheckInputs = [ pkgs.cacert ];
           # Nix may run builders on a zero-width pseudo-terminal, which makes
           # comfy-table wrap every cell; give table-rendering tests a real width.
           preCheck = ''
             if [ -t 1 ]; then stty cols 200 rows 50 <&1 2>/dev/null || true; fi
-          '';
-
-          postInstall = ''
-            wrapProgram $out/bin/spc \
-              --set-default SPC_CHROME_BINARY ${lib.getExe browserPkgs.google-chrome} \
-              --suffix PATH : ${
-                lib.makeBinPath [
-                  browserPkgs.google-chrome
-                  browserPkgs.chromedriver
-                ]
-              }
           '';
 
           meta = {

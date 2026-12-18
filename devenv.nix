@@ -6,9 +6,17 @@
 {
   packages = [
     pkgs.git
-    pkgs.google-chrome
-    pkgs.chromedriver
+  ]
+  ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [
+    pkgs.pkg-config
+    pkgs.gtk3
+    pkgs.webkitgtk_4_1
+    pkgs.glib-networking
   ];
+  # WebKitGTK needs glib-networking's TLS module to load HTTPS pages.
+  enterShell = pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
+    export GIO_EXTRA_MODULES="${pkgs.glib-networking}/lib/gio/modules''${GIO_EXTRA_MODULES:+:$GIO_EXTRA_MODULES}"
+  '';
   languages.rust.enable = true;
 
   git-hooks.hooks = {
