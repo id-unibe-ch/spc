@@ -3,7 +3,7 @@
 use ansi_to_tui::IntoText;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Flex, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style, Stylize};
+use ratatui::style::{Style, Stylize};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{
     Block, BorderType, Cell, Clear, List, ListItem, ListState, Paragraph, Row, Table, Wrap,
@@ -16,6 +16,7 @@ use super::create::{CreateDialog, Row as CreateRow};
 use super::detail;
 use super::filter::{self, EMPTY_LABEL, FilterDialog, Row as FilterRow};
 use super::picker::Picker;
+use super::theme::Theme;
 use crate::commands::ticket::image_label;
 use crate::creation::CreateField;
 use crate::images::ImageRef;
@@ -49,18 +50,18 @@ const KEY_HELP: &[(&str, &str)] = &[
     ("q / Ctrl-C", "quit"),
 ];
 
-fn pane(title: impl Into<Line<'static>>, focused: bool) -> Block<'static> {
+fn pane(title: impl Into<Line<'static>>, focused: bool, theme: &Theme) -> Block<'static> {
     let block = Block::bordered().title(title);
     if focused {
         block
             .border_type(BorderType::Thick)
-            .border_style(Style::default().fg(Color::Cyan))
+            .border_style(Style::default().fg(theme.focused_border))
     } else {
-        block.border_style(Style::default().fg(Color::DarkGray))
+        block.border_style(Style::default().fg(theme.unfocused_border))
     }
 }
 
-pub fn draw(frame: &mut Frame, app: &mut App) {
+pub fn draw(frame: &mut Frame, app: &mut App, theme: &Theme) {
     let [main, status] =
         Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(frame.area());
     let [kinds, list, detail] = Layout::horizontal([
@@ -70,18 +71,18 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     ])
     .areas(main);
 
-    draw_kinds(frame, app, kinds);
-    draw_list(frame, app, list);
-    draw_detail(frame, app, detail);
-    draw_status(frame, app, status);
-    draw_modal(frame, app);
+    draw_kinds(frame, app, kinds, theme);
+    draw_list(frame, app, list, theme);
+    draw_detail(frame, app, detail, theme);
+    draw_status(frame, app, status, theme);
+    draw_modal(frame, app, theme);
 }
 
-fn draw_kinds(frame: &mut Frame, app: &App, area: Rect) {
-    let mut items = vec![ListItem::new("Built-in").style(Style::default().fg(Color::Cyan).bold())];
+fn draw_kinds(frame: &mut Frame, app: &App, area: Rect, theme: &Theme) {
+    let mut items = vec![ListItem::new("Built-in").style(Style::default().fg(theme.accent).bold())];
     for (index, source) in app.sources.iter().enumerate() {
         if index == 2 {
-            items.push(ListItem::new("My lists").style(Style::default().fg(Color::Cyan).bold()));
+            items.push(ListItem::new("My lists").style(Style::default().fg(theme.accent).bold()));
         }
         let label = if source.saved.is_some() {
             source.label.clone()
@@ -93,19 +94,19 @@ fn draw_kinds(frame: &mut Frame, app: &App, area: Rect) {
         };
         let item = ListItem::new(label);
         items.push(if source.kind == SourceKind::Unsupported {
-            item.style(Style::default().fg(Color::DarkGray))
+            item.style(Style::default().fg(theme.disabled))
         } else {
             item
         });
     }
     if app.sources.len() == 2 {
-        items.push(ListItem::new("My lists").style(Style::default().fg(Color::Cyan).bold()));
+        items.push(ListItem::new("My lists").style(Style::default().fg(theme.accent).bold()));
     }
     let selected = app.kind + if app.kind < 2 { 1 } else { 2 };
     let mut state = ListState::default().with_selected(Some(selected));
     let list = List::new(items)
-        .block(pane(" Sources ", app.focus == Focus::Kinds))
-        .highlight_style(Style::default().add_modifier(Modifier::REVERSED));
+        .block(pane(" Sources ", app.focus == Focus::Kinds, theme))
+        .highlight_style(theme.selected_style(true));
     frame.render_stateful_widget(list, area, &mut state);
 }
 
@@ -116,7 +117,7 @@ fn reference(reference: &Option<Reference>) -> String {
         .unwrap_or_default()
 }
 
-fn draw_list(frame: &mut Frame, app: &mut App, area: Rect) {
+fn draw_list(frame: &mut Frame, app: &mut App, area: Rect, theme: &Theme) {
     let focused = app.focus == Focus::List;
     let list = &mut app.lists[app.kind];
     let sort = list.query.sort;
@@ -146,14 +147,19 @@ fn draw_list(frame: &mut Frame, app: &mut App, area: Rect) {
     } else {
         summary
     };
-    let block = pane(title, focused).title_bottom(Line::from(format!(" {summary} · {state} ")));
+    let block =
+        pane(title, focused, theme).title_bottom(Line::from(format!(" {summary} · {state} ")));
     let inner = block.inner(area);
     app.list_height = usize::from(inner.height.saturating_sub(1));
 
     if let Some(error) = &list.error
         && list.rows.is_empty()
     {
-        let paragraph = Paragraph::new(error.clone().red()).wrap(Wrap { trim: false });
+        let paragraph = Paragraph::new(Span::styled(
+            error.clone(),
+            Style::default().fg(theme.error),
+        ))
+        .wrap(Wrap { trim: false });
         frame.render_widget(paragraph.block(block), area);
         return;
     }
@@ -199,9 +205,9 @@ fn draw_list(frame: &mut Frame, app: &mut App, area: Rect) {
         widths.insert(1, Constraint::Length(11));
     }
     let highlight = if focused {
-        Style::default().add_modifier(Modifier::REVERSED)
+        theme.selected_style(true)
     } else {
-        Style::default().bg(Color::DarkGray)
+        theme.selected_style(false)
     };
     let table = Table::new(rows, widths)
         .header(header)
@@ -211,23 +217,27 @@ fn draw_list(frame: &mut Frame, app: &mut App, area: Rect) {
     frame.render_stateful_widget(table, area, &mut list.table);
 }
 
-fn draw_detail(frame: &mut Frame, app: &mut App, area: Rect) {
+fn draw_detail(frame: &mut Frame, app: &mut App, area: Rect, theme: &Theme) {
     let focused = app.focus == Focus::Detail;
     let graphics = app.graphics();
     let Some(view) = &mut app.detail else {
-        let block = pane(" Detail ", focused);
+        let block = pane(" Detail ", focused, theme);
         frame.render_widget(Paragraph::new("No ticket selected.").block(block), area);
         return;
     };
     let suffix = if view.loading { " (loading…)" } else { "" };
-    let block = pane(format!(" {}{suffix} ", view.number), focused);
+    let block = pane(format!(" {}{suffix} ", view.number), focused, theme);
     let inner = block.inner(area);
     frame.render_widget(block, area);
     app.detail_height = usize::from(inner.height);
 
     if let Some(error) = &view.error {
         let text = format!("Could not load {}: {error}", view.number);
-        frame.render_widget(Paragraph::new(text.red()).wrap(Wrap { trim: false }), inner);
+        frame.render_widget(
+            Paragraph::new(Span::styled(text, Style::default().fg(theme.error)))
+                .wrap(Wrap { trim: false }),
+            inner,
+        );
         return;
     }
     let Some(content) = &view.content else {
@@ -254,16 +264,16 @@ fn draw_detail(frame: &mut Frame, app: &mut App, area: Rect) {
     frame.render_widget(Paragraph::new(visible), inner);
 }
 
-fn note_span(note: &Note) -> Span<'static> {
+fn note_span(note: &Note, theme: &Theme) -> Span<'static> {
     match note {
         Note::Info(text) => Span::raw(text.clone()),
         Note::Warning(text) => {
-            Span::styled(format!("⚠ {text}"), Style::default().fg(Color::Yellow))
+            Span::styled(format!("⚠ {text}"), Style::default().fg(theme.warning))
         }
     }
 }
 
-fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
+fn draw_status(frame: &mut Frame, app: &App, area: Rect, theme: &Theme) {
     let hints = "? help · f filter · s sort · / search · r reload · q quit ";
     let [left, right] = Layout::horizontal([
         Constraint::Fill(1),
@@ -273,10 +283,10 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
     let status = if let Some(action) = &app.action {
         Line::from(Span::styled(
             format!(" ⏳ {action}…"),
-            Style::default().fg(Color::Cyan),
+            Style::default().fg(theme.accent),
         ))
     } else if let Some(note) = &app.status {
-        Line::from(vec![Span::raw(" "), note_span(note)])
+        Line::from(vec![Span::raw(" "), note_span(note, theme)])
     } else {
         Line::default()
     };
@@ -295,7 +305,7 @@ fn popup(area: Rect, width: u16, height: u16) -> Rect {
     area
 }
 
-fn draw_modal(frame: &mut Frame, app: &mut App) {
+fn draw_modal(frame: &mut Frame, app: &mut App, theme: &Theme) {
     let area = frame.area();
     let Some(modal) = &mut app.modal else {
         return;
@@ -343,10 +353,10 @@ fn draw_modal(frame: &mut Frame, app: &mut App) {
             );
         }
         Modal::Sort(picker) | Modal::OpenImage(picker) | Modal::Pick { picker, .. } => {
-            draw_picker(frame, picker, area);
+            draw_picker(frame, picker, area, theme);
         }
-        Modal::Filter(dialog) => draw_filter(frame, dialog, area),
-        Modal::Create(dialog) => draw_create(frame, dialog, area),
+        Modal::Filter(dialog) => draw_filter(frame, dialog, area, theme),
+        Modal::Create(dialog) => draw_create(frame, dialog, area, theme),
         Modal::Confirm {
             preview,
             prompt,
@@ -375,7 +385,7 @@ fn draw_modal(frame: &mut Frame, app: &mut App) {
         } => {
             let lines: Vec<Line> = notes
                 .iter()
-                .map(|note| Line::from(note_span(note)))
+                .map(|note| Line::from(note_span(note, theme)))
                 .collect();
             let rect = popup(area, 90, lines.len() as u16 * 2 + 4);
             frame.render_widget(Clear, rect);
@@ -390,11 +400,11 @@ fn draw_modal(frame: &mut Frame, app: &mut App) {
                 rect,
             );
         }
-        Modal::Images(viewer) => draw_viewer(frame, viewer, area),
+        Modal::Images(viewer) => draw_viewer(frame, viewer, area, theme),
     }
 }
 
-fn draw_viewer(frame: &mut Frame, viewer: &mut ImageViewer, area: Rect) {
+fn draw_viewer(frame: &mut Frame, viewer: &mut ImageViewer, area: Rect, theme: &Theme) {
     let rect = popup(
         area,
         area.width.saturating_sub(4),
@@ -411,7 +421,11 @@ fn draw_viewer(frame: &mut Frame, viewer: &mut ImageViewer, area: Rect) {
     viewer.area = Some(inner);
     if let Some(error) = &viewer.error {
         frame.render_widget(
-            Paragraph::new(error.clone().red()).wrap(Wrap { trim: false }),
+            Paragraph::new(Span::styled(
+                error.clone(),
+                Style::default().fg(theme.error),
+            ))
+            .wrap(Wrap { trim: false }),
             inner,
         );
         return;
@@ -424,7 +438,7 @@ fn draw_viewer(frame: &mut Frame, viewer: &mut ImageViewer, area: Rect) {
     }
 }
 
-fn draw_picker(frame: &mut Frame, picker: &Picker, area: Rect) {
+fn draw_picker(frame: &mut Frame, picker: &Picker, area: Rect, theme: &Theme) {
     let rows = picker.rows();
     let height = (rows.len() as u16 + 5).clamp(8, area.height.saturating_sub(4).max(8));
     let rect = popup(area, 80, height);
@@ -442,7 +456,7 @@ fn draw_picker(frame: &mut Frame, picker: &Picker, area: Rect) {
     let [query, list] = Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(inner);
     frame.render_widget(
         Paragraph::new(Line::from(vec![
-            Span::styled("› ", Style::default().fg(Color::Cyan)),
+            Span::styled("› ", Style::default().fg(theme.accent)),
             Span::raw(format!("{}█", picker.query.text)),
         ])),
         query,
@@ -472,7 +486,7 @@ fn draw_picker(frame: &mut Frame, picker: &Picker, area: Rect) {
     .areas(list);
     let mut state = ListState::default().with_selected((!rows.is_empty()).then_some(picker.cursor));
     frame.render_stateful_widget(
-        List::new(items).highlight_style(Style::default().add_modifier(Modifier::REVERSED)),
+        List::new(items).highlight_style(theme.selected_style(true)),
         list,
         &mut state,
     );
@@ -481,7 +495,7 @@ fn draw_picker(frame: &mut Frame, picker: &Picker, area: Rect) {
     }
 }
 
-fn draw_filter(frame: &mut Frame, dialog: &FilterDialog, area: Rect) {
+fn draw_filter(frame: &mut Frame, dialog: &FilterDialog, area: Rect, theme: &Theme) {
     let rows = dialog.rows();
     let rect = popup(area, 90, rows.len() as u16 + 4);
     frame.render_widget(Clear, rect);
@@ -509,7 +523,7 @@ fn draw_filter(frame: &mut Frame, dialog: &FilterDialog, area: Rect) {
                 FilterRow::Column(column) => filter_line(dialog, *column, selected),
             };
             if selected {
-                line.patch_style(Style::default().add_modifier(Modifier::REVERSED))
+                line.patch_style(theme.selected_style(true))
             } else {
                 line
             }
@@ -519,11 +533,11 @@ fn draw_filter(frame: &mut Frame, dialog: &FilterDialog, area: Rect) {
     all.insert(0, Line::default());
     frame.render_widget(Paragraph::new(all).block(block), rect);
     if let Some((_, picker)) = &dialog.multi {
-        draw_picker(frame, picker, area);
+        draw_picker(frame, picker, area, theme);
     }
 }
 
-fn draw_create(frame: &mut Frame, dialog: &CreateDialog, area: Rect) {
+fn draw_create(frame: &mut Frame, dialog: &CreateDialog, area: Rect, theme: &Theme) {
     let rows = dialog.rows();
     let mut lines = vec![Line::default()];
     for (index, row) in rows.iter().enumerate() {
@@ -537,7 +551,7 @@ fn draw_create(frame: &mut Frame, dialog: &CreateDialog, area: Rect) {
             CreateRow::Field(field) => create_line(dialog, *field, index == dialog.cursor),
         };
         lines.push(if index == dialog.cursor {
-            line.patch_style(Style::default().add_modifier(Modifier::REVERSED))
+            line.patch_style(theme.selected_style(true))
         } else {
             line
         });
@@ -549,7 +563,10 @@ fn draw_create(frame: &mut Frame, dialog: &CreateDialog, area: Rect) {
     }
     if let Some(error) = &dialog.error {
         lines.push(Line::default());
-        lines.push(Line::from(format!("  {error}").red()));
+        lines.push(Line::from(Span::styled(
+            format!("  {error}"),
+            Style::default().fg(theme.error),
+        )));
     }
     lines.push(Line::default());
     lines.push(Line::from(
@@ -567,7 +584,7 @@ fn draw_create(frame: &mut Frame, dialog: &CreateDialog, area: Rect) {
         rect,
     );
     if let Some(open) = &dialog.picker {
-        draw_picker(frame, &open.picker, area);
+        draw_picker(frame, &open.picker, area, theme);
     }
 }
 
@@ -630,6 +647,7 @@ mod tests {
 
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
+    use ratatui::style::Color;
     use tokio::sync::mpsc;
 
     use super::*;
@@ -661,6 +679,11 @@ mod tests {
         let user: CurrentUser = serde_json::from_str("{}").unwrap();
         let (tx, _rx) = mpsc::unbounded_channel();
         let mut app = App::new(client, tx, &user, None);
+        let theme = Theme {
+            focused_border: Color::Rgb(243, 169, 50),
+            ..Theme::default()
+        };
+        app.focus = Focus::Kinds;
         let row: TicketSummary = serde_json::from_str(
             r#"{"number":"INC0001","short_description":"Printer jam","state":"New","priority":"3","assignment_group":{"display_value":"Desk"}}"#,
         )
@@ -671,7 +694,10 @@ mod tests {
         app.lists[0].table.select(Some(0));
 
         let mut terminal = Terminal::new(TestBackend::new(160, 30)).unwrap();
-        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+        assert_eq!(terminal.backend().buffer()[(0, 0)].fg, theme.focused_border);
         let text = screen(&terminal);
         for expected in [
             "Incidents",
@@ -700,7 +726,9 @@ mod tests {
                 fixed_query: String::new(),
             },
         ])));
-        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
         let text = screen(&terminal);
         assert!(text.contains("Built-in"));
         assert!(text.contains("My lists"));
@@ -713,7 +741,9 @@ mod tests {
                 .unwrap(),
         ));
         app.lists[2].table.select(Some(0));
-        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
         let text = screen(&terminal);
         assert!(text.contains("Type"));
         assert!(text.contains("UniBe case"));
@@ -723,7 +753,9 @@ mod tests {
             &ListQuery::active(),
             false,
         ))));
-        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
         let text = screen(&terminal);
         for expected in [
             "[x] Active tickets only",
@@ -738,7 +770,9 @@ mod tests {
             &ListQuery::default(),
             true,
         ))));
-        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
         let text = screen(&terminal);
         assert!(text.contains("Ticket type         All"));
         assert!(text.contains("select a ticket type first"));
@@ -752,7 +786,9 @@ mod tests {
             .unwrap(),
         );
         app.modal = Some(Modal::Create(Box::new(dialog)));
-        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
         let text = screen(&terminal);
         for expected in [
             "New incident",

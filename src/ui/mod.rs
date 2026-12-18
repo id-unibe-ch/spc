@@ -7,6 +7,7 @@ mod detail;
 mod filter;
 mod picker;
 mod render;
+mod theme;
 
 use std::io::{IsTerminal, stdout};
 use std::sync::Arc;
@@ -29,6 +30,7 @@ use app::{App, Compose};
 use crate::client::ServiceNowClient;
 use crate::credentials::KeyringCredentialStore;
 use crate::editor;
+use theme::Theme;
 
 const INPUT_POLL: Duration = Duration::from_millis(50);
 
@@ -36,6 +38,13 @@ pub async fn run() -> anyhow::Result<()> {
     if !std::io::stdin().is_terminal() || !stdout().is_terminal() {
         bail!("`spc ui` needs an interactive terminal");
     }
+    let theme = match Theme::load() {
+        Ok(theme) => theme,
+        Err(error) => {
+            eprintln!("Warning: {error:#}; using the built-in TUI theme");
+            Theme::default()
+        }
+    };
     let profile =
         KeyringCredentialStore::load().context("no saved session; run `spc login` first")?;
     let client = Arc::new(ServiceNowClient::new(&profile)?);
@@ -45,7 +54,7 @@ pub async fn run() -> anyhow::Result<()> {
         .context("the saved session is not valid; run `spc login` again")?;
 
     let mut terminal = ratatui::init();
-    let result = run_app(&mut terminal, client, &user).await;
+    let result = run_app(&mut terminal, client, &user, &theme).await;
     ratatui::restore();
     result
 }
@@ -60,6 +69,7 @@ async fn run_app(
     terminal: &mut DefaultTerminal,
     client: Arc<ServiceNowClient>,
     user: &crate::client::CurrentUser,
+    theme: &Theme,
 ) -> anyhow::Result<()> {
     // Must run before the input thread starts reading stdin.
     let graphics = image_picker();
@@ -69,7 +79,7 @@ async fn run_app(
     app.start();
 
     loop {
-        terminal.draw(|frame| render::draw(frame, &mut app))?;
+        terminal.draw(|frame| render::draw(frame, &mut app, theme))?;
         app.after_draw();
         if app.quit {
             return Ok(());
