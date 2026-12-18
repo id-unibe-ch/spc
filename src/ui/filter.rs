@@ -197,7 +197,8 @@ impl FilterDialog {
                     self.query.ticket_type = match self.query.ticket_type {
                         None => Some(TicketKind::Incident),
                         Some(TicketKind::Incident) => Some(TicketKind::UniBeCase),
-                        Some(TicketKind::UniBeCase) => None,
+                        Some(TicketKind::UniBeCase) => Some(TicketKind::IncidentTask),
+                        Some(TicketKind::IncidentTask) => None,
                     };
                     self.query.filters.remove(&Column::State);
                     FilterOutcome::None
@@ -394,6 +395,9 @@ mod tests {
         dialog.handle(key(KeyCode::Enter));
         assert_eq!(dialog.ticket_type(), Some(TicketKind::UniBeCase));
         assert!(!dialog.query().filters.contains_key(&Column::State));
+        dialog.handle(key(KeyCode::Enter));
+        assert_eq!(dialog.ticket_type(), Some(TicketKind::IncidentTask));
+        assert!(dialog.state_enabled());
         dialog.handle(key(KeyCode::Enter));
         assert_eq!(dialog.ticket_type(), None);
         assert!(!dialog.state_enabled());

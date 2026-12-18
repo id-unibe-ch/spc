@@ -338,6 +338,7 @@ pub(crate) fn parse_field(fields: &Value, name: &str) -> anyhow::Result<Assignme
         .and_then(|ed| ed.get("qualifier"))
         .and_then(Value::as_str)
         .or_else(|| field.get("reference_qual").and_then(Value::as_str))
+        .map(literal_qualifier)
         .unwrap_or_default()
         .to_owned();
     if qualifier.chars().any(char::is_control) {
@@ -464,6 +465,22 @@ pub fn find_me<'a>(
         .iter()
         .find(|user| user.sys_id == user_sys_id)
         .with_context(|| format!("you cannot be assigned to {} of {group}", kind.plural()))
+}
+
+/// Unwraps qualifiers that are a quoted string literal in JavaScript
+/// (`javascript:'active=true'`), which ServiceNow returns unevaluated; others are kept.
+pub fn literal_qualifier(qualifier: &str) -> &str {
+    let trimmed = qualifier.trim();
+    trimmed
+        .strip_prefix("javascript:")
+        .map(|script| script.trim().trim_end_matches(';').trim_end())
+        .and_then(|script| {
+            ['\'', '"'].into_iter().find_map(|quote| {
+                let inner = script.strip_prefix(quote)?.strip_suffix(quote)?;
+                (!inner.contains(quote) && !inner.contains('\\')).then_some(inner)
+            })
+        })
+        .unwrap_or(trimmed)
 }
 
 /// Joins a server-provided qualifier with additional encoded-query terms.
@@ -748,6 +765,18 @@ mod tests {
         );
         assert_eq!(normalize_work_note("  custom  ").unwrap(), "custom");
         assert!(normalize_work_note(" \n ").is_err());
+    }
+
+    #[test]
+    fn unwraps_literal_javascript_qualifiers() {
+        assert_eq!(literal_qualifier("javascript:'active=true'"), "active=true");
+        assert_eq!(literal_qualifier(" javascript: \"a=b^c=d\"; "), "a=b^c=d");
+        assert_eq!(literal_qualifier("javascript:x('a')"), "javascript:x('a')");
+        assert_eq!(
+            literal_qualifier("javascript:'a' + 'b'"),
+            "javascript:'a' + 'b'"
+        );
+        assert_eq!(literal_qualifier("roles=itil"), "roles=itil");
     }
 
     #[test]

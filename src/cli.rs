@@ -1,10 +1,13 @@
 use clap::{Parser, Subcommand};
 
 use crate::commands::{
-    info::InfoCommand, login::LoginCommand, logout::LogoutCommand, status::StatusCommand,
-    ticket::TicketCommand, ui::UiCommand,
+    info::InfoCommand,
+    login::LoginCommand,
+    logout::LogoutCommand,
+    status::StatusCommand,
+    ticket::{CaseCommand, IncidentCommand, TaskCommand},
+    ui::UiCommand,
 };
-use crate::ticket::TicketKind;
 
 #[derive(Debug, Parser)]
 #[command(version, about = "Service portal CLI")]
@@ -24,9 +27,11 @@ pub enum Command {
     /// Show active tickets assigned to you and your groups
     Status(StatusCommand),
     /// Manage incidents
-    Incident(TicketCommand),
+    Incident(IncidentCommand),
     /// Manage UniBe cases
-    Case(TicketCommand),
+    Case(CaseCommand),
+    /// Manage incident tasks (TASK…)
+    Task(TaskCommand),
     /// Browse and work on tickets in a terminal UI
     Ui(UiCommand),
 }
@@ -38,8 +43,9 @@ impl Command {
             Command::Logout(cmd) => cmd.run().await,
             Command::Info(cmd) => cmd.run().await,
             Command::Status(cmd) => cmd.run().await,
-            Command::Incident(cmd) => cmd.run(TicketKind::Incident).await,
-            Command::Case(cmd) => cmd.run(TicketKind::UniBeCase).await,
+            Command::Incident(cmd) => cmd.run().await,
+            Command::Case(cmd) => cmd.run().await,
+            Command::Task(cmd) => cmd.run().await,
             Command::Ui(cmd) => cmd.run().await,
         }
     }
@@ -106,6 +112,41 @@ mod tests {
             Cli::try_parse_from(["spc", "incident", "images", "INC001", "--open", "0"]).is_err()
         );
         assert!(Cli::try_parse_from(["spc", "incident", "images"]).is_err());
+    }
+
+    #[test]
+    fn tasks_support_only_their_actions_and_links_are_per_kind() {
+        for args in [
+            &["spc", "task", "list", "--assigned-to-me"][..],
+            &["spc", "task", "show", "TASK001", "--format", "json"],
+            &["spc", "task", "work-note", "TASK001", "-m", "x"],
+            &["spc", "task", "assignment-group", "TASK001"],
+            &["spc", "task", "assigned-to", "TASK001", "--me"],
+            &["spc", "task", "resolve", "TASK001"],
+            &[
+                "spc",
+                "incident",
+                "create-task",
+                "INC001",
+                "--group",
+                "Desk",
+            ],
+            &["spc", "case", "create-incident", "UniBe001", "-s", "x"],
+            &["spc", "incident", "create"],
+        ] {
+            assert!(Cli::try_parse_from(args).is_ok(), "{args:?}");
+        }
+        for args in [
+            &["spc", "task", "reply", "TASK001"][..],
+            &["spc", "task", "categorize", "TASK001"],
+            &["spc", "task", "images", "TASK001"],
+            &["spc", "task", "create"],
+            &["spc", "case", "create-task", "UniBe001"],
+            &["spc", "incident", "create-incident", "INC001"],
+            &["spc", "incident", "create-task"],
+        ] {
+            assert!(Cli::try_parse_from(args).is_err(), "{args:?}");
+        }
     }
 
     #[test]

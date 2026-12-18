@@ -2,11 +2,35 @@ use anyhow::{Context, bail};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
+use crate::creation::CreateField;
+use crate::images::is_valid_sys_id;
+
 /// The ServiceNow task tables `spc` works with; everything table-specific is derived from here.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TicketKind {
     Incident,
     UniBeCase,
+    /// A task of an incident (`TASK…`), assigned to another group.
+    IncidentTask,
+}
+
+/// How a kind is resolved.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ResolutionStyle {
+    /// State "Resolved" plus a resolution code in this choice field and `close_notes`.
+    Code(&'static str),
+    /// A chosen closing state (one of these values) plus `close_notes`.
+    CloseState(&'static [&'static str]),
+}
+
+impl ResolutionStyle {
+    /// What the user picks when resolving, e.g. "resolution code".
+    pub fn choice_label(self) -> &'static str {
+        match self {
+            Self::Code(_) => "resolution code",
+            Self::CloseState(_) => "closing state",
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -22,11 +46,18 @@ impl ListedTicket {
 }
 
 impl TicketKind {
+    pub const ALL: [TicketKind; 3] = [Self::Incident, Self::UniBeCase, Self::IncidentTask];
+
     pub fn table(self) -> &'static str {
         match self {
             Self::Incident => "incident",
             Self::UniBeCase => "sn_customerservice_unibe_case",
+            Self::IncidentTask => "incident_task",
         }
+    }
+
+    pub fn from_table(table: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|kind| kind.table() == table)
     }
 
     /// Singular name used in messages, e.g. "incident".
@@ -34,6 +65,7 @@ impl TicketKind {
         match self {
             Self::Incident => "incident",
             Self::UniBeCase => "UniBe case",
+            Self::IncidentTask => "incident task",
         }
     }
 
@@ -41,6 +73,7 @@ impl TicketKind {
         match self {
             Self::Incident => "incidents",
             Self::UniBeCase => "UniBe cases",
+            Self::IncidentTask => "incident tasks",
         }
     }
 
@@ -49,14 +82,87 @@ impl TicketKind {
         match self {
             Self::Incident => "incident",
             Self::UniBeCase => "case",
+            Self::IncidentTask => "task",
         }
     }
 
-    /// Choice field holding the resolution code.
-    pub fn resolution_code_field(self) -> &'static str {
+    pub fn resolution(self) -> ResolutionStyle {
         match self {
-            Self::Incident => "close_code",
-            Self::UniBeCase => "resolution_code",
+            Self::Incident => ResolutionStyle::Code("close_code"),
+            Self::UniBeCase => ResolutionStyle::Code("resolution_code"),
+            // Closed Complete, Closed Incomplete, Closed Skipped.
+            Self::IncidentTask => ResolutionStyle::CloseState(&["3", "4", "7"]),
+        }
+    }
+
+    /// Choice field holding the resolution code, if the kind has one.
+    pub fn resolution_code_field(self) -> Option<&'static str> {
+        match self.resolution() {
+            ResolutionStyle::Code(field) => Some(field),
+            ResolutionStyle::CloseState(_) => None,
+        }
+    }
+
+    /// Whether customer-visible comments can be sent.
+    pub fn supports_reply(self) -> bool {
+        !matches!(self, Self::IncidentTask)
+    }
+
+    /// Whether service, offering, and group are changed together (`categorize`).
+    pub fn supports_categorize(self) -> bool {
+        !matches!(self, Self::IncidentTask)
+    }
+
+    /// Whether description images and attachments are shown.
+    pub fn supports_images(self) -> bool {
+        !matches!(self, Self::IncidentTask)
+    }
+
+    /// Whether records are created on their own (tasks are created from an incident).
+    pub fn supports_create(self) -> bool {
+        !matches!(self, Self::IncidentTask)
+    }
+
+    /// Fields asked for when creating a record, in prompt order.
+    pub fn create_fields(self) -> &'static [CreateField] {
+        match self {
+            Self::Incident | Self::UniBeCase => &[
+                CreateField::AffectedUser,
+                CreateField::Channel,
+                CreateField::ShortDescription,
+                CreateField::Description,
+                CreateField::CompetenceCenter,
+                CreateField::Service,
+                CreateField::Offering,
+                CreateField::AssignmentGroup,
+            ],
+            Self::IncidentTask => &[
+                CreateField::ShortDescription,
+                CreateField::Description,
+                CreateField::AssignmentGroup,
+                CreateField::AssignedTo,
+            ],
+        }
+    }
+
+    /// Fields `spc` always requires on creation, whatever the form says.
+    pub fn create_requires(self, field: CreateField) -> bool {
+        match self {
+            Self::Incident | Self::UniBeCase => field == CreateField::ShortDescription,
+            Self::IncidentTask => matches!(
+                field,
+                CreateField::ShortDescription
+                    | CreateField::Description
+                    | CreateField::AssignmentGroup
+            ),
+        }
+    }
+
+    /// Reference field linking a record to its incident (task parent, case link).
+    pub fn incident_field(self) -> Option<&'static str> {
+        match self {
+            Self::Incident => None,
+            Self::UniBeCase | Self::IncidentTask => Some("incident"),
         }
     }
 
@@ -75,7 +181,16 @@ pub struct Reference {
     pub link: Option<String>,
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+impl Reference {
+    /// The referenced record's sys_id, taken from the last segment of the API link.
+    pub fn sys_id(&self) -> Option<&str> {
+        let link = self.link.as_deref()?;
+        let path = link.split(['?', '#']).next()?;
+        path.rsplit('/').next().filter(|id| is_valid_sys_id(id))
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct TicketSummary {
     pub number: String,
     #[serde(default, deserialize_with = "nullable_string")]
@@ -146,9 +261,42 @@ pub struct Ticket {
     pub contact_type: String,
     #[serde(default, deserialize_with = "optional_reference")]
     pub u_competence_center: Option<Reference>,
+    /// The incident of a task, or the incident linked to a case.
+    #[serde(
+        default,
+        deserialize_with = "optional_reference",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub incident: Option<Reference>,
     /// Journal text, only used as a fallback source for the activity timeline.
     #[serde(default, deserialize_with = "nullable_string", skip_serializing)]
     pub comments_and_work_notes: String,
+}
+
+/// Records linked to a ticket: an incident's tasks and case, or the incident of a task or case.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
+pub struct Related {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub incident: Option<TicketSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub case: Option<TicketSummary>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tasks: Vec<TicketSummary>,
+}
+
+impl Related {
+    pub fn is_empty(&self) -> bool {
+        self.incident.is_none() && self.case.is_none() && self.tasks.is_empty()
+    }
+
+    /// Linked records as (kind, row), in display order.
+    pub fn rows(&self) -> Vec<(TicketKind, &TicketSummary)> {
+        let mut rows = Vec::new();
+        rows.extend(self.incident.iter().map(|row| (TicketKind::Incident, row)));
+        rows.extend(self.case.iter().map(|row| (TicketKind::UniBeCase, row)));
+        rows.extend(self.tasks.iter().map(|row| (TicketKind::IncidentTask, row)));
+        rows
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -242,6 +390,22 @@ fn optional_reference<'de, D: Deserializer<'de>>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reference_sys_id_comes_from_a_valid_link_segment() {
+        let id = "0123456789abcdef0123456789abcdef";
+        let reference = |link: Option<String>| Reference {
+            display_value: "x".into(),
+            link,
+        };
+        let linked = reference(Some(format!("https://x/api/now/table/incident/{id}?a=b")));
+        assert_eq!(linked.sys_id(), Some(id));
+        assert_eq!(
+            reference(Some("https://x/api/now/table/incident/a^b".into())).sys_id(),
+            None
+        );
+        assert_eq!(reference(None).sys_id(), None);
+    }
 
     #[test]
     fn rejects_zero_limit_and_invalid_numbers() {

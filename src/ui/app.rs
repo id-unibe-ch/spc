@@ -19,7 +19,7 @@ use super::bridge::{Bridge, Note, Prompt};
 use super::create::{CreateDialog, CreateOutcome};
 use super::filter::{EMPTY_LABEL, EMPTY_VALUE, FilterDialog, FilterOutcome};
 use super::picker::{Item, Picker, PickerOutcome, TextInput};
-use crate::actions::{self, load_activity, load_images};
+use crate::actions::{self, CreateInput, load_activity, load_images, load_related};
 use crate::activity::ActivityEntry;
 use crate::assignment::Choice;
 use crate::client::{CurrentUser, ServiceNowClient};
@@ -29,9 +29,9 @@ use crate::journal::JournalKind;
 use crate::query::{Column, ListQuery, Sort};
 use crate::resolution::{FieldChoice, fallback_states};
 use crate::saved_lists::{SavedList, Source, SourceKind};
-use crate::ticket::{ListRequest, ListedTicket, Ticket, TicketKind, TicketSummary};
+use crate::ticket::{ListRequest, ListedTicket, Related, Ticket, TicketKind, TicketSummary};
 
-pub const KINDS: [TicketKind; 2] = [TicketKind::Incident, TicketKind::UniBeCase];
+pub const KINDS: [TicketKind; 3] = TicketKind::ALL;
 pub const PAGE_SIZE: u32 = 50;
 /// Load the next page once the selection is this close to the last loaded row.
 pub const PREFETCH_ROWS: usize = 5;
@@ -174,6 +174,7 @@ pub struct Detail {
     pub ticket: Ticket,
     pub activity: Vec<ActivityEntry>,
     pub images: Vec<ImageRef>,
+    pub related: Related,
     pub warnings: Vec<String>,
 }
 
@@ -240,6 +241,8 @@ enum Action {
     AssignedTo,
     AssignToMe,
     AssignmentGroup,
+    CreateTask,
+    CreateIncident,
 }
 
 pub struct Compose {
@@ -263,7 +266,7 @@ pub struct App {
     pub modal: Option<Modal>,
     pub status: Option<Note>,
     pub action: Option<String>,
-    states: [Option<Vec<Item>>; 2],
+    states: [Option<Vec<Item>>; KINDS.len()],
     groups: Option<Vec<Item>>,
     user_search_generation: u64,
     image_generation: u64,
@@ -306,7 +309,7 @@ impl App {
             modal: None,
             status: None,
             action: None,
-            states: [None, None],
+            states: Default::default(),
             groups: None,
             user_search_generation: 0,
             image_generation: 0,
@@ -992,6 +995,19 @@ impl App {
             self.warn("could not determine your user id");
             return;
         }
+        let unsupported = match action {
+            Action::Reply => (!kind.supports_reply()).then_some("replies"),
+            Action::Categorize => (!kind.supports_categorize()).then_some("categorization"),
+            Action::CreateTask => (kind != TicketKind::Incident).then_some("creating tasks"),
+            Action::CreateIncident => {
+                (kind != TicketKind::UniBeCase).then_some("creating an incident")
+            }
+            _ => None,
+        };
+        if let Some(what) = unsupported {
+            self.warn(format!("{} do not support {what}", kind.plural()));
+            return;
+        }
         let label = match action {
             Action::WorkNote => "work note",
             Action::Reply => "reply",
@@ -1000,6 +1016,8 @@ impl App {
             Action::AssignedTo => "assign",
             Action::AssignToMe => "assign to me",
             Action::AssignmentGroup => "assignment group",
+            Action::CreateTask => "create task for",
+            Action::CreateIncident => "create incident for",
         };
         self.action = Some(format!("{label} {number}"));
         self.status = None;
@@ -1039,6 +1057,19 @@ impl App {
                 Action::AssignmentGroup => {
                     actions::assignment_group(client, kind, &number, None, &mut ui).await
                 }
+                Action::CreateTask => {
+                    actions::create_task(client, &number, CreateInput::default(), &mut ui)
+                        .await
+                        .map(drop)
+                }
+                Action::CreateIncident => actions::create_incident_from_case(
+                    client,
+                    &number,
+                    CreateInput::default(),
+                    &mut ui,
+                )
+                .await
+                .map(drop),
             };
             Self::send(
                 &tx,
@@ -1097,6 +1128,13 @@ impl App {
             SourceKind::Single(kind) => kind,
             _ => self.list().selected().map_or(KINDS[0], |row| row.kind),
         };
+        if !kind.supports_create() {
+            self.warn(format!(
+                "{} are created from their incident: select it and press T",
+                kind.plural()
+            ));
+            return;
+        }
         let mut dialog = Box::new(CreateDialog::new(kind));
         self.load_create_form(&mut dialog);
         self.modal = Some(Modal::Create(dialog));
@@ -1513,6 +1551,8 @@ impl App {
             KeyCode::Char('A') => self.start_action(Action::AssignToMe),
             KeyCode::Char('g') => self.start_action(Action::AssignmentGroup),
             KeyCode::Char('n') => self.open_create(),
+            KeyCode::Char('T') => self.start_action(Action::CreateTask),
+            KeyCode::Char('I') => self.start_action(Action::CreateIncident),
             _ => {}
         }
     }
@@ -1810,18 +1850,29 @@ async fn fetch_detail(
     let ticket = client.ticket(kind, number).await?;
     let mut activity_warnings = Vec::new();
     let mut image_warnings = Vec::new();
+    let mut related_warnings = Vec::new();
     let mut warn_activity = |text| activity_warnings.push(text);
     let mut warn_images = |text| image_warnings.push(text);
-    let (activity, images) = tokio::join!(
+    let mut warn_related = |text| related_warnings.push(text);
+    let (activity, images, related) = tokio::join!(
         load_activity(client, kind, &ticket, &mut warn_activity),
-        load_images(client, kind, &ticket, &mut warn_images),
+        async {
+            if kind.supports_images() {
+                load_images(client, kind, &ticket, &mut warn_images).await
+            } else {
+                Vec::new()
+            }
+        },
+        load_related(client, kind, &ticket, &mut warn_related),
     );
     activity_warnings.extend(image_warnings);
+    activity_warnings.extend(related_warnings);
     Ok(Detail {
         kind,
         ticket,
         activity,
         images,
+        related,
         warnings: activity_warnings,
     })
 }
@@ -1993,7 +2044,7 @@ mod tests {
             .mock("GET", "/api/now/table/task")
             .match_query(Matcher::UrlEncoded(
                 "sysparm_query".into(),
-                "active=true^sys_class_nameINincident,sn_customerservice_unibe_case^ORDERBYDESCnumber".into(),
+                "active=true^sys_class_nameINincident,sn_customerservice_unibe_case,incident_task^ORDERBYDESCnumber".into(),
             ))
             .with_body(r#"{"result":[{"sys_class_name":{"value":"incident","display_value":"Incident"},"number":{"value":"INC0000000","display_value":"INC0000000"}},{"sys_class_name":{"value":"sn_customerservice_unibe_case","display_value":"UniBe0001"},"number":{"value":"UniBe0001","display_value":"UniBe0001"}}]}"#)
             .create_async()
@@ -2013,11 +2064,11 @@ mod tests {
                 fixed_query: String::new(),
             },
         ])));
-        assert_eq!(app.sources.len(), 4);
-        assert_eq!(app.sources[3].kind, SourceKind::Unsupported);
-        app.switch_kind(3);
+        assert_eq!(app.sources.len(), KINDS.len() + 2);
+        assert_eq!(app.sources[KINDS.len() + 1].kind, SourceKind::Unsupported);
+        app.switch_kind(KINDS.len() + 1);
         assert_eq!(app.kind, 0);
-        app.switch_kind(2);
+        app.switch_kind(KINDS.len());
         assert_eq!(app.sources[app.kind].kind, SourceKind::Mixed);
         assert_eq!(
             app.status,
@@ -2069,8 +2120,8 @@ mod tests {
         };
         app.sources.push(Source::from_saved(saved.clone()));
         app.lists.push(TicketList::new(Some(&saved)));
-        app.kind = 2;
-        app.lists[2].rows.push(ListedTicket::from_summary(
+        app.kind = KINDS.len();
+        app.lists[KINDS.len()].rows.push(ListedTicket::from_summary(
             TicketKind::UniBeCase,
             TicketSummary {
                 number: "UniBe0001".into(),
@@ -2081,7 +2132,7 @@ mod tests {
                 assigned_to: None,
             },
         ));
-        app.lists[2].table.select(Some(0));
+        app.lists[KINDS.len()].table.select(Some(0));
         app.start_action(Action::WorkNote);
         pump(&mut app, &mut rx, |app| app.compose.is_some()).await;
         case.assert_async().await;
@@ -2104,9 +2155,9 @@ mod tests {
         };
         app.sources.push(Source::from_saved(saved.clone()));
         app.lists.push(TicketList::new(Some(&saved)));
-        app.kind = 2;
-        app.lists[2].query.ticket_type = Some(TicketKind::Incident);
-        app.lists[2].query.set_filter(
+        app.kind = KINDS.len();
+        app.lists[KINDS.len()].query.ticket_type = Some(TicketKind::Incident);
+        app.lists[KINDS.len()].query.set_filter(
             Column::State,
             Filter::Multi(MultiFilter {
                 values: vec![crate::query::Selection {
@@ -2128,6 +2179,7 @@ mod tests {
         }
         app.handle(key(KeyCode::Enter));
         app.handle(key(KeyCode::Enter));
+        app.handle(key(KeyCode::Enter));
         app.handle(key(KeyCode::Char('a')));
         assert_eq!(app.list().query.ticket_type, None);
         assert!(!app.list().query.filters.contains_key(&Column::State));
@@ -2147,6 +2199,35 @@ mod tests {
         assert!(!needs_more(Some(49), 50, true, false));
         assert!(!needs_more(Some(49), 50, false, true));
         assert!(!needs_more(None, 0, false, false));
+    }
+
+    #[tokio::test]
+    async fn task_rows_refuse_unsupported_actions() {
+        let server = Server::new_async().await;
+        let (mut app, _rx) = app(&server);
+        app.kind = kind_index(TicketKind::IncidentTask);
+        app.lists[app.kind].rows.push(ListedTicket::from_summary(
+            TicketKind::IncidentTask,
+            TicketSummary {
+                number: "TASK001".into(),
+                ..TicketSummary::default()
+            },
+        ));
+        app.lists[app.kind].table.select(Some(0));
+        for (code, warning) in [
+            ('R', "incident tasks do not support replies"),
+            ('c', "incident tasks do not support categorization"),
+            ('I', "incident tasks do not support creating an incident"),
+            ('T', "incident tasks do not support creating tasks"),
+            (
+                'n',
+                "incident tasks are created from their incident: select it and press T",
+            ),
+        ] {
+            app.handle(key(KeyCode::Char(code)));
+            assert_eq!(app.status, Some(Note::Warning(warning.into())));
+            assert!(app.action.is_none() && app.modal.is_none());
+        }
     }
 
     #[test]

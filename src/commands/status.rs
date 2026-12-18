@@ -28,6 +28,8 @@ struct Assignments {
     cases: Vec<TicketSummary>,
     group_incidents: Vec<TicketSummary>,
     group_cases: Vec<TicketSummary>,
+    tasks: Vec<TicketSummary>,
+    group_tasks: Vec<TicketSummary>,
 }
 
 #[derive(Debug, Args)]
@@ -132,7 +134,7 @@ async fn load_assignments(client: &ServiceNowClient) -> anyhow::Result<Assignmen
         }),
     );
     let request = ListRequest::new(LIST_LIMIT, 0)?;
-    let (incidents, cases, group_incidents, group_cases) = tokio::try_join!(
+    let (incidents, cases, group_incidents, group_cases, tasks, group_tasks) = tokio::try_join!(
         async {
             client
                 .list(TicketKind::Incident, &personal_query, request)
@@ -156,6 +158,18 @@ async fn load_assignments(client: &ServiceNowClient) -> anyhow::Result<Assignmen
                 .group_assignments(TicketKind::UniBeCase, &groups, id, LIST_LIMIT)
                 .await
                 .context("failed to load group UniBe cases")
+        },
+        async {
+            client
+                .list(TicketKind::IncidentTask, &personal_query, request)
+                .await
+                .context("failed to load assigned incident tasks")
+        },
+        async {
+            client
+                .group_assignments(TicketKind::IncidentTask, &groups, id, LIST_LIMIT)
+                .await
+                .context("failed to load group incident tasks")
         }
     )?;
     Ok(Assignments {
@@ -164,6 +178,8 @@ async fn load_assignments(client: &ServiceNowClient) -> anyhow::Result<Assignmen
         cases,
         group_incidents,
         group_cases,
+        tasks,
+        group_tasks,
     })
 }
 
@@ -260,19 +276,21 @@ fn section(
     lines
 }
 
+/// Section title, tickets, and whether rows show the assignment group.
+type Section<'a> = (&'a str, &'a [TicketSummary], bool);
+
 fn append_pair(
     lines: &mut Vec<String>,
-    left: (&str, &[TicketSummary]),
-    right: (&str, &[TicketSummary]),
+    left: Section,
+    right: Section,
     terminal_width: usize,
     max_rows: usize,
-    show_group: bool,
 ) {
     if terminal_width >= 2 * MIN_COLUMN_WIDTH + width(SEPARATOR) {
         let left_width = (terminal_width - width(SEPARATOR)) / 2;
         let right_width = terminal_width - left_width - width(SEPARATOR);
-        let left_lines = section(left.0, left.1, left_width, max_rows, show_group);
-        let right_lines = section(right.0, right.1, right_width, max_rows, show_group);
+        let left_lines = section(left.0, left.1, left_width, max_rows, left.2);
+        let right_lines = section(right.0, right.1, right_width, max_rows, right.2);
         for index in 0..left_lines.len().max(right_lines.len()) {
             let lhs = left_lines.get(index).map(String::as_str).unwrap_or("");
             let rhs = right_lines.get(index).map(String::as_str).unwrap_or("");
@@ -282,21 +300,9 @@ fn append_pair(
             ));
         }
     } else {
-        lines.extend(section(
-            left.0,
-            left.1,
-            terminal_width,
-            max_rows,
-            show_group,
-        ));
+        lines.extend(section(left.0, left.1, terminal_width, max_rows, left.2));
         lines.push(String::new());
-        lines.extend(section(
-            right.0,
-            right.1,
-            terminal_width,
-            max_rows,
-            show_group,
-        ));
+        lines.extend(section(right.0, right.1, terminal_width, max_rows, right.2));
     }
 }
 
@@ -309,16 +315,53 @@ fn format_status(
 ) -> String {
     let terminal_width = terminal_width.max(1);
     let wide = terminal_width >= 2 * MIN_COLUMN_WIDTH + width(SEPARATOR);
-    let (personal_rows, group_rows) = if let Some(height) = terminal_height {
-        let available = height.saturating_sub(5);
-        if wide {
-            ((available / 2).max(2), (available - available / 2).max(2))
-        } else {
-            let rows = (available.saturating_sub(2) / 4).max(2);
-            (rows, rows)
+    let pairs = [
+        (
+            (
+                "Assigned Incidents",
+                assignments.incidents.as_slice(),
+                false,
+            ),
+            ("Assigned UniBe Cases", assignments.cases.as_slice(), false),
+        ),
+        (
+            (
+                "Group Incidents",
+                assignments.group_incidents.as_slice(),
+                true,
+            ),
+            (
+                "Group UniBe Cases",
+                assignments.group_cases.as_slice(),
+                true,
+            ),
+        ),
+        (
+            (
+                "Assigned Incident Tasks",
+                assignments.tasks.as_slice(),
+                false,
+            ),
+            (
+                "Group Incident Tasks",
+                assignments.group_tasks.as_slice(),
+                true,
+            ),
+        ),
+    ];
+    // Header (2 lines), blank lines between pairs, and the refresh line (2) stay on screen.
+    let rows = |index: usize| match terminal_height {
+        Some(height) => {
+            let available = height.saturating_sub(4 + pairs.len() - 1);
+            let (available, parts) = if wide {
+                (available, pairs.len())
+            } else {
+                (available.saturating_sub(pairs.len()), 2 * pairs.len())
+            };
+            let extra = usize::from(index < available % parts);
+            (available / parts + extra).max(2)
         }
-    } else {
-        (usize::MAX, usize::MAX)
+        None => usize::MAX,
     };
     let mut lines = vec![
         shorten(
@@ -327,23 +370,12 @@ fn format_status(
         ),
         String::new(),
     ];
-    append_pair(
-        &mut lines,
-        ("Assigned Incidents", &assignments.incidents),
-        ("Assigned UniBe Cases", &assignments.cases),
-        terminal_width,
-        personal_rows,
-        false,
-    );
-    lines.push(String::new());
-    append_pair(
-        &mut lines,
-        ("Group Incidents", &assignments.group_incidents),
-        ("Group UniBe Cases", &assignments.group_cases),
-        terminal_width,
-        group_rows,
-        true,
-    );
+    for (index, (left, right)) in pairs.into_iter().enumerate() {
+        if index > 0 {
+            lines.push(String::new());
+        }
+        append_pair(&mut lines, left, right, terminal_width, rows(index));
+    }
     if let Some(refreshed_at) = refreshed_at {
         lines.push(String::new());
         lines.push(shorten(
@@ -383,6 +415,8 @@ mod tests {
             cases: Vec::new(),
             group_incidents,
             group_cases: Vec::new(),
+            tasks: Vec::new(),
+            group_tasks: Vec::new(),
         }
     }
 
@@ -404,6 +438,7 @@ mod tests {
         for (table, number) in [
             ("incident", "INC001"),
             ("sn_customerservice_unibe_case", "UniBe001"),
+            ("incident_task", "TASK001"),
         ] {
             lists.push(
                 server
@@ -428,6 +463,7 @@ mod tests {
         assert_eq!(assignments.user.name(), "Jane Doe");
         assert_eq!(assignments.incidents[0].number, "INC001");
         assert_eq!(assignments.cases[0].number, "UniBe001");
+        assert_eq!(assignments.tasks[0].number, "TASK001");
         assert!(assignments.group_incidents.is_empty());
         identity.assert_async().await;
         memberships.assert_async().await;
@@ -454,7 +490,7 @@ mod tests {
             .create_async()
             .await;
         let mut requests = Vec::new();
-        for table in ["incident", "sn_customerservice_unibe_case"] {
+        for table in ["incident", "sn_customerservice_unibe_case", "incident_task"] {
             for (query, number) in [
                 (
                     "active=true^assigned_toINuser1^ORDERBYDESCnumber",
@@ -483,6 +519,8 @@ mod tests {
         assert_eq!(result.group_incidents[0].number, "Group");
         assert_eq!(result.cases[0].number, "Personal");
         assert_eq!(result.group_cases[0].number, "Group");
+        assert_eq!(result.tasks[0].number, "Personal");
+        assert_eq!(result.group_tasks[0].number, "Group");
         identity.assert_async().await;
         membership.assert_async().await;
         for request in requests {
@@ -532,6 +570,8 @@ mod tests {
         assert!(wide.contains("Assigned UniBe Cases"));
         assert!(wide.contains("Group Incidents"));
         assert!(wide.contains("Group UniBe Cases"));
+        assert!(wide.contains("Assigned Incident Tasks"));
+        assert!(wide.contains("Group Incident Tasks"));
         assert!(wide.contains("Service Desk"));
         assert!(wide.contains("Last refreshed: 2026-12-18 09:15:29 (local)"));
         assert!(wide.contains("Nothing here ^_^"));
@@ -544,6 +584,7 @@ mod tests {
         assert!(narrow.lines().all(|line| width(line) <= 42));
         assert!(narrow.find("Assigned Incidents") < narrow.find("Assigned UniBe Cases"));
         assert!(narrow.find("Assigned UniBe Cases") < narrow.find("Group Incidents"));
+        assert!(narrow.find("Group UniBe Cases") < narrow.find("Assigned Incident Tasks"));
         assert!(!narrow.contains("Last refreshed"));
     }
 
@@ -597,7 +638,11 @@ mod tests {
         assert!(output.lines().count() <= 24);
         assert!(output.contains("Assigned Incidents"));
         assert!(output.contains("Group Incidents"));
-        assert!(output.contains("+13 more"));
+        assert!(output.contains("Group Incident Tasks"));
+        assert!(output.contains("+16 more"));
+        let narrow = format_status(&assignments, "https://portal.example", 60, Some(40), None);
+        assert!(narrow.lines().count() <= 40);
+        assert!(narrow.contains("Group Incident Tasks"));
         assert!(output.contains("Last refreshed: 2026-12-18 09:15:29"));
     }
 }

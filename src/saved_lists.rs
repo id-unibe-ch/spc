@@ -37,10 +37,10 @@ impl Source {
 
     pub fn from_saved(saved: SavedList) -> Self {
         let kind = match saved.table.as_str() {
-            "incident" => SourceKind::Single(TicketKind::Incident),
-            "sn_customerservice_unibe_case" => SourceKind::Single(TicketKind::UniBeCase),
             "task" => SourceKind::Mixed,
-            _ => SourceKind::Unsupported,
+            table => {
+                TicketKind::from_table(table).map_or(SourceKind::Unsupported, SourceKind::Single)
+            }
         };
         let label = if kind == SourceKind::Unsupported {
             format!("{} ({})", saved.title.trim(), saved.table)
@@ -158,9 +158,8 @@ impl SavedList {
             terms.push(match kind {
                 Some(kind) => format!("sys_class_name={}", kind.table()),
                 None => format!(
-                    "sys_class_nameIN{},{}",
-                    TicketKind::Incident.table(),
-                    TicketKind::UniBeCase.table()
+                    "sys_class_nameIN{}",
+                    TicketKind::ALL.map(TicketKind::table).join(",")
                 ),
             });
         }
@@ -200,10 +199,8 @@ pub fn parse_task_rows(body: &[u8]) -> anyhow::Result<Vec<ListedTicket>> {
         .context("task list has no result array")?;
     rows.iter()
         .map(|row| {
-            let kind = match field(row, "sys_class_name")? {
-                "incident" => TicketKind::Incident,
-                "sn_customerservice_unibe_case" => TicketKind::UniBeCase,
-                _ => bail!("task list contains an unsupported ticket class"),
+            let Some(kind) = TicketKind::from_table(field(row, "sys_class_name")?) else {
+                bail!("task list contains an unsupported ticket class");
             };
             let mut record = row.clone();
             for name in ["number", "short_description", "state", "priority"] {
@@ -250,7 +247,7 @@ mod tests {
         let query = saved.encode(None, &ListQuery::default(), false).unwrap();
         assert_eq!(
             query,
-            "active=true^assigned_toDYNAMICabc^sys_class_nameINincident,sn_customerservice_unibe_case^ORDERBYDESCnumber"
+            "active=true^assigned_toDYNAMICabc^sys_class_nameINincident,sn_customerservice_unibe_case,incident_task^ORDERBYDESCnumber"
         );
     }
 
@@ -308,7 +305,7 @@ mod tests {
         );
         assert_eq!(
             saved.encode(None, &query, false).unwrap(),
-            "active=true^sys_class_nameINincident,u_id_task^assigned_toDYNAMICabc^sys_class_nameINincident,sn_customerservice_unibe_case^short_descriptionLIKEprinter^ORDERBYpriority"
+            "active=true^sys_class_nameINincident,u_id_task^assigned_toDYNAMICabc^sys_class_nameINincident,sn_customerservice_unibe_case,incident_task^short_descriptionLIKEprinter^ORDERBYpriority"
         );
         query.ticket_type = Some(TicketKind::Incident);
         assert!(

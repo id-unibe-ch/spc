@@ -87,8 +87,8 @@ normal browser and copy the session into `spc`:
 the portal before saving them.
 
 `spc info` checks the saved login. `spc status` shows your 20 newest active
-incidents and UniBe cases assigned directly to you, plus 20 per type assigned
-to your groups (without repeating your own tickets). Sections appear side by
+incidents, UniBe cases, and incident tasks assigned directly to you, plus 20 per
+type assigned to your groups (without repeating your own tickets). Sections appear side by
 side where the terminal is wide enough. Refresh the dashboard every 30 seconds
 with `spc status --watch`, or choose an interval with `spc status --watch 10`.
 Watch mode shows the local time of the last successful refresh. Press Ctrl-C
@@ -120,7 +120,7 @@ Theme colors accept terminal color names or `#RRGGBB`. Available roles are
 `selection_foreground`, and `selection_background`. Invalid settings produce a
 warning and leave the built-in theme in use.
 
-The source pane separates **Built-in** views from ServiceNow **My lists**. A saved task list shows incidents and UniBe cases together, with a type beside each ticket; other task types are excluded. Press `f` to filter a mixed list by ticket type (All, Incidents, or UniBe cases). State filtering is available after choosing one type. Other-table lists are shown but unavailable. Filters, search, and sort refine a saved list without changing it in ServiceNow. Saved grouping appears as a flat list with a notice; OR/NQ conditions show an error rather than unrestricted results.
+The source pane separates **Built-in** views from ServiceNow **My lists**. A saved task list shows incidents, UniBe cases, and incident tasks together, with a type beside each ticket; other task types are excluded. Press `f` to filter a mixed list by ticket type (All, Incidents, UniBe cases, or Incident tasks). State filtering is available after choosing one type. Other-table lists are shown but unavailable. Filters, search, and sort refine a saved list without changing it in ServiceNow. Saved grouping appears as a flat list with a notice; OR/NQ conditions show an error rather than unrestricted results.
 
 ### Use quick commands
 
@@ -129,7 +129,13 @@ spc incident list
 spc incident show INC0012345
 spc case list
 spc case show UniBe0003963 --timeline
+spc task list --assigned-to-group
+spc task show TASK0012345
 ```
+
+`show` lists related records: an incident shows its incident tasks and the
+UniBe case linked to it; a case or task shows its incident. The web portal
+does not show these links.
 
 ### Filter and sort lists
 
@@ -180,6 +186,11 @@ spc incident resolve INC0012345
 
 Before an update is sent, `spc` shows you a preview and asks you to confirm. Work notes are internal; replies are visible to the customer. For notes and replies, your editor opens so you can write comfortably.
 
+Incident tasks (`TASK…`) hand part of an incident to another group. `spc task`
+offers `list`, `show`, `work-note`, `assignment-group`, `assigned-to`, and
+`resolve`; resolving a task asks for a closing state (Closed Complete,
+Incomplete, or Skipped) and close notes.
+
 ### Create a ticket
 
 ```sh
@@ -187,7 +198,19 @@ spc incident create
 spc case create -s "Printer jams" --channel phone --group "Service Desk"
 ```
 
-`create` asks for everything the new-record form needs: affected user, channel (how the user contacted the service desk), short description, description (in your editor), competence center, business service (only those of the competence center's domain; all if no competence center is chosen), service offering (of that service), and assignment group. Any value given as an option skips its prompt; the record is always previewed before it is created. In `spc ui`, press `n` to fill in the same fields in a form; submitting shows the preview, and only `y` creates the ticket.
+```sh
+spc incident create-task INC0012345 --group "Network"
+spc case create-incident UniBe0003963
+```
+
+`create-task` asks for a short description, description, assignment group, and
+optionally an assignee of that group, then creates the task under the incident.
+`create-incident` runs the normal incident creation with every prompt
+prefilled from the case, then links the case to the new incident (one incident
+per case). If linking fails, `spc` warns and names both records so you can link
+them in ServiceNow.
+
+`create` asks for everything the new-record form needs: affected user, channel (how the user contacted the service desk), short description, description (in your editor), competence center, business service (only those of the competence center's domain; all if no competence center is chosen), service offering (of that service), and assignment group. Any value given as an option skips its prompt; the record is always previewed before it is created. In `spc ui`, press `n` to fill in the same fields in a form; submitting shows the preview, and only `y` creates the ticket. Press `T` on an incident to create a task, or `I` on a case to create its incident.
 
 To see all options for any command, add `--help`:
 
@@ -195,6 +218,7 @@ To see all options for any command, add `--help`:
 spc --help
 spc incident --help
 spc case --help
+spc task --help
 ```
 
 ## Made with AI
