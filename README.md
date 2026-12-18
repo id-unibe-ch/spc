@@ -18,7 +18,12 @@ nix profile install github:id-unibe-ch/spc
 
 `spc login` uses a native webview: GTK3 and WebKitGTK 4.1 on Linux, and
 WKWebView on macOS. Nix supplies the Linux webview libraries; no browser or
-driver is needed.
+driver is needed for the default login.
+
+For special cases where the native window cannot complete sign-in, opt in to
+Chrome with `spc login --chrome https://your-service-portal.example`. This mode
+requires Google Chrome and a compatible `chromedriver` on your `PATH`; set
+`SPC_CHROME_BINARY` if Chrome is installed at a nonstandard location.
 
 Or try it without installing:
 
@@ -44,8 +49,11 @@ Standalone Linux release archives dynamically link against **GTK3** and
 **WebKitGTK 4.1**. Install your distribution's GTK3 and WebKitGTK 4.1 runtime
 packages (for example, `libgtk-3-0` and `libwebkit2gtk-4.1-0` on Ubuntu 22.04)
 plus `glib-networking`, which WebKitGTK needs to load HTTPS pages, and run
-`spc login` in a graphical desktop session. On macOS, WKWebView is
-provided by the operating system; no additional browser or driver is needed.
+`spc login` in a graphical desktop session. Chrome and ChromeDriver are only
+needed if you use the optional `--chrome` login mode; install both and make
+`chromedriver` available on your `PATH`. On macOS, WKWebView is provided by the
+operating system; no additional browser or driver is needed for the default
+login.
 
 To build from source on Linux, install the GTK3 and WebKitGTK 4.1 development
 packages (on Ubuntu: `libgtk-3-dev` and `libwebkit2gtk-4.1-dev`) and
