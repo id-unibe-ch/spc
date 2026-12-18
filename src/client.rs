@@ -12,8 +12,8 @@ use serde::Deserialize;
 use crate::activity::{ActivityEntry, parse_portal_stream};
 use crate::assignment::{
     AssignmentForm, AssignmentUpdate, Choice, UpdatedAssignment, encoded_query,
-    parse_assignment_form, parse_choices, parse_member_ids, parse_update_response,
-    split_user_qualifier,
+    parse_assignment_form, parse_choices, parse_member_ids, parse_reference_ids,
+    parse_update_response, split_user_qualifier,
 };
 use crate::categorization::{
     CategorizationForm, CategorizationUpdate, UpdatedCategorization, parse_categorization_form,
@@ -165,6 +165,9 @@ impl ServiceNowClient {
                     ("sysparm_query", query.encode()?),
                     ("sysparm_limit", request.limit.to_string()),
                     ("sysparm_offset", request.offset.to_string()),
+                    // Long queries (e.g. many group ids) otherwise fail with 400 because
+                    // ServiceNow cannot fit them into its unused pagination `Link` header.
+                    ("sysparm_suppress_pagination_header", "true".to_owned()),
                     ("sysparm_fields", TICKET_LIST_FIELDS.to_owned()),
                     ("sysparm_display_value", "true".to_owned()),
                 ],
@@ -309,6 +312,9 @@ impl ServiceNowClient {
                     ("sysparm_query", saved.encode(kind, query, override_sort)?),
                     ("sysparm_limit", request.limit.to_string()),
                     ("sysparm_offset", request.offset.to_string()),
+                    // Long queries (e.g. many group ids) otherwise fail with 400 because
+                    // ServiceNow cannot fit them into its unused pagination `Link` header.
+                    ("sysparm_suppress_pagination_header", "true".to_owned()),
                     (
                         "sysparm_fields",
                         if mixed {
@@ -456,6 +462,26 @@ impl ServiceNowClient {
             )
             .await?;
         parse_choices(&body)
+    }
+
+    /// Lists the sys_ids of the groups `user_sys_id` belongs to, sorted.
+    pub async fn user_group_ids(&self, user_sys_id: &str) -> anyhow::Result<Vec<String>> {
+        if !is_valid_sys_id(user_sys_id) {
+            bail!("user sys_id is invalid");
+        }
+        let body = self
+            .get(
+                GROUP_MEMBER_PATH,
+                &[
+                    ("sysparm_query", format!("user={user_sys_id}")),
+                    ("sysparm_fields", "group".to_owned()),
+                    ("sysparm_limit", CHOICE_LIMIT.to_owned()),
+                ],
+            )
+            .await?;
+        let mut groups: Vec<String> = parse_reference_ids(&body, "group")?.into_iter().collect();
+        groups.sort();
+        Ok(groups)
     }
 
     /// Lists operational business services.
@@ -859,7 +885,16 @@ impl ServiceNowClient {
         match status {
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => bail!("session was rejected"),
             status if status.is_redirection() => bail!("session was redirected (expired?)"),
-            status if !status.is_success() => bail!("service portal returned {status}"),
+            status if !status.is_success() => {
+                let path = response.url().path().to_owned();
+                let body = response.bytes().await.unwrap_or_default();
+                match error_message(&body) {
+                    Some(message) => {
+                        bail!("service portal returned {status} for {path}: {message}")
+                    }
+                    None => bail!("service portal returned {status} for {path}"),
+                }
+            }
             _ => Ok(response),
         }
     }
@@ -1443,6 +1478,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn failed_reads_report_path_and_servicenow_message() {
+        let mut server = Server::new_async().await;
+        server
+            .mock("GET", "/api/now/table/incident")
+            .match_query(Matcher::Any)
+            .with_status(400)
+            .with_body(r#"{"error":{"message":"Pagination not supported","detail":"too long"}}"#)
+            .create_async()
+            .await;
+
+        let error = client(&server)
+            .list(
+                TicketKind::Incident,
+                &ListQuery::default(),
+                ListRequest::new(5, 0).unwrap(),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+
+        assert!(
+            error.contains("400 Bad Request for /api/now/table/incident"),
+            "{error}"
+        );
+        assert!(error.contains("Pagination not supported"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn lists_groups_of_user() {
+        let mut server = Server::new_async().await;
+        let mock = server
+            .mock("GET", "/api/now/table/sys_user_grmember")
+            .match_query(Matcher::AllOf(vec![
+                Matcher::UrlEncoded("sysparm_query".into(), "user=u1".into()),
+                Matcher::UrlEncoded("sysparm_fields".into(), "group".into()),
+            ]))
+            .with_body(
+                r#"{"result":[{"group":{"value":"g2"}},{"group":"g1"},{"group":{"value":"x^y"}}]}"#,
+            )
+            .create_async()
+            .await;
+        let client = client(&server);
+
+        assert_eq!(client.user_group_ids("u1").await.unwrap(), ["g1", "g2"]);
+        assert!(client.user_group_ids("u1^ORx").await.is_err());
+        mock.assert_async().await;
+    }
+
+    #[tokio::test]
     async fn lists_operational_services_and_offerings_of_service() {
         let mut server = Server::new_async().await;
         let services = server
@@ -1829,6 +1913,7 @@ mod tests {
                 ),
                 Matcher::UrlEncoded("sysparm_limit".into(), "50".into()),
                 Matcher::UrlEncoded("sysparm_offset".into(), "0".into()),
+                Matcher::UrlEncoded("sysparm_suppress_pagination_header".into(), "true".into()),
             ]))
             .with_body(
                 r#"{"result":[{"number":"UniBe001","assigned_to":{"display_value":"Ada"}}]}"#,

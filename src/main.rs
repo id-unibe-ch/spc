@@ -10,6 +10,7 @@ mod description;
 mod editor;
 mod images;
 mod journal;
+mod list_filter;
 mod query;
 mod resolution;
 mod saved_lists;

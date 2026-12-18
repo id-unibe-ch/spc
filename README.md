@@ -83,6 +83,34 @@ spc case list
 spc case show UniBe0003963 --timeline
 ```
 
+### Filter and sort lists
+
+`list` shows active tickets, newest first. Add `--all` to include resolved, closed, and canceled tickets. Filter with `-f`/`--filter`, which you can repeat; terms are combined with AND:
+
+```sh
+spc incident list --assigned-to-me
+spc incident list --assigned-to-group --sort priority --sort-direction asc
+spc incident list -f 'assignee:me state:new,"in progress"'
+spc case list -f 'group:"Service Desk" -priority:4,5 printer' --all
+spc incident list -s "vpn timeout"
+```
+
+| Qualifier | Matches |
+|---|---|
+| `assignee:<name>` / `me` / `none` | Assignee name or user name contains the value; `me` is you; `none` means unassigned |
+| `group:<name>` / `mine` / `none` | Assignment group name contains the value; `mine` means any of your groups |
+| `state:<label or code>` | State, for example `new`, `"in progress"`, or `2` |
+| `priority:<1-5>` | Priority |
+| `number:<prefix>` | Ticket number starts with the value |
+| `short:<text>` | Short description contains the value |
+
+- Commas separate alternatives (OR).
+- Put `-` before a qualifier to exclude matches.
+- Quote values that contain spaces, commas, or colons; quoted `"me"`, `"mine"`, and `"none"` are treated as plain names.
+- Words without a qualifier, and `-s`/`--search`, become a full-text search.
+- `--assigned-to-me` is the same as `assignee:me`; `--assigned-to-group` is the same as `group:mine`.
+- `--sort` accepts `number`, `short-description`, `state`, `priority`, `assignment-group`, or `assigned-to`; `--sort-direction` accepts `asc` or `desc`.
+
 Get JSON output when you need it for another tool:
 
 ```sh

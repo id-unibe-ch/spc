@@ -16,7 +16,8 @@ use crate::images::{
     self, ImageRef, description_markers, render_in_terminal, terminal_graphics_supported,
 };
 use crate::journal::JournalKind;
-use crate::query::ListQuery;
+use crate::list_filter::ListOptions;
+use crate::query::{Column, Sort};
 use crate::ticket::{ListRequest, Reference, Ticket, TicketKind, TicketSummary, normalize_number};
 
 #[derive(Debug, Args)]
@@ -27,7 +28,7 @@ pub struct TicketCommand {
 
 #[derive(Debug, Subcommand)]
 pub enum TicketAction {
-    /// List tickets, newest first
+    /// List active tickets, newest first; filter, search, and sort with options
     List(ListArgs),
     /// Show a single ticket
     Show(ShowArgs),
@@ -129,7 +130,37 @@ struct TicketDetail<'a> {
     activity: Option<&'a [ActivityEntry]>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+pub enum SortColumn {
+    Number,
+    ShortDescription,
+    State,
+    Priority,
+    AssignmentGroup,
+    AssignedTo,
+}
+
+impl From<SortColumn> for Column {
+    fn from(column: SortColumn) -> Self {
+        match column {
+            SortColumn::Number => Column::Number,
+            SortColumn::ShortDescription => Column::ShortDescription,
+            SortColumn::State => Column::State,
+            SortColumn::Priority => Column::Priority,
+            SortColumn::AssignmentGroup => Column::AssignmentGroup,
+            SortColumn::AssignedTo => Column::AssignedTo,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+pub enum SortDirection {
+    Asc,
+    Desc,
+}
+
 #[derive(Debug, Args)]
+#[command(after_long_help = FILTER_HELP)]
 pub struct ListArgs {
     /// Maximum number of tickets to return
     #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(u32).range(1..))]
@@ -140,12 +171,76 @@ pub struct ListArgs {
     /// Output format
     #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
     pub format: OutputFormat,
+    /// Filter query, e.g. 'assignee:me state:new,"in progress" vpn' (repeatable; see below)
+    #[arg(
+        short,
+        long = "filter",
+        value_name = "QUERY",
+        allow_hyphen_values = true
+    )]
+    pub filters: Vec<String>,
+    /// Full-text search
+    #[arg(short, long, value_name = "TEXT")]
+    pub search: Option<String>,
+    /// Only tickets assigned to you
+    #[arg(long)]
+    pub assigned_to_me: bool,
+    /// Only tickets assigned to one of your groups
+    #[arg(long)]
+    pub assigned_to_group: bool,
+    /// Include inactive (resolved, closed, canceled) tickets
+    #[arg(long)]
+    pub all: bool,
+    /// Column to sort by
+    #[arg(long, value_enum, default_value_t = SortColumn::Number)]
+    pub sort: SortColumn,
+    /// Sort direction
+    #[arg(long, value_enum, ignore_case = true, default_value_t = SortDirection::Desc)]
+    pub sort_direction: SortDirection,
 }
 
+const FILTER_HELP: &str = "\
+Filter query:
+  Terms are separated by spaces and combined with AND. Commas separate
+  alternatives (OR). Prefix a qualifier with '-' to exclude matches. Quote
+  values containing spaces, commas, or colons. Words without a qualifier are
+  added to the full-text search.
+
+  assignee:<name>|me|none     assigned to (name or user name contains)
+  group:<name>|mine|none      assignment group (name contains); mine = your groups
+  state:<label>|<code>        state, e.g. new, \"in progress\", 2
+  priority:<1-5>              priority
+  number:<prefix>             ticket number starts with
+  short:<text>                short description contains
+
+Examples:
+  spc incident list -f 'assignee:me state:new,\"in progress\"'
+  spc incident list -f 'group:mine -priority:4,5 vpn' --sort priority --sort-direction asc
+  spc case list --assigned-to-group --all -s printer";
+
 impl ListArgs {
+    fn options(&self) -> ListOptions {
+        ListOptions {
+            filters: self.filters.clone(),
+            search: self.search.clone(),
+            assigned_to_me: self.assigned_to_me,
+            assigned_to_group: self.assigned_to_group,
+            include_inactive: self.all,
+            sort: Sort {
+                column: self.sort.into(),
+                descending: self.sort_direction == SortDirection::Desc,
+            },
+        }
+    }
+
     pub async fn run(self, kind: TicketKind) -> anyhow::Result<()> {
         let request = ListRequest::new(self.limit, self.offset)?;
-        let tickets = client()?.list(kind, &ListQuery::default(), request).await?;
+        let options = self.options();
+        // Reject malformed filters before requiring a saved login.
+        options.parse()?;
+        let client = client()?;
+        let query = options.query(&client, kind).await?;
+        let tickets = client.list(kind, &query, request).await?;
         let output = match self.format {
             OutputFormat::Json => serde_json::to_string_pretty(&tickets)?,
             OutputFormat::Text => format_list(kind, &tickets),
@@ -484,6 +579,7 @@ pub fn format_list(kind: TicketKind, tickets: &[TicketSummary]) -> String {
             "Priority",
             "State",
             "Assignment group",
+            "Assigned to",
             "Short description",
         ]
         .map(header),
@@ -494,6 +590,7 @@ pub fn format_list(kind: TicketKind, tickets: &[TicketSummary]) -> String {
             ticket.priority.clone(),
             ticket.state.clone(),
             reference(&ticket.assignment_group, "Unassigned"),
+            reference(&ticket.assigned_to, "-"),
             ticket.short_description.clone(),
         ]);
     }
@@ -607,14 +704,22 @@ mod tests {
         );
 
         let summary: TicketSummary = serde_json::from_str(
-            r#"{"number":"INC001","short_description":"Broken","state":"New","priority":"3 - Moderate","assignment_group":{"display_value":"Service Desk"}}"#,
+            r#"{"number":"INC001","short_description":"Broken","state":"New","priority":"3 - Moderate","assignment_group":{"display_value":"Service Desk"},"assigned_to":{"display_value":"Ada Lovelace"}}"#,
         )
         .unwrap();
         let output = format_list(TicketKind::Incident, &[summary]);
 
         assert!(output.contains("Assignment group"));
+        assert!(output.contains("Assigned to"));
         assert!(output.contains('│'));
-        for value in ["INC001", "3 - Moderate", "New", "Service Desk", "Broken"] {
+        for value in [
+            "INC001",
+            "3 - Moderate",
+            "New",
+            "Service Desk",
+            "Ada Lovelace",
+            "Broken",
+        ] {
             assert!(output.contains(value), "{value} missing in {output}");
         }
     }

@@ -123,6 +123,55 @@ mod tests {
     }
 
     #[test]
+    fn list_accepts_filters_flags_and_sort() {
+        for args in [
+            &[
+                "spc",
+                "incident",
+                "list",
+                "-f",
+                "assignee:me",
+                "--filter",
+                "state:new vpn",
+                "-s",
+                "printer",
+                "--assigned-to-me",
+                "--assigned-to-group",
+                "--all",
+                "--sort",
+                "assignment-group",
+                "--sort-direction",
+                "DESC",
+            ][..],
+            &[
+                "spc",
+                "case",
+                "list",
+                "--sort",
+                "priority",
+                "--sort-direction",
+                "asc",
+            ],
+            &["spc", "case", "list", "-f", "-group:mine", "--all"],
+        ] {
+            assert!(Cli::try_parse_from(args).is_ok(), "{args:?}");
+        }
+        for args in [
+            &["spc", "incident", "list", "--sort", "opened_at"][..],
+            &["spc", "incident", "list", "--sort-direction", "up"],
+            &[
+                "spc",
+                "incident",
+                "list",
+                "--assigned-to-group",
+                "Service Desk",
+            ],
+        ] {
+            assert!(Cli::try_parse_from(args).is_err(), "{args:?}");
+        }
+    }
+
+    #[test]
     fn parses_journal_and_resolve_commands() {
         for args in [
             &["spc", "incident", "work-note", "INC001"][..],

@@ -248,6 +248,11 @@ pub fn parse_choices(body: &[u8]) -> anyhow::Result<Vec<Choice>> {
 
 /// Extracts user sys_ids from a `sys_user_grmember` response.
 pub fn parse_member_ids(body: &[u8]) -> anyhow::Result<HashSet<String>> {
+    parse_reference_ids(body, "user")
+}
+
+/// Extracts the valid sys_ids of reference `field` from a group member list response.
+pub fn parse_reference_ids(body: &[u8], field: &str) -> anyhow::Result<HashSet<String>> {
     #[derive(Deserialize)]
     struct Envelope {
         result: Vec<Value>,
@@ -257,7 +262,7 @@ pub fn parse_member_ids(body: &[u8]) -> anyhow::Result<HashSet<String>> {
     Ok(envelope
         .result
         .iter()
-        .filter_map(|member| match member.get("user")? {
+        .filter_map(|member| match member.get(field)? {
             Value::Object(user) => user.get("value")?.as_str(),
             Value::String(user) => Some(user.as_str()),
             _ => None,

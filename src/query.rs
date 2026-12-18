@@ -191,6 +191,100 @@ impl Filter {
     }
 }
 
+/// Operators available to [`Condition`]s built outside the column filters.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Operator {
+    Equals,
+    NotEquals,
+    Like,
+    NotLike,
+    StartsWith,
+    In,
+    NotIn,
+    IsEmpty,
+    IsNotEmpty,
+}
+
+impl Operator {
+    fn code(self) -> &'static str {
+        match self {
+            Self::Equals => "=",
+            Self::NotEquals => "!=",
+            Self::Like => "LIKE",
+            Self::NotLike => "NOT LIKE",
+            Self::StartsWith => "STARTSWITH",
+            Self::In => "IN",
+            Self::NotIn => "NOT IN",
+            Self::IsEmpty => "ISEMPTY",
+            Self::IsNotEmpty => "ISNOTEMPTY",
+        }
+    }
+}
+
+/// A single `<field><operator><value>` comparison.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Atom {
+    pub field: &'static str,
+    pub operator: Operator,
+    pub values: Vec<String>,
+}
+
+impl Atom {
+    pub fn new(field: &'static str, operator: Operator, values: Vec<String>) -> Self {
+        Self {
+            field,
+            operator,
+            values,
+        }
+    }
+
+    fn encode(&self) -> anyhow::Result<String> {
+        let value = match self.operator {
+            Operator::IsEmpty | Operator::IsNotEmpty => {
+                if !self.values.is_empty() {
+                    bail!("{} takes no value", self.operator.code());
+                }
+                String::new()
+            }
+            Operator::In | Operator::NotIn => {
+                if self.values.is_empty() {
+                    bail!("{} needs at least one value", self.operator.code());
+                }
+                self.values
+                    .iter()
+                    .map(|value| list_value(value))
+                    .collect::<anyhow::Result<Vec<_>>>()?
+                    .join(",")
+            }
+            _ => match self.values.as_slice() {
+                [value] if !value.trim().is_empty() => query_value(value)?.to_owned(),
+                _ => bail!("{} needs exactly one value", self.operator.code()),
+            },
+        };
+        Ok(format!("{}{}{value}", self.field, self.operator.code()))
+    }
+}
+
+/// Atoms combined with OR; a query's conditions are combined with AND.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Condition {
+    pub any_of: Vec<Atom>,
+}
+
+impl Condition {
+    fn encode(&self) -> anyhow::Result<String> {
+        if self.any_of.is_empty() {
+            bail!("empty filter condition");
+        }
+        Ok(self
+            .any_of
+            .iter()
+            .map(Atom::encode)
+            .collect::<anyhow::Result<Vec<_>>>()?
+            .join("^OR"))
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Sort {
     pub column: Column,
@@ -211,6 +305,8 @@ impl Default for Sort {
 pub struct ListQuery {
     pub active_only: bool,
     pub filters: BTreeMap<Column, Filter>,
+    /// Additional AND-combined conditions, e.g. from the CLI filter language.
+    pub conditions: Vec<Condition>,
     /// Only available for a saved list on the shared task table; None means both supported types.
     pub ticket_type: Option<TicketKind>,
     /// Full-text search over the table's text index.
@@ -245,6 +341,9 @@ impl ListQuery {
             if let Some(term) = filter.encode(column.field())? {
                 terms.push(term);
             }
+        }
+        for condition in &self.conditions {
+            terms.push(condition.encode()?);
         }
         if let Some(search) = self.search.as_deref().filter(|s| !s.trim().is_empty()) {
             terms.push(format!("123TEXTQUERY321={}", query_value(search)?));
@@ -394,6 +493,50 @@ mod tests {
             ..ListQuery::default()
         };
         assert!(query.encode().is_err());
+    }
+
+    #[test]
+    fn encodes_conditions_as_or_groups_combined_with_and() {
+        let query = ListQuery {
+            conditions: vec![
+                Condition {
+                    any_of: vec![
+                        Atom::new("assigned_to.name", Operator::Like, vec!["ada".into()]),
+                        Atom::new("assigned_to", Operator::IsEmpty, Vec::new()),
+                    ],
+                },
+                Condition {
+                    any_of: vec![Atom::new(
+                        "priority",
+                        Operator::NotIn,
+                        vec!["4".into(), "5".into()],
+                    )],
+                },
+            ],
+            ..ListQuery::active()
+        };
+        assert_eq!(
+            query.encode().unwrap(),
+            "active=true^assigned_to.nameLIKEada^ORassigned_toISEMPTY\
+             ^priorityNOT IN4,5^ORDERBYDESCnumber"
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_conditions() {
+        for atom in [
+            Atom::new("state", Operator::In, Vec::new()),
+            Atom::new("state", Operator::In, vec!["1,2".into()]),
+            Atom::new("number", Operator::Like, vec!["a^ORb".into()]),
+            Atom::new("number", Operator::Like, vec![" ".into()]),
+            Atom::new("number", Operator::IsEmpty, vec!["x".into()]),
+        ] {
+            let query = ListQuery {
+                conditions: vec![Condition { any_of: vec![atom] }],
+                ..ListQuery::default()
+            };
+            assert!(query.encode().is_err());
+        }
     }
 
     #[test]
