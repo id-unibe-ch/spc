@@ -1,8 +1,8 @@
 use clap::{Parser, Subcommand};
 
 use crate::commands::{
-    login::LoginCommand, logout::LogoutCommand, status::StatusCommand, ticket::TicketCommand,
-    ui::UiCommand,
+    info::InfoCommand, login::LoginCommand, logout::LogoutCommand, status::StatusCommand,
+    ticket::TicketCommand, ui::UiCommand,
 };
 use crate::ticket::TicketKind;
 
@@ -20,6 +20,8 @@ pub enum Command {
     /// Remove the saved login from the system keychain
     Logout(LogoutCommand),
     /// Check whether the saved session is still valid
+    Info(InfoCommand),
+    /// Show active tickets assigned to you and your groups
     Status(StatusCommand),
     /// Manage incidents
     Incident(TicketCommand),
@@ -34,6 +36,7 @@ impl Command {
         match self {
             Command::Login(cmd) => cmd.run().await,
             Command::Logout(cmd) => cmd.run().await,
+            Command::Info(cmd) => cmd.run().await,
             Command::Status(cmd) => cmd.run().await,
             Command::Incident(cmd) => cmd.run(TicketKind::Incident).await,
             Command::Case(cmd) => cmd.run(TicketKind::UniBeCase).await,
@@ -53,6 +56,20 @@ mod tests {
         let cli = Cli::try_parse_from(["spc", "status"]).unwrap();
         assert!(matches!(cli.command, Command::Status(_)));
         assert!(Cli::try_parse_from(["spc", "status", "--url", "https://example.com"]).is_err());
+        let cli = Cli::try_parse_from(["spc", "status", "--watch"]).unwrap();
+        assert!(matches!(cli.command, Command::Status(cmd) if cmd.watch == Some(30)));
+        let cli = Cli::try_parse_from(["spc", "status", "--watch", "10"]).unwrap();
+        assert!(matches!(cli.command, Command::Status(cmd) if cmd.watch == Some(10)));
+        for value in ["0", "-1", "abc"] {
+            assert!(Cli::try_parse_from(["spc", "status", "--watch", value]).is_err());
+        }
+    }
+
+    #[test]
+    fn parses_info_without_arguments() {
+        let cli = Cli::try_parse_from(["spc", "info"]).unwrap();
+        assert!(matches!(cli.command, Command::Info(_)));
+        assert!(Cli::try_parse_from(["spc", "info", "--watch"]).is_err());
     }
 
     #[test]

@@ -3839,6 +3839,7 @@ dependencies = [
  "tempfile",
  "termimad",
  "thirtyfour",
+ "time",
  "tokio",
  "viuer",
 ]

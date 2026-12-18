@@ -49,10 +49,18 @@ Sign in to your University of Bern ServiceNow portal. Replace the example URL wi
 
 ```sh
 spc login https://your-service-portal.example
+spc info
 spc status
 ```
 
 The sign-in opens a browser. Once you finish signing in, `spc` saves your session securely in your system keychain.
+`spc info` checks the saved login. `spc status` shows your 20 newest active
+incidents and UniBe cases assigned directly to you, plus 20 per type assigned
+to your groups (without repeating your own tickets). Sections appear side by
+side where the terminal is wide enough. Refresh the dashboard every 30 seconds
+with `spc status --watch`, or choose an interval with `spc status --watch 10`.
+Watch mode shows the local time of the last successful refresh. Press Ctrl-C
+to stop watching.
 
 ## Work your way
 
