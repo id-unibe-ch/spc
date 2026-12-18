@@ -131,7 +131,7 @@ impl CreateDialog {
     fn switch_kind(&mut self) -> CreateOutcome {
         self.kind = match self.kind {
             TicketKind::Incident => TicketKind::UniBeCase,
-            TicketKind::UniBeCase => TicketKind::Incident,
+            TicketKind::UniBeCase | TicketKind::IncidentTask => TicketKind::Incident,
         };
         self.form = None;
         self.error = None;

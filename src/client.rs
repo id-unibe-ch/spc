@@ -11,7 +11,7 @@ use serde::Deserialize;
 
 use crate::activity::{ActivityEntry, parse_portal_stream};
 use crate::assignment::{
-    AssignmentForm, AssignmentUpdate, Choice, UpdatedAssignment, encoded_query,
+    AssignmentForm, AssignmentUpdate, Choice, UpdatedAssignment, encoded_query, field_value,
     parse_assignment_form, parse_choices, parse_member_ids, parse_reference_ids,
     parse_update_response, split_user_qualifier,
 };
@@ -43,7 +43,7 @@ const COOKIE_NAME: &str = "glide_user_activity";
 const TABLE_PATH: &str = "/api/now/table";
 const ATTACHMENT_PATH: &str = "/api/now/attachment";
 const MAX_DOWNLOAD_BYTES: usize = 25 * 1024 * 1024;
-const TICKET_FIELDS: &str = "sys_id,number,short_description,state,priority,impact,urgency,caller_id,u_affected_user,opened_by,company,assigned_to,assignment_group,u_description_html,description,u_technical_service,service_offering,business_service,contact_type,u_competence_center,comments_and_work_notes";
+const TICKET_FIELDS: &str = "sys_id,number,short_description,state,priority,impact,urgency,caller_id,u_affected_user,opened_by,company,assigned_to,assignment_group,u_description_html,description,u_technical_service,service_offering,business_service,contact_type,u_competence_center,incident,comments_and_work_notes";
 const PORTAL_PAGE_PATH: &str = "/api/now/sp/page";
 const TICKET_PAGE_ID: &str = "ticket";
 const TICKET_LIST_FIELDS: &str =
@@ -66,6 +66,7 @@ const BUSINESS_SERVICES: &str = "service_classification=Business Service";
 /// Operational services and offerings only, like the portal's service filters.
 const OPERATIONAL: &str = "operational_status=1^nameISNOTEMPTY^ORDERBYname";
 const CHOICE_LIMIT: &str = "10000";
+const RELATED_LIMIT: &str = "100";
 /// Keeps `sys_idIN` queries well below common URL length limits.
 const USER_ID_CHUNK: usize = 100;
 const MY_LISTS_PATH: &str = "/api/now/table/sys_ux_my_list";
@@ -804,18 +805,103 @@ impl ServiceNowClient {
         resolution: &Resolution,
     ) -> anyhow::Result<ResolvedTicket> {
         ensure_sys_id(kind, sys_id)?;
-        let resolution = Resolution::new(resolution.code.clone(), &resolution.notes)?;
+        if resolution.kind != kind {
+            bail!("resolution does not belong to this {}", kind.noun());
+        }
+        let resolution = Resolution::new(kind, resolution.code.clone(), &resolution.notes)?;
+        let fields = match kind.resolution_code_field() {
+            Some(field) => format!("number,state,{field}"),
+            None => "number,state".to_owned(),
+        };
         let body = self
-            .patch_record(
-                kind,
-                sys_id,
-                &format!("number,state,{}", kind.resolution_code_field()),
-                resolution.body(kind),
-            )
+            .patch_record(kind, sys_id, &fields, resolution.body())
             .await?;
         let resolved = parse_resolve_response(&body, kind)?;
         resolved.verify(&resolution)?;
         Ok(resolved)
+    }
+
+    /// Links a record to an incident (`TicketKind::incident_field`) and checks the stored value.
+    pub async fn link_incident(
+        &self,
+        kind: TicketKind,
+        sys_id: &str,
+        incident_sys_id: &str,
+    ) -> anyhow::Result<()> {
+        ensure_sys_id(kind, sys_id)?;
+        ensure_sys_id(TicketKind::Incident, incident_sys_id)?;
+        let field = kind
+            .incident_field()
+            .with_context(|| format!("{} records cannot be linked to an incident", kind.noun()))?;
+        let body = self
+            .patch_record(
+                kind,
+                sys_id,
+                &format!("number,{field}"),
+                serde_json::json!({ field: incident_sys_id }),
+            )
+            .await?;
+        let mut result = serde_json::from_slice::<
+            ResultEnvelope<serde_json::Map<String, serde_json::Value>>,
+        >(&body)
+        .context("service portal returned a malformed update response")?
+        .result;
+        let stored = match result.remove(field) {
+            Some(value) => {
+                field_value(value).context("service portal returned a malformed update response")?
+            }
+            None => Default::default(),
+        };
+        if stored.value != incident_sys_id {
+            bail!("ServiceNow did not store the incident link");
+        }
+        Ok(())
+    }
+
+    /// Records of `kind` linked to the incident `incident_sys_id` (tasks, the case).
+    pub async fn linked_to_incident(
+        &self,
+        kind: TicketKind,
+        incident_sys_id: &str,
+    ) -> anyhow::Result<Vec<TicketSummary>> {
+        ensure_sys_id(TicketKind::Incident, incident_sys_id)?;
+        let field = kind
+            .incident_field()
+            .with_context(|| format!("{} records are not linked to incidents", kind.noun()))?;
+        let body = self
+            .get(
+                &table_path(kind),
+                &[
+                    (
+                        "sysparm_query",
+                        format!("{field}={incident_sys_id}^ORDERBYnumber"),
+                    ),
+                    ("sysparm_fields", TICKET_LIST_FIELDS.to_owned()),
+                    ("sysparm_limit", RELATED_LIMIT.to_owned()),
+                    ("sysparm_display_value", "true".to_owned()),
+                ],
+            )
+            .await?;
+        parse_list_response(&body, kind)
+    }
+
+    /// The list row of the record `sys_id`.
+    pub async fn summary(&self, kind: TicketKind, sys_id: &str) -> anyhow::Result<TicketSummary> {
+        ensure_sys_id(kind, sys_id)?;
+        let body = self
+            .get(
+                &table_path(kind),
+                &[
+                    ("sysparm_query", format!("sys_id={sys_id}")),
+                    ("sysparm_fields", TICKET_LIST_FIELDS.to_owned()),
+                    ("sysparm_limit", "1".to_owned()),
+                    ("sysparm_display_value", "true".to_owned()),
+                ],
+            )
+            .await?;
+        parse_list_response(&body, kind)?
+            .pop()
+            .with_context(|| format!("{} was not found", kind.noun()))
     }
 
     async fn patch_record(
@@ -1278,7 +1364,7 @@ mod tests {
             .match_query(Matcher::AllOf(vec![
                 Matcher::UrlEncoded(
                     "sysparm_query".into(),
-                    "active=true^assigned_toDYNAMICabc^sys_class_nameINincident,sn_customerservice_unibe_case^ORDERBYDESCnumber"
+                    "active=true^assigned_toDYNAMICabc^sys_class_nameINincident,sn_customerservice_unibe_case,incident_task^ORDERBYDESCnumber"
                         .into(),
                 ),
                 Matcher::UrlEncoded("sysparm_offset".into(), "50".into()),
@@ -1870,6 +1956,7 @@ mod tests {
     #[tokio::test]
     async fn resolves_with_code_and_notes_and_verifies_result() {
         let resolution = Resolution::new(
+            TicketKind::Incident,
             FieldChoice {
                 value: "Known error".into(),
                 label: "Known Error".into(),
@@ -1967,8 +2054,12 @@ mod tests {
             .resolution_form(TicketKind::UniBeCase, "abc123")
             .await
             .unwrap();
-        let resolution =
-            Resolution::new(form.find_code("solved").unwrap().clone(), "Done").unwrap();
+        let resolution = Resolution::new(
+            TicketKind::UniBeCase,
+            form.find_code("solved").unwrap().clone(),
+            "Done",
+        )
+        .unwrap();
         let resolved = client
             .resolve(TicketKind::UniBeCase, "abc123", &resolution)
             .await

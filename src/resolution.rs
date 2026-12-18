@@ -3,7 +3,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::assignment::{FieldValue, field_value, find_form, find_new_form, text};
-use crate::ticket::TicketKind;
+use crate::ticket::{ResolutionStyle, TicketKind};
 
 /// Value of the "Resolved" state (shared by incidents and UniBe cases).
 pub const RESOLVED_STATE: &str = "6";
@@ -63,8 +63,11 @@ pub struct ResolutionForm {
     pub sys_id: String,
     pub number: String,
     pub state: ChoiceField,
-    /// The resolution code field (`TicketKind::resolution_code_field`).
+    /// The resolution code field (`TicketKind::resolution_code_field`), or for kinds closed
+    /// by state (`ResolutionStyle::CloseState`) the closing states offered by the state field.
     pub code: ChoiceField,
+    /// Whether `code` holds closing states instead of resolution codes.
+    pub close_by_state: bool,
 }
 
 impl ResolutionForm {
@@ -72,11 +75,22 @@ impl ResolutionForm {
     pub fn ensure_resolvable(&self) -> anyhow::Result<()> {
         let state = &self.state;
         let number = &self.number;
-        if state.value == RESOLVED_STATE || state.close_states.contains(&state.value) {
+        let closed = if self.close_by_state {
+            self.code.choice(&state.value).is_some()
+        } else {
+            state.value == RESOLVED_STATE
+        };
+        if closed || state.close_states.contains(&state.value) {
             bail!("{number} is already {}", state.display());
         }
         if state.readonly {
             bail!("the state of {number} cannot be changed");
+        }
+        if self.close_by_state {
+            if self.code.choices.is_empty() {
+                bail!("the portal offers no closing states for {number}");
+            }
+            return Ok(());
         }
         if self.code.readonly {
             bail!("the resolution code of {number} cannot be changed");
@@ -111,8 +125,13 @@ impl ResolutionForm {
             })
             .with_context(|| {
                 let valid: Vec<&str> = choices.iter().map(FieldChoice::label).collect();
+                let what = if self.close_by_state {
+                    "closing state"
+                } else {
+                    "resolution code"
+                };
                 format!(
-                    "unknown resolution code `{input}`; choose one of: {}",
+                    "unknown {what} `{input}`; choose one of: {}",
                     valid.join(", ")
                 )
             })
@@ -133,48 +152,71 @@ impl ResolutionForm {
 /// Field values sent to resolve a record.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Resolution {
+    pub kind: TicketKind,
+    /// The resolution code, or the closing state for `ResolutionStyle::CloseState`.
     pub code: FieldChoice,
     pub notes: String,
 }
 
 impl Resolution {
-    pub fn new(code: FieldChoice, notes: &str) -> anyhow::Result<Self> {
-        if code.value.is_empty()
-            || code.value.len() > MAX_CODE_LENGTH
-            || code.value.chars().any(char::is_control)
-        {
-            bail!("resolution code is invalid");
+    pub fn new(kind: TicketKind, code: FieldChoice, notes: &str) -> anyhow::Result<Self> {
+        let style = kind.resolution();
+        let valid = match style {
+            ResolutionStyle::Code(_) => {
+                !code.value.is_empty()
+                    && code.value.len() <= MAX_CODE_LENGTH
+                    && !code.value.chars().any(char::is_control)
+            }
+            ResolutionStyle::CloseState(states) => states.contains(&code.value.as_str()),
+        };
+        if !valid {
+            bail!("{} is invalid", style.choice_label());
         }
         let notes = notes.trim();
         if notes.is_empty() {
             bail!("resolution notes are required");
         }
         Ok(Self {
+            kind,
             code,
             notes: notes.to_owned(),
         })
     }
 
-    pub fn body(&self, kind: TicketKind) -> Value {
+    /// The state the record is set to.
+    pub fn state(&self) -> &str {
+        match self.kind.resolution() {
+            ResolutionStyle::Code(_) => RESOLVED_STATE,
+            ResolutionStyle::CloseState(_) => &self.code.value,
+        }
+    }
+
+    pub fn body(&self) -> Value {
         let mut body = serde_json::Map::new();
-        body.insert(STATE_FIELD.into(), RESOLVED_STATE.into());
-        body.insert(
-            kind.resolution_code_field().into(),
-            self.code.value.clone().into(),
-        );
+        body.insert(STATE_FIELD.into(), self.state().into());
+        if let Some(field) = self.kind.resolution_code_field() {
+            body.insert(field.into(), self.code.value.clone().into());
+        }
         body.insert(NOTES_FIELD.into(), self.notes.clone().into());
         Value::Object(body)
     }
 
     pub fn describe(&self, form: &ResolutionForm) -> Vec<String> {
-        vec![
-            format!(
+        match self.kind.resolution() {
+            ResolutionStyle::Code(_) => vec![
+                format!(
+                    "State: {} → {}",
+                    form.state.display(),
+                    form.resolved_label()
+                ),
+                format!("Resolution code: {}", self.code.label()),
+            ],
+            ResolutionStyle::CloseState(_) => vec![format!(
                 "State: {} → {}",
                 form.state.display(),
-                form.resolved_label()
-            ),
-            format!("Resolution code: {}", self.code.label()),
-        ]
+                self.code.label()
+            )],
+        }
     }
 }
 
@@ -189,14 +231,16 @@ pub struct ResolvedTicket {
 impl ResolvedTicket {
     /// Fails if ServiceNow did not store the requested state and code.
     pub fn verify(&self, resolution: &Resolution) -> anyhow::Result<()> {
-        if self.state.value != RESOLVED_STATE {
+        if self.state.value != resolution.state() {
             bail!(
                 "ServiceNow did not resolve {} (state: {})",
                 self.number,
                 display(&self.state)
             );
         }
-        if self.code.value != resolution.code.value {
+        if resolution.kind.resolution_code_field().is_some()
+            && self.code.value != resolution.code.value
+        {
             bail!(
                 "ServiceNow did not apply the resolution code (now: {})",
                 display(&self.code)
@@ -233,7 +277,10 @@ pub fn parse_resolve_response(body: &[u8], kind: TicketKind) -> anyhow::Result<R
     Ok(ResolvedTicket {
         number: field("number")?.value,
         state: field(STATE_FIELD)?,
-        code: field(kind.resolution_code_field())?,
+        code: match kind.resolution_code_field() {
+            Some(name) => field(name)?,
+            None => FieldValue::default(),
+        },
     })
 }
 
@@ -247,11 +294,34 @@ pub fn parse_resolution_form(
         serde_json::from_slice(body).context("service portal returned a malformed form page")?;
     let form = find_form(&page, kind, sys_id)?;
     let fields = &form["_fields"];
+    let state = parse_choice_field(fields, STATE_FIELD)?;
+    let (code, close_by_state) = match kind.resolution() {
+        ResolutionStyle::Code(field) => (parse_choice_field(fields, field)?, false),
+        ResolutionStyle::CloseState(values) => {
+            let known = if state.choices.is_empty() {
+                fallback_states(kind)
+            } else {
+                state.choices.clone()
+            };
+            let choices = values
+                .iter()
+                .filter_map(|value| known.iter().find(|choice| choice.value == *value))
+                .cloned()
+                .collect();
+            let code = ChoiceField {
+                choices,
+                readonly: state.readonly,
+                ..ChoiceField::default()
+            };
+            (code, true)
+        }
+    };
     Ok(ResolutionForm {
         sys_id: sys_id.to_owned(),
         number: text(form, "display_value"),
-        state: parse_choice_field(fields, STATE_FIELD)?,
-        code: parse_choice_field(fields, kind.resolution_code_field())?,
+        state,
+        code,
+        close_by_state,
     })
 }
 
@@ -292,6 +362,14 @@ pub fn fallback_states(kind: TicketKind) -> Vec<FieldChoice> {
             (RESOLVED_STATE, "Resolved"),
             ("20", "Resolved without Response"),
             ("3", "Closed"),
+        ],
+        TicketKind::IncidentTask => &[
+            ("-5", "Pending"),
+            ("1", "Open"),
+            ("2", "Work in Progress"),
+            ("3", "Closed Complete"),
+            ("4", "Closed Incomplete"),
+            ("7", "Closed Skipped"),
         ],
     };
     states
@@ -366,6 +444,43 @@ mod tests {
         .unwrap()
     }
 
+    fn task_form(state: &str) -> ResolutionForm {
+        let page = format!(
+            r#"{{"result":{{"form":{{"table":"incident_task","sys_id":"{SYS_ID}","display_value":"TASK001","_fields":{{
+                "state":{{"value":"{state}","displayValue":"","readonly":false,"choices":[{{"label":"Pending","value":"-5"}},{{"label":"Open","value":"1"}},{{"label":"Work in Progress","value":"2"}},{{"label":"Closed Complete","value":"3"}},{{"label":"Closed Incomplete","value":"4"}},{{"label":"Closed Skipped","value":"7"}}]}}}}}}}}}}"#
+        );
+        parse_resolution_form(page.as_bytes(), TicketKind::IncidentTask, SYS_ID).unwrap()
+    }
+
+    #[test]
+    fn tasks_close_with_a_closing_state_and_notes() {
+        let form = task_form("2");
+        let (labels, default) = form.code_picker();
+        assert_eq!(
+            labels,
+            ["Closed Complete", "Closed Incomplete", "Closed Skipped"]
+        );
+        assert_eq!(default, 0);
+        assert!(form.ensure_resolvable().is_ok());
+        for state in ["3", "7"] {
+            let error = task_form(state).ensure_resolvable().unwrap_err();
+            assert!(error.to_string().contains("already"), "{error}");
+        }
+
+        let skipped = form.find_code("closed skipped").unwrap().clone();
+        let resolution = Resolution::new(TicketKind::IncidentTask, skipped, " Done ").unwrap();
+        assert_eq!(resolution.state(), "7");
+        assert_eq!(
+            resolution.body(),
+            serde_json::json!({"state": "7", "close_notes": "Done"})
+        );
+        let resolved = FieldChoice {
+            value: "6".into(),
+            label: "Resolved".into(),
+        };
+        assert!(Resolution::new(TicketKind::IncidentTask, resolved, "Done").is_err());
+    }
+
     #[test]
     fn parses_state_and_codes_without_none_entry() {
         let form = form("2");
@@ -409,8 +524,12 @@ mod tests {
     #[test]
     fn builds_body_and_preview_and_verifies_response() {
         let form = form("2");
-        let resolution =
-            Resolution::new(form.find_code("Known error").unwrap().clone(), " Fixed \n").unwrap();
+        let resolution = Resolution::new(
+            TicketKind::Incident,
+            form.find_code("Known error").unwrap().clone(),
+            " Fixed \n",
+        )
+        .unwrap();
         let resolved = parse_resolve_response(
             br#"{"result":{"number":"INC001","state":{"value":"6","display_value":"Resolved"},"close_code":{"value":"Known error","display_value":"Known Error"}}}"#,
             TicketKind::Incident,
@@ -423,7 +542,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(
-            resolution.body(TicketKind::Incident),
+            resolution.body(),
             serde_json::json!({"state": "6", "close_code": "Known error", "close_notes": "Fixed"})
         );
         assert_eq!(
@@ -435,7 +554,7 @@ mod tests {
         );
         assert!(resolved.verify(&resolution).is_ok());
         assert!(ignored.verify(&resolution).is_err());
-        assert!(Resolution::new(resolution.code.clone(), "  ").is_err());
+        assert!(Resolution::new(TicketKind::Incident, resolution.code.clone(), "  ").is_err());
         assert!(parse_resolve_response(b"{}", TicketKind::Incident).is_err());
     }
 }

@@ -7,7 +7,9 @@ use ratatui::text::{Line, Span, Text};
 use termimad::MadSkin;
 
 use super::app::Detail;
-use crate::commands::ticket::{activity_section, description_section, image_label, metadata_table};
+use crate::commands::ticket::{
+    activity_section, description_section, image_label, metadata_table, related_table,
+};
 
 pub fn render(content: &Detail, width: u16, graphics: bool) -> Text<'static> {
     let width = width.max(20);
@@ -26,6 +28,14 @@ pub fn render(content: &Detail, width: u16, graphics: bool) -> Text<'static> {
         Some(width),
     )));
     text.lines.push(Line::default());
+    if !content.related.is_empty() {
+        text.lines.push(Line::from(Span::styled(
+            "Related",
+            Style::default().add_modifier(Modifier::BOLD),
+        )));
+        text.extend(ansi(&related_table(&content.related, Some(width))));
+        text.lines.push(Line::default());
+    }
 
     let mut markdown = description_section(&content.ticket, &content.images);
     markdown.push('\n');

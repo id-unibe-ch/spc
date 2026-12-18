@@ -10,7 +10,7 @@ use ratatui::widgets::{
 };
 use ratatui_image::Image;
 
-use super::app::{App, Focus, ImageViewer, Modal, kind_label};
+use super::app::{App, Focus, ImageViewer, KINDS, Modal, kind_label};
 use super::bridge::Note;
 use super::create::{CreateDialog, Row as CreateRow};
 use super::detail;
@@ -44,6 +44,8 @@ const KEY_HELP: &[(&str, &str)] = &[
     ("a", "change the assignee"),
     ("A", "assign to me"),
     ("n", "create a ticket"),
+    ("T", "create a task for the incident"),
+    ("I", "create an incident from the case"),
     ("i", "view images"),
     ("o", "open an image in the browser"),
     ("?", "this help"),
@@ -81,7 +83,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, theme: &Theme) {
 fn draw_kinds(frame: &mut Frame, app: &App, area: Rect, theme: &Theme) {
     let mut items = vec![ListItem::new("Built-in").style(Style::default().fg(theme.accent).bold())];
     for (index, source) in app.sources.iter().enumerate() {
-        if index == 2 {
+        if index == KINDS.len() {
             items.push(ListItem::new("My lists").style(Style::default().fg(theme.accent).bold()));
         }
         let label = if source.saved.is_some() {
@@ -99,10 +101,10 @@ fn draw_kinds(frame: &mut Frame, app: &App, area: Rect, theme: &Theme) {
             item
         });
     }
-    if app.sources.len() == 2 {
+    if app.sources.len() == KINDS.len() {
         items.push(ListItem::new("My lists").style(Style::default().fg(theme.accent).bold()));
     }
-    let selected = app.kind + if app.kind < 2 { 1 } else { 2 };
+    let selected = app.kind + if app.kind < KINDS.len() { 1 } else { 2 };
     let mut state = ListState::default().with_selected(Some(selected));
     let list = List::new(items)
         .block(pane(" Sources ", app.focus == Focus::Kinds, theme))
@@ -734,13 +736,13 @@ mod tests {
         assert!(text.contains("My lists"));
         assert!(text.contains("Assigned"));
         assert!(text.contains("Problems (problem)"));
-        app.kind = 2;
-        app.lists[2].rows.push(ListedTicket::from_summary(
+        app.kind = KINDS.len();
+        app.lists[KINDS.len()].rows.push(ListedTicket::from_summary(
             TicketKind::UniBeCase,
             serde_json::from_str(r#"{"number":"UniBe0001","short_description":"Case row"}"#)
                 .unwrap(),
         ));
-        app.lists[2].table.select(Some(0));
+        app.lists[KINDS.len()].table.select(Some(0));
         terminal
             .draw(|frame| draw(frame, &mut app, &theme))
             .unwrap();

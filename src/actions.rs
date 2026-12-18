@@ -21,7 +21,7 @@ use crate::creation::{
 use crate::images::{self, ImageRef, collect_images, temp_file_name, write_temp_image};
 use crate::journal::{JournalEntry, JournalKind, quote};
 use crate::resolution::{FieldChoice, Resolution, display};
-use crate::ticket::{Ticket, TicketKind, normalize_number};
+use crate::ticket::{Related, Ticket, TicketKind, TicketSummary, normalize_number};
 
 /// How a flow asks the user for decisions and reports results.
 pub trait Interaction: Send {
@@ -104,6 +104,61 @@ pub async fn load_activity(
             fallback()
         }
     }
+}
+
+/// Loads records linked to the ticket; lookup errors only produce a warning.
+pub async fn load_related(
+    client: &ServiceNowClient,
+    kind: TicketKind,
+    ticket: &Ticket,
+    warn: &mut impl FnMut(String),
+) -> Related {
+    let mut related = Related::default();
+    if kind == TicketKind::Incident {
+        if !images::is_valid_sys_id(&ticket.sys_id) {
+            return related;
+        }
+        let (tasks, cases) = tokio::join!(
+            client.linked_to_incident(TicketKind::IncidentTask, &ticket.sys_id),
+            client.linked_to_incident(TicketKind::UniBeCase, &ticket.sys_id),
+        );
+        match tasks {
+            Ok(tasks) => related.tasks = tasks,
+            Err(error) => warn(format!("could not load incident tasks: {error:#}")),
+        }
+        match cases {
+            Ok(mut cases) => {
+                if cases.len() > 1 {
+                    warn(format!(
+                        "{} UniBe cases are linked to {}; showing the first",
+                        cases.len(),
+                        ticket.number
+                    ));
+                }
+                related.case = (!cases.is_empty()).then(|| cases.swap_remove(0));
+            }
+            Err(error) => warn(format!("could not load the linked UniBe case: {error:#}")),
+        }
+        return related;
+    }
+    let Some(reference) = &ticket.incident else {
+        return related;
+    };
+    let fallback = || TicketSummary {
+        number: reference.display_value.clone(),
+        ..TicketSummary::default()
+    };
+    related.incident = Some(match reference.sys_id() {
+        Some(sys_id) => client
+            .summary(TicketKind::Incident, sys_id)
+            .await
+            .unwrap_or_else(|error| {
+                warn(format!("could not load the linked incident: {error:#}"));
+                fallback()
+            }),
+        None => fallback(),
+    });
+    related
 }
 
 /// Downloads image `index` (0-based) into a private temp file and opens it in the browser.
@@ -407,11 +462,12 @@ pub async fn resolve(
     }
     form.ensure_resolvable()?;
 
+    let what = kind.resolution().choice_label();
     let code = match code {
         Some(code) => form.find_code(code)?.clone(),
         None => {
             let (labels, default) = form.code_picker();
-            let selection = ui.pick("Resolution code", labels, default).await?;
+            let selection = ui.pick(&capitalize(what), labels, default).await?;
             match selection.and_then(|index| form.code.choices.get(index)) {
                 Some(code) => code.clone(),
                 None => return Ok(()),
@@ -422,13 +478,13 @@ pub async fn resolve(
     let title = ticket_title(&ticket);
     let help = editor_help(
         &title,
-        &format!("Resolution notes for resolution code \"{}\".", code.label()),
+        &format!("Resolution notes for {what} \"{}\".", code.label()),
     );
     let Some(notes) = compose(ui, message, "", help).await? else {
         ui.info("Aborted: resolution notes are required.".to_owned());
         return Ok(());
     };
-    let resolution = Resolution::new(code, &notes)?;
+    let resolution = Resolution::new(kind, code, &notes)?;
     let preview = format_preview(
         &title,
         &resolution.describe(&form),
@@ -448,15 +504,23 @@ pub async fn resolve(
     } else {
         &resolved.number
     };
-    ui.info(
-        [
-            format!("Resolved {number}:"),
-            format!("  State: {}", display(&resolved.state)),
-            format!("  Resolution code: {}", display(&resolved.code)),
-        ]
-        .join("\n"),
-    );
+    let mut lines = vec![
+        format!("Resolved {number}:"),
+        format!("  State: {}", display(&resolved.state)),
+    ];
+    if kind.resolution_code_field().is_some() {
+        lines.push(format!("  Resolution code: {}", display(&resolved.code)));
+    }
+    ui.info(lines.join("\n"));
     Ok(())
+}
+
+fn capitalize(text: &str) -> String {
+    let mut chars = text.chars();
+    chars
+        .next()
+        .map(|first| first.to_uppercase().chain(chars).collect())
+        .unwrap_or_default()
 }
 
 /// Values given on the command line; anything missing is asked for.
@@ -466,19 +530,172 @@ pub struct CreateInput {
     pub description: Option<String>,
     /// Value, sys_id, or label per field; a name to search for the affected user.
     pub values: BTreeMap<CreateField, String>,
+    /// Suggested values (e.g. copied from a case); still asked for, preselected.
+    pub prefill: Prefill,
+}
+
+/// Initial values of the create prompts.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Prefill {
+    pub short_description: String,
+    pub description: String,
+    /// Value or sys_id (matched first) or label per choice/reference field.
+    pub values: BTreeMap<CreateField, FieldChoice>,
+}
+
+impl Prefill {
+    /// The prompt values of a new incident created from `case`.
+    pub fn from_case(case: &Ticket) -> Self {
+        let mut values = BTreeMap::new();
+        let mut reference = |field, reference: &Option<crate::ticket::Reference>| {
+            if let Some(reference) = reference
+                && let Some(sys_id) = reference.sys_id()
+            {
+                values.insert(
+                    field,
+                    FieldChoice {
+                        value: sys_id.to_owned(),
+                        label: reference.display_value.clone(),
+                    },
+                );
+            }
+        };
+        reference(CreateField::AffectedUser, &case.u_affected_user);
+        reference(CreateField::CompetenceCenter, &case.u_competence_center);
+        reference(CreateField::Service, &case.business_service);
+        reference(CreateField::Offering, &case.service_offering);
+        reference(CreateField::AssignmentGroup, &case.assignment_group);
+        if !case.contact_type.is_empty() {
+            values.insert(
+                CreateField::Channel,
+                FieldChoice {
+                    value: case.contact_type.clone(),
+                    label: case.contact_type.clone(),
+                },
+            );
+        }
+        Self {
+            short_description: case.short_description.clone(),
+            description: case.description.clone(),
+            values,
+        }
+    }
+
+    /// The value of the option matching the suggestion for `field`, if any.
+    fn default_for(&self, field: CreateField, options: &[FieldChoice]) -> Option<String> {
+        let wanted = self.values.get(&field)?;
+        options
+            .iter()
+            .find(|option| option.value == wanted.value)
+            .or_else(|| {
+                options
+                    .iter()
+                    .find(|option| option.label().eq_ignore_ascii_case(wanted.label()))
+            })
+            .map(|option| option.value.clone())
+    }
 }
 
 /// Picker entry for leaving an optional field empty.
 pub const NONE_LABEL: &str = "(none)";
 const SEARCH_AGAIN: &str = "Search again…";
+const SEARCH_OTHER: &str = "Search another user…";
 
 /// Asks for every field of the new-record form, then previews and creates the ticket.
 pub async fn create(
     client: &ServiceNowClient,
     kind: TicketKind,
+    input: CreateInput,
+    ui: &mut impl Interaction,
+) -> anyhow::Result<Option<CreatedTicket>> {
+    if !kind.supports_create() {
+        bail!(
+            "{} are created from their incident (`spc incident create-task`)",
+            kind.plural()
+        );
+    }
+    match prepare_create(client, kind, input, ui).await? {
+        Some(request) => submit_create(client, &request, ui).await,
+        None => Ok(None),
+    }
+}
+
+/// Creates a task of the incident `incident_number`.
+pub async fn create_task(
+    client: &ServiceNowClient,
+    incident_number: &str,
+    input: CreateInput,
+    ui: &mut impl Interaction,
+) -> anyhow::Result<Option<CreatedTicket>> {
+    let number = normalize_number(TicketKind::Incident, incident_number)?;
+    let incident = client.ticket(TicketKind::Incident, number).await?;
+    let field = TicketKind::IncidentTask
+        .incident_field()
+        .context("incident tasks have no incident field")?;
+    let Some(mut request) = prepare_create(client, TicketKind::IncidentTask, input, ui).await?
+    else {
+        return Ok(None);
+    };
+    request.link(
+        field,
+        "Incident",
+        &incident.sys_id,
+        &ticket_title(&incident),
+    )?;
+    submit_create(client, &request, ui).await
+}
+
+/// Creates an incident prefilled from the UniBe case `case_number` and links the case to it.
+pub async fn create_incident_from_case(
+    client: &ServiceNowClient,
+    case_number: &str,
     mut input: CreateInput,
     ui: &mut impl Interaction,
 ) -> anyhow::Result<Option<CreatedTicket>> {
+    let kind = TicketKind::UniBeCase;
+    let number = normalize_number(kind, case_number)?;
+    let case = client.ticket(kind, number).await?;
+    if let Some(incident) = &case.incident {
+        bail!(
+            "{} is already linked to incident {}",
+            case.number,
+            incident.display_value
+        );
+    }
+    if !images::is_valid_sys_id(&case.sys_id) {
+        bail!("{} sys_id is invalid", kind.noun());
+    }
+    input.prefill = Prefill::from_case(&case);
+    let Some(request) = prepare_create(client, TicketKind::Incident, input, ui).await? else {
+        return Ok(None);
+    };
+    ui.info(format!(
+        "The new incident will be linked to {}.",
+        ticket_title(&case)
+    ));
+    let Some(created) = submit_create(client, &request, ui).await? else {
+        return Ok(None);
+    };
+    match client
+        .link_incident(kind, &case.sys_id, &created.sys_id)
+        .await
+    {
+        Ok(()) => ui.info(format!("Linked {} to {}.", case.number, created.number)),
+        Err(error) => ui.warn(format!(
+            "could not link {} to {} ({error:#}); link them in ServiceNow",
+            case.number, created.number
+        )),
+    }
+    Ok(Some(created))
+}
+
+/// Asks for every field of the new-record form; `None` if cancelled.
+async fn prepare_create(
+    client: &ServiceNowClient,
+    kind: TicketKind,
+    mut input: CreateInput,
+    ui: &mut impl Interaction,
+) -> anyhow::Result<Option<CreateRequest>> {
     let form = client
         .create_form(kind)
         .await
@@ -492,7 +709,7 @@ pub async fn create(
             CreateField::ShortDescription => {
                 let text = match input.short_description.take() {
                     Some(text) => text,
-                    None => match ui.input(&label, "").await? {
+                    None => match ui.input(&label, &input.prefill.short_description).await? {
                         Some(text) => text,
                         None => return cancelled(ui),
                     },
@@ -512,18 +729,33 @@ pub async fn create(
                     &format!("New {}: {}", kind.noun(), draft.short_description),
                     "Description of the ticket.",
                 );
-                draft.description = compose(ui, input.description.take(), "", help)
+                let initial = input.prefill.description.clone();
+                draft.description = compose(ui, input.description.take(), &initial, help)
                     .await?
                     .unwrap_or_default();
+                if required && draft.description.trim().is_empty() {
+                    ui.info(format!(
+                        "Aborted: the {} is required.",
+                        label.to_lowercase()
+                    ));
+                    return Ok(None);
+                }
                 continue;
             }
             CreateField::AffectedUser => {
-                choose_user(client, ui, &label, required, argument.as_deref()).await?
+                let suggested = input.prefill.values.get(&field);
+                choose_user(client, ui, &label, required, argument.as_deref(), suggested).await?
             }
             CreateField::Offering if draft.get(CreateField::Service).is_none() => continue,
+            CreateField::AssignedTo if draft.get(CreateField::AssignmentGroup).is_none() => {
+                continue;
+            }
             _ => {
                 let options = field_options(client, &form, field, &draft).await?;
-                let default = form.default_choice(field).map(|choice| choice.value);
+                let default = input
+                    .prefill
+                    .default_for(field, &options)
+                    .or_else(|| form.default_choice(field).map(|choice| choice.value));
                 choose(
                     ui,
                     &label,
@@ -547,8 +779,7 @@ pub async fn create(
             form.label(*field).to_lowercase()
         );
     }
-    let request = draft.request(&form)?;
-    submit_create(client, &request, ui).await
+    draft.request(&form).map(Some)
 }
 
 fn cancelled<T>(ui: &mut impl Interaction) -> anyhow::Result<Option<T>> {
@@ -604,6 +835,14 @@ pub async fn field_options(
             client.service_offerings(&service.value).await
         }
         CreateField::AssignmentGroup => client.assignment_groups(form.group_qualifier()).await,
+        CreateField::AssignedTo => {
+            let group = draft
+                .get(CreateField::AssignmentGroup)
+                .context("choose an assignment group first")?;
+            client
+                .assignable_users(form.user_qualifier(), &group.value)
+                .await
+        }
         CreateField::ShortDescription | CreateField::Description | CreateField::AffectedUser => {
             bail!("{label} is not chosen from a list")
         }
@@ -679,9 +918,18 @@ async fn choose_user(
     label: &str,
     required: bool,
     argument: Option<&str>,
+    suggested: Option<&FieldChoice>,
 ) -> anyhow::Result<Option<Option<FieldChoice>>> {
     let mut search = argument.map(str::to_owned);
     let from_argument = search.is_some();
+    if let Some(suggested) = suggested.filter(|_| !from_argument) {
+        let labels = vec![suggested.label().to_owned(), SEARCH_OTHER.to_owned()];
+        match ui.pick(label, labels, 0).await? {
+            Some(0) => return Ok(Some(Some(suggested.clone()))),
+            Some(_) => {}
+            None => return Ok(None),
+        }
+    }
     loop {
         let text = match search.take() {
             Some(text) => text,
@@ -1120,6 +1368,7 @@ mod tests {
             ]
             .into_iter()
             .collect(),
+            ..CreateInput::default()
         };
 
         // Short description typed, service left empty, group picked, preview declined.
@@ -1201,6 +1450,7 @@ mod tests {
             ]
             .into_iter()
             .collect(),
+            ..CreateInput::default()
         };
         let error = create(
             &client(&server),
@@ -1211,5 +1461,331 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(error.to_string(), r#"no channel matches "fax""#);
+    }
+
+    const TASK_FORM: &str = r#"{"result":{"form":{"table":"incident_task","_fields":{
+        "short_description":{"label":"Short description","mandatory":true,"value":""},
+        "assignment_group":{"label":"Assignment group","mandatory":false,"value":"",
+            "ed":{"qualifier":"javascript:'active=true'"}},
+        "assigned_to":{"label":"Assigned to","mandatory":false,"value":"",
+            "ed":{"qualifier":"javascript:'active=true'"}}}}}}"#;
+
+    #[tokio::test]
+    async fn create_task_links_the_incident_and_sends_group_and_assignee() {
+        use crate::creation::tests::id;
+        let mut server = Server::new_async().await;
+        let _incident = server
+            .mock("GET", "/api/now/table/incident")
+            .match_query(Matcher::Any)
+            .with_body(format!(
+                r#"{{"result":[{{"sys_id":"{}","number":"INC001","short_description":"Broken"}}]}}"#,
+                id(7)
+            ))
+            .create_async()
+            .await;
+        let _form = server
+            .mock("GET", "/api/now/sp/page")
+            .match_query(Matcher::AllOf(vec![
+                Matcher::UrlEncoded("table".into(), "incident_task".into()),
+                Matcher::UrlEncoded("sys_id".into(), "-1".into()),
+            ]))
+            .with_body(TASK_FORM)
+            .create_async()
+            .await;
+        let _groups = server
+            .mock("GET", "/api/now/table/sys_user_group")
+            .match_query(Matcher::UrlEncoded(
+                "sysparm_query".into(),
+                "active=true^ORDERBYname".into(),
+            ))
+            .with_body(format!(
+                r#"{{"result":[{{"sys_id":"{}","name":"Desk"}}]}}"#,
+                id(6)
+            ))
+            .create_async()
+            .await;
+        let _members = server
+            .mock("GET", "/api/now/table/sys_user_grmember")
+            .match_query(Matcher::Any)
+            .with_body(format!(r#"{{"result":[{{"user":"{}"}}]}}"#, id(3)))
+            .create_async()
+            .await;
+        let _users = server
+            .mock("GET", "/api/now/table/sys_user")
+            .match_query(Matcher::UrlEncoded(
+                "sysparm_query".into(),
+                format!("active=true^sys_idIN{}^ORDERBYname", id(3)),
+            ))
+            .with_body(format!(
+                r#"{{"result":[{{"sys_id":"{}","name":"Bob"}}]}}"#,
+                id(3)
+            ))
+            .create_async()
+            .await;
+        let post = server
+            .mock("POST", "/api/now/table/incident_task")
+            .match_query(Matcher::Any)
+            .match_body(Matcher::Json(serde_json::json!({
+                "short_description": "Check switch",
+                "description": "Port 4",
+                "assignment_group": id(6),
+                "assigned_to": id(3),
+                "incident": id(7),
+            })))
+            .with_body(format!(
+                r#"{{"result":{{"sys_id":"{}","number":"TASK0000042"}}}}"#,
+                id(9)
+            ))
+            .expect(1)
+            .create_async()
+            .await;
+        let input = CreateInput {
+            short_description: Some("Check switch".into()),
+            description: Some("Port 4".into()),
+            values: [
+                (CreateField::AssignmentGroup, "Desk".to_owned()),
+                (CreateField::AssignedTo, "Bob".to_owned()),
+            ]
+            .into_iter()
+            .collect(),
+            ..CreateInput::default()
+        };
+        let mut ui = Scripted {
+            confirms: [true].into(),
+            ..Scripted::default()
+        };
+        let created = create_task(&client(&server), "INC001", input, &mut ui)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(created.number, "TASK0000042");
+        let preview = &ui.shown[0];
+        for expected in [
+            "Incident: INC001",
+            "Assignment group: Desk",
+            "Assigned to: Bob",
+            "Create this incident task?",
+        ] {
+            assert!(
+                preview.contains(expected),
+                "{expected} missing in\n{preview}"
+            );
+        }
+        post.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn tasks_require_a_description_and_cannot_be_created_standalone() {
+        let server = Server::new_async().await;
+        let error = create(
+            &client(&server),
+            TicketKind::IncidentTask,
+            CreateInput::default(),
+            &mut Scripted::default(),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("spc incident create-task"));
+    }
+
+    const MINIMAL_INCIDENT_FORM: &str = r#"{"result":{"form":{"table":"incident","_fields":{
+        "short_description":{"label":"Short description","mandatory":true,"value":""},
+        "assignment_group":{"label":"Assignment group","mandatory":true,"value":""}}}}}"#;
+
+    async fn case_server(link_status: usize) -> (mockito::ServerGuard, Vec<mockito::Mock>) {
+        use crate::creation::tests::id;
+        let mut server = Server::new_async().await;
+        let case = format!(
+            r#"{{"result":[{{"sys_id":"{}","number":"UniBe001","short_description":"Printer",
+            "description":"Tray 2","assignment_group":{{"display_value":"Desk",
+            "link":"https://x/api/now/table/sys_user_group/{}"}},
+            "u_affected_user":{{"display_value":"Ann","link":"https://x/api/now/table/sys_user/{}"}}}}]}}"#,
+            id(8),
+            id(6),
+            id(1)
+        );
+        let mut mocks = vec![
+            server
+                .mock("GET", "/api/now/table/sn_customerservice_unibe_case")
+                .match_query(Matcher::Any)
+                .with_body(case)
+                .create_async()
+                .await,
+            server
+                .mock("GET", "/api/now/sp/page")
+                .match_query(Matcher::Any)
+                .with_body(MINIMAL_INCIDENT_FORM)
+                .create_async()
+                .await,
+            // Without options the competence center prompt is skipped.
+            table(
+                &mut server,
+                "/api/now/table/u_competence_center",
+                String::new(),
+            )
+            .create_async()
+            .await,
+            table(
+                &mut server,
+                "/api/now/table/sys_user_group",
+                format!(
+                    r#"{{"sys_id":"{}","name":"Alpha"}},{{"sys_id":"{}","name":"Desk"}}"#,
+                    id(5),
+                    id(6)
+                ),
+            )
+            .create_async()
+            .await,
+            server
+                .mock("POST", "/api/now/table/incident")
+                .match_query(Matcher::Any)
+                .match_body(Matcher::Json(serde_json::json!({
+                    "short_description": "Printer",
+                    "description": "Tray 2",
+                    "u_affected_user": id(1),
+                    "caller_id": id(1),
+                    "assignment_group": id(6),
+                })))
+                .with_body(format!(
+                    r#"{{"result":{{"sys_id":"{}","number":"INC0000042"}}}}"#,
+                    id(9)
+                ))
+                .expect(1)
+                .create_async()
+                .await,
+        ];
+        let link_body = if link_status == 200 {
+            format!(
+                r#"{{"result":{{"number":"UniBe001","incident":"{}"}}}}"#,
+                id(9)
+            )
+        } else {
+            r#"{"error":{"message":"denied"}}"#.to_owned()
+        };
+        mocks.push(
+            server
+                .mock(
+                    "PATCH",
+                    format!("/api/now/table/sn_customerservice_unibe_case/{}", id(8)).as_str(),
+                )
+                .match_query(Matcher::Any)
+                .match_body(Matcher::Json(serde_json::json!({ "incident": id(9) })))
+                .with_status(link_status)
+                .with_body(link_body)
+                .expect(1)
+                .create_async()
+                .await,
+        );
+        (server, mocks)
+    }
+
+    #[tokio::test]
+    async fn create_incident_from_case_prefills_posts_and_links_the_case() {
+        for status in [200, 403] {
+            let (server, mocks) = case_server(status).await;
+            // Suggested user, prefilled texts, and the case's group are accepted.
+            let mut ui = Scripted {
+                inputs: [Some("Printer".to_owned())].into(),
+                texts: [Some("Tray 2".to_owned())].into(),
+                picks: [Some(0), Some(1)].into(),
+                confirms: [true].into(),
+                ..Scripted::default()
+            };
+            let created = create_incident_from_case(
+                &client(&server),
+                "UniBe001",
+                CreateInput::default(),
+                &mut ui,
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{error:#}: {:#?}", ui.shown))
+            .unwrap();
+            assert_eq!(created.number, "INC0000042");
+            assert!(
+                ui.shown
+                    .iter()
+                    .any(|s| s.contains(r#"["Alpha", "Desk"] default 1"#)),
+                "{:?}",
+                ui.shown
+            );
+            let linked = "Linked UniBe001 to INC0000042.".to_owned();
+            if status == 200 {
+                assert!(ui.shown.contains(&linked), "{:?}", ui.shown);
+            } else {
+                assert!(!ui.shown.contains(&linked));
+                assert!(
+                    ui.shown
+                        .iter()
+                        .any(|s| s.starts_with("warning: could not link UniBe001 to INC0000042"))
+                );
+            }
+            for mock in mocks {
+                mock.assert_async().await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn loads_related_tasks_case_and_parent_incident() {
+        use crate::creation::tests::id;
+        let mut server = Server::new_async().await;
+        let query = format!("incident={}^ORDERBYnumber", id(7));
+        let tasks = server
+            .mock("GET", "/api/now/table/incident_task")
+            .match_query(Matcher::UrlEncoded("sysparm_query".into(), query.clone()))
+            .with_body(r#"{"result":[{"number":"TASK001"},{"number":"TASK002"}]}"#)
+            .create_async()
+            .await;
+        let cases = server
+            .mock("GET", "/api/now/table/sn_customerservice_unibe_case")
+            .match_query(Matcher::UrlEncoded("sysparm_query".into(), query))
+            .with_body(r#"{"result":[{"number":"UniBe001"},{"number":"UniBe002"}]}"#)
+            .create_async()
+            .await;
+        let parent = server
+            .mock("GET", "/api/now/table/incident")
+            .match_query(Matcher::UrlEncoded(
+                "sysparm_query".into(),
+                format!("sys_id={}", id(7)),
+            ))
+            .with_body(r#"{"result":[{"number":"INC001","state":"New"}]}"#)
+            .create_async()
+            .await;
+        let client = client(&server);
+        let mut warnings = Vec::new();
+
+        let incident: Ticket =
+            serde_json::from_str(&format!(r#"{{"sys_id":"{}","number":"INC001"}}"#, id(7)))
+                .unwrap();
+        let related = load_related(&client, TicketKind::Incident, &incident, &mut |w| {
+            warnings.push(w)
+        })
+        .await;
+        let numbers: Vec<_> = related.rows().iter().map(|(_, row)| &row.number).collect();
+        assert_eq!(numbers, ["UniBe001", "TASK001", "TASK002"]);
+        assert_eq!(
+            warnings,
+            ["2 UniBe cases are linked to INC001; showing the first"]
+        );
+
+        let task: Ticket = serde_json::from_str(&format!(
+            r#"{{"number":"TASK001","incident":{{"display_value":"INC001",
+            "link":"https://x/api/now/table/incident/{}"}}}}"#,
+            id(7)
+        ))
+        .unwrap();
+        let related = load_related(&client, TicketKind::IncidentTask, &task, &mut |w| {
+            warnings.push(w)
+        })
+        .await;
+        let incident = related.incident.unwrap();
+        assert_eq!(
+            (incident.number.as_str(), incident.state.as_str()),
+            ("INC001", "New")
+        );
+        assert_eq!(warnings.len(), 1);
+        for mock in [tasks, cases, parent] {
+            mock.assert_async().await;
+        }
     }
 }

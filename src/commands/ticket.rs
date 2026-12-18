@@ -6,7 +6,7 @@ use comfy_table::{Attribute, Cell, ContentArrangement, Table, presets::UTF8_FULL
 use serde::Serialize;
 use termimad::MadSkin;
 
-use crate::actions::{self, Interaction, load_activity, load_images};
+use crate::actions::{self, Interaction, load_activity, load_images, load_related};
 use crate::activity::{ActivityEntry, activity_markdown};
 use crate::client::ServiceNowClient;
 use crate::creation::CreateField;
@@ -19,13 +19,9 @@ use crate::images::{
 use crate::journal::JournalKind;
 use crate::list_filter::ListOptions;
 use crate::query::{Column, Sort};
-use crate::ticket::{ListRequest, Reference, Ticket, TicketKind, TicketSummary, normalize_number};
-
-#[derive(Debug, Args)]
-pub struct TicketCommand {
-    #[command(subcommand)]
-    pub action: TicketAction,
-}
+use crate::ticket::{
+    ListRequest, Reference, Related, Ticket, TicketKind, TicketSummary, normalize_number,
+};
 
 #[derive(Debug, Subcommand)]
 pub enum TicketAction {
@@ -58,9 +54,94 @@ pub enum OutputFormat {
     Json,
 }
 
-impl TicketCommand {
-    pub async fn run(self, kind: TicketKind) -> anyhow::Result<()> {
+/// `spc incident`: the shared actions plus creating tasks.
+#[derive(Debug, Args)]
+pub struct IncidentCommand {
+    #[command(subcommand)]
+    pub action: IncidentAction,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum IncidentAction {
+    #[command(flatten)]
+    Ticket(TicketAction),
+    /// Create a task of an incident for another group (always shows a preview)
+    CreateTask(CreateTaskArgs),
+}
+
+impl IncidentCommand {
+    pub async fn run(self) -> anyhow::Result<()> {
         match self.action {
+            IncidentAction::Ticket(action) => action.run(TicketKind::Incident).await,
+            IncidentAction::CreateTask(args) => args.run().await,
+        }
+    }
+}
+
+/// `spc case`: the shared actions plus creating the linked incident.
+#[derive(Debug, Args)]
+pub struct CaseCommand {
+    #[command(subcommand)]
+    pub action: CaseAction,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum CaseAction {
+    #[command(flatten)]
+    Ticket(TicketAction),
+    /// Create an incident prefilled from a case and link the case to it
+    CreateIncident(CreateIncidentArgs),
+}
+
+impl CaseCommand {
+    pub async fn run(self) -> anyhow::Result<()> {
+        match self.action {
+            CaseAction::Ticket(action) => action.run(TicketKind::UniBeCase).await,
+            CaseAction::CreateIncident(args) => args.run().await,
+        }
+    }
+}
+
+/// `spc task`: the actions incident tasks support.
+#[derive(Debug, Args)]
+pub struct TaskCommand {
+    #[command(subcommand)]
+    pub action: TaskAction,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum TaskAction {
+    /// List active incident tasks, newest first; filter, search, and sort with options
+    List(ListArgs),
+    /// Show a single incident task and its incident
+    Show(ShowArgs),
+    /// Change the assignment group of a task
+    AssignmentGroup(AssignmentGroupArgs),
+    /// Change the person a task is assigned to
+    AssignedTo(AssignedToArgs),
+    /// Add an internal work note (opens $VISUAL/$EDITOR)
+    WorkNote(WorkNoteArgs),
+    /// Close a task with a closing state and notes
+    Resolve(ResolveArgs),
+}
+
+impl TaskCommand {
+    pub async fn run(self) -> anyhow::Result<()> {
+        let action = match self.action {
+            TaskAction::List(args) => TicketAction::List(args),
+            TaskAction::Show(args) => TicketAction::Show(args),
+            TaskAction::AssignmentGroup(args) => TicketAction::AssignmentGroup(args),
+            TaskAction::AssignedTo(args) => TicketAction::AssignedTo(args),
+            TaskAction::WorkNote(args) => TicketAction::WorkNote(args),
+            TaskAction::Resolve(args) => TicketAction::Resolve(args),
+        };
+        action.run(TicketKind::IncidentTask).await
+    }
+}
+
+impl TicketAction {
+    pub async fn run(self, kind: TicketKind) -> anyhow::Result<()> {
+        match self {
             TicketAction::List(args) => args.run(kind).await,
             TicketAction::Show(args) => args.run(kind).await,
             TicketAction::Images(args) => args.run(kind).await,
@@ -140,6 +221,8 @@ impl Interaction for Terminal {
 struct TicketDetail<'a> {
     #[serde(flatten)]
     ticket: &'a Ticket,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    related: Option<&'a Related>,
     #[serde(skip_serializing_if = "Option::is_none")]
     activity: Option<&'a [ActivityEntry]>,
 }
@@ -281,6 +364,7 @@ impl ShowArgs {
         let number = normalize_number(kind, &self.number)?;
         let client = client()?;
         let ticket = client.ticket(kind, number).await?;
+        let related = load_related(&client, kind, &ticket, &mut print_warning).await;
         let activity = if self.timeline {
             Some(load_activity(&client, kind, &ticket, &mut print_warning).await)
         } else {
@@ -290,14 +374,24 @@ impl ShowArgs {
             OutputFormat::Json => {
                 let detail = TicketDetail {
                     ticket: &ticket,
+                    related: (!related.is_empty()).then_some(&related),
                     activity: activity.as_deref(),
                 };
                 println!("{}", serde_json::to_string_pretty(&detail)?);
             }
             OutputFormat::Text => {
-                let images = load_images(&client, kind, &ticket, &mut print_warning).await;
+                let images = if kind.supports_images() {
+                    load_images(&client, kind, &ticket, &mut print_warning).await
+                } else {
+                    Vec::new()
+                };
                 let styled = std::io::stdout().is_terminal();
                 println!("{}", format_metadata(kind, &ticket));
+                if !related.is_empty() {
+                    println!();
+                    print!("{}", render_markdown("## Related\n", styled));
+                    println!("{}", related_table(&related, None));
+                }
                 println!();
                 print!("{}", format_description(&ticket, &images, styled));
                 if let Some(activity) = &activity {
@@ -511,7 +605,7 @@ async fn add_journal(
 pub struct ResolveArgs {
     /// Ticket number (e.g. INC0012345 or UniBe0003963)
     pub number: String,
-    /// Resolution code value or label (skips the picker)
+    /// Resolution code (closing state for tasks), value or label (skips the picker)
     #[arg(long, value_name = "CODE")]
     pub code: Option<String>,
     /// Resolution notes (skips the editor; a preview is still shown)
@@ -579,6 +673,7 @@ impl CreateArgs {
             short_description: self.short_description,
             description: self.description,
             values,
+            ..actions::CreateInput::default()
         }
     }
 
@@ -588,6 +683,67 @@ impl CreateArgs {
             &format!("create the {}", kind.noun()),
         )?;
         actions::create(&client()?, kind, self.input(), &mut Terminal).await?;
+        Ok(())
+    }
+}
+
+#[derive(Debug, Args)]
+pub struct CreateTaskArgs {
+    /// Incident number (e.g. INC0012345)
+    pub number: String,
+    /// Short description (single line)
+    #[arg(long, short = 's', value_name = "TEXT")]
+    pub short_description: Option<String>,
+    /// Description (skips the editor; a preview is still shown)
+    #[arg(long, short = 'm', value_name = "TEXT")]
+    pub description: Option<String>,
+    /// Assignment group of the task (name or sys_id)
+    #[arg(long, value_name = "NAME")]
+    pub group: Option<String>,
+    /// Assignee, a member of the group (name or sys_id)
+    #[arg(long, value_name = "NAME")]
+    pub assigned_to: Option<String>,
+}
+
+impl CreateTaskArgs {
+    pub async fn run(self) -> anyhow::Result<()> {
+        require_terminal(interactive_terminal(), "create the incident task")?;
+        let values = [
+            (CreateField::AssignmentGroup, self.group),
+            (CreateField::AssignedTo, self.assigned_to),
+        ]
+        .into_iter()
+        .filter_map(|(field, value)| value.map(|value| (field, value)))
+        .collect();
+        let input = actions::CreateInput {
+            short_description: self.short_description,
+            description: self.description,
+            values,
+            ..actions::CreateInput::default()
+        };
+        actions::create_task(&client()?, &self.number, input, &mut Terminal).await?;
+        Ok(())
+    }
+}
+
+#[derive(Debug, Args)]
+pub struct CreateIncidentArgs {
+    /// UniBe case number (e.g. UniBe0003963)
+    pub number: String,
+    #[command(flatten)]
+    pub create: CreateArgs,
+}
+
+impl CreateIncidentArgs {
+    pub async fn run(self) -> anyhow::Result<()> {
+        require_terminal(interactive_terminal(), "create the incident")?;
+        actions::create_incident_from_case(
+            &client()?,
+            &self.number,
+            self.create.input(),
+            &mut Terminal,
+        )
+        .await?;
         Ok(())
     }
 }
@@ -702,7 +858,56 @@ fn metadata_rows(kind: TicketKind, ticket: &Ticket) -> Vec<(&'static str, String
     if !kind.has_caller() {
         rows.retain(|(label, _)| *label != "Caller");
     }
+    if kind == TicketKind::IncidentTask {
+        rows.retain(|(label, _)| TASK_ROWS.contains(label));
+    }
     rows
+}
+
+/// Detail fields an incident task has; the incident is listed under "Related".
+const TASK_ROWS: [&str; 7] = [
+    "Number",
+    "Short description",
+    "State",
+    "Priority",
+    "Opened by",
+    "Assigned to",
+    "Assignment group",
+];
+
+/// Linked records (incident, case, tasks), wrapped to `width` columns when given.
+pub fn related_table(related: &Related, width: Option<u16>) -> String {
+    let mut table = new_table();
+    if let Some(width) = width {
+        table.set_width(width);
+    }
+    table.set_header(
+        [
+            "Type",
+            "Number",
+            "State",
+            "Assignment group",
+            "Assigned to",
+            "Short description",
+        ]
+        .map(header),
+    );
+    for (kind, row) in related.rows() {
+        let mut noun = kind.noun().chars();
+        let noun: String = noun
+            .next()
+            .map(|first| first.to_uppercase().chain(noun).collect())
+            .unwrap_or_default();
+        table.add_row([
+            noun,
+            row.number.clone(),
+            text_or(&row.state, "-"),
+            reference(&row.assignment_group, "-"),
+            reference(&row.assigned_to, "-"),
+            row.short_description.clone(),
+        ]);
+    }
+    table.to_string()
 }
 
 pub fn format_metadata(kind: TicketKind, ticket: &Ticket) -> String {
@@ -842,16 +1047,20 @@ mod tests {
             crate::activity::parse_journal("10.12.2026 15:57:13 - Tech (Work notes)\nchecked\n");
         let json = serde_json::to_value(TicketDetail {
             ticket: &ticket,
+            related: None,
             activity: Some(&activity),
         })
         .unwrap();
         let without = serde_json::to_value(TicketDetail {
             ticket: &ticket,
+            related: None,
             activity: None,
         })
         .unwrap();
 
         assert!(without.get("activity").is_none());
+        assert!(without.get("related").is_none());
+        assert!(without.get("incident").is_none());
 
         assert_eq!(json["number"], "INC001");
         assert_eq!(json["caller_id"]["display_value"], "Grace Hopper");

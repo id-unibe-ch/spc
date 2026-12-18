@@ -7,7 +7,7 @@ use anyhow::{Context, bail};
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::assignment::{FieldValue, field_value, find_new_form, text};
+use crate::assignment::{FieldValue, field_value, find_new_form, literal_qualifier, text};
 use crate::images::is_valid_sys_id;
 use crate::journal::quote;
 use crate::resolution::FieldChoice;
@@ -29,10 +29,11 @@ pub enum CreateField {
     Service,
     Offering,
     AssignmentGroup,
+    AssignedTo,
 }
 
 impl CreateField {
-    pub const ALL: [CreateField; 8] = [
+    pub const ALL: [CreateField; 9] = [
         Self::AffectedUser,
         Self::Channel,
         Self::ShortDescription,
@@ -41,6 +42,7 @@ impl CreateField {
         Self::Service,
         Self::Offering,
         Self::AssignmentGroup,
+        Self::AssignedTo,
     ];
 
     /// The ServiceNow field name (identical on both tables).
@@ -54,6 +56,7 @@ impl CreateField {
             Self::Service => "business_service",
             Self::Offering => "service_offering",
             Self::AssignmentGroup => "assignment_group",
+            Self::AssignedTo => "assigned_to",
         }
     }
 
@@ -67,6 +70,7 @@ impl CreateField {
             Self::Service => "Service",
             Self::Offering => "Service offering",
             Self::AssignmentGroup => "Assignment group",
+            Self::AssignedTo => "Assigned to",
         }
     }
 
@@ -153,15 +157,17 @@ impl CreateForm {
 
     /// Fields the user is asked for, in prompt order.
     pub fn offered(&self) -> Vec<CreateField> {
-        CreateField::ALL
-            .into_iter()
+        self.kind
+            .create_fields()
+            .iter()
+            .copied()
             .filter(|field| self.offers(*field))
             .collect()
     }
 
     pub fn required(&self, field: CreateField) -> bool {
         match field {
-            CreateField::ShortDescription => true,
+            _ if self.kind.create_requires(field) => true,
             CreateField::AffectedUser if self.kind.has_caller() => {
                 self.is_mandatory(field.name()) || self.is_mandatory(CALLER_FIELD)
             }
@@ -192,9 +198,17 @@ impl CreateForm {
     /// The assignment group qualifier if it is a plain encoded query.
     pub fn group_qualifier(&self) -> &str {
         self.field(CreateField::AssignmentGroup)
-            .map(|field| field.qualifier.trim())
+            .map(|field| literal_qualifier(&field.qualifier))
             .filter(|qualifier| !qualifier.is_empty() && !qualifier.starts_with("javascript:"))
             .unwrap_or("active=true")
+    }
+
+    /// The assignee qualifier if it is a plain encoded query; empty otherwise.
+    pub fn user_qualifier(&self) -> &str {
+        self.field(CreateField::AssignedTo)
+            .map(|field| literal_qualifier(&field.qualifier))
+            .filter(|qualifier| !qualifier.starts_with("javascript:"))
+            .unwrap_or_default()
     }
 
     /// Mandatory, editable form fields `spc` does not ask for: those with a default are sent
@@ -239,6 +253,7 @@ impl CreateDraft {
             let dependents: &[CreateField] = match field {
                 CreateField::CompetenceCenter => &[CreateField::Service, CreateField::Offering],
                 CreateField::Service => &[CreateField::Offering],
+                CreateField::AssignmentGroup => &[CreateField::AssignedTo],
                 _ => &[],
             };
             for dependent in dependents {
@@ -327,6 +342,7 @@ impl CreateDraft {
                     )
                 })
                 .collect(),
+            links: Vec::new(),
         })
     }
 }
@@ -371,13 +387,41 @@ pub struct CreateRequest {
     fields: Vec<(CreateField, FieldChoice)>,
     /// Mandatory fields sent with the form's default value, with a preview line.
     defaults: Vec<(String, FieldChoice)>,
+    /// Reference fields set by `spc` itself (e.g. the incident of a new task), with a label.
+    links: Vec<(&'static str, String, FieldChoice)>,
 }
 
 impl CreateRequest {
+    /// Sets reference field `name` (shown as `label`) to the record `sys_id` (shown as `display`).
+    pub fn link(
+        &mut self,
+        name: &'static str,
+        label: &str,
+        sys_id: &str,
+        display: &str,
+    ) -> anyhow::Result<()> {
+        if !is_valid_sys_id(sys_id) {
+            bail!("{label} sys_id is invalid");
+        }
+        self.links.retain(|(existing, _, _)| *existing != name);
+        self.links.push((
+            name,
+            label.to_owned(),
+            FieldChoice {
+                value: sys_id.to_owned(),
+                label: display.to_owned(),
+            },
+        ));
+        Ok(())
+    }
+
     pub fn body(&self) -> Value {
         let mut body = serde_json::Map::new();
         for (name, value) in &self.defaults {
             body.insert(name.clone(), value.value.clone().into());
+        }
+        for (name, _, value) in &self.links {
+            body.insert((*name).into(), value.value.clone().into());
         }
         for (field, value) in &self.fields {
             body.insert(field.name().into(), value.value.clone().into());
@@ -409,6 +453,9 @@ impl CreateRequest {
     /// The record to be created, for the confirmation preview.
     pub fn describe(&self) -> String {
         let mut lines = vec![format!("New {}:", self.kind.noun())];
+        for (_, label, value) in &self.links {
+            lines.push(format!("  {label}: {}", value.label()));
+        }
         let mut description = None;
         for (field, value) in &self.fields {
             match field {
@@ -638,7 +685,9 @@ pub(crate) mod tests {
             form.label(CreateField::CompetenceCenter),
             "Competence Center"
         );
-        assert_eq!(form.offered(), CreateField::ALL.to_vec());
+        let offered = form.offered();
+        assert_eq!(offered.len(), CreateField::ALL.len() - 1);
+        assert!(!offered.contains(&CreateField::AssignedTo));
         assert!(form.required(CreateField::Channel));
         assert!(!form.required(CreateField::AffectedUser));
         assert_eq!(
