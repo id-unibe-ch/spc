@@ -1,4 +1,4 @@
-use std::{sync::Arc, time::Duration};
+use std::{collections::BTreeSet, sync::Arc, time::Duration};
 
 use anyhow::{Context, bail};
 use reqwest::{
@@ -63,6 +63,8 @@ const CHOICE_LIMIT: &str = "10000";
 const USER_ID_CHUNK: usize = 100;
 const MY_LISTS_PATH: &str = "/api/now/table/sys_ux_my_list";
 const MY_LISTS_PAGE_SIZE: usize = 100;
+const GROUP_MEMBERSHIP_PAGE_SIZE: usize = 100;
+const GROUP_ID_CHUNK: usize = 100;
 
 #[derive(Debug, Deserialize)]
 pub struct CurrentUser {
@@ -169,6 +171,79 @@ impl ServiceNowClient {
             )
             .await?;
         parse_list_response(&body, kind)
+    }
+
+    /// Returns every active group the current user belongs to.
+    pub async fn user_groups(&self, user_sys_id: &str) -> anyhow::Result<Vec<String>> {
+        if !is_valid_sys_id(user_sys_id) {
+            bail!("current user sys_id is invalid");
+        }
+        let mut groups = BTreeSet::new();
+        let mut offset = 0usize;
+        loop {
+            let body = self
+                .get(
+                    GROUP_MEMBER_PATH,
+                    &[
+                        (
+                            "sysparm_query",
+                            format!("user={user_sys_id}^group.active=true^ORDERBYsys_id"),
+                        ),
+                        ("sysparm_fields", "group".to_owned()),
+                        ("sysparm_limit", GROUP_MEMBERSHIP_PAGE_SIZE.to_string()),
+                        ("sysparm_offset", offset.to_string()),
+                        ("sysparm_display_value", "false".to_owned()),
+                    ],
+                )
+                .await?;
+            let page = parse_user_groups(&body)?;
+            let count = page.len();
+            groups.extend(page);
+            if count < GROUP_MEMBERSHIP_PAGE_SIZE {
+                return Ok(groups.into_iter().collect());
+            }
+            offset += count;
+        }
+    }
+
+    /// The newest active tickets in a user's groups, excluding their personal assignments.
+    pub async fn group_assignments(
+        &self,
+        kind: TicketKind,
+        group_ids: &[String],
+        user_sys_id: &str,
+        limit: u32,
+    ) -> anyhow::Result<Vec<TicketSummary>> {
+        if !is_valid_sys_id(user_sys_id) || group_ids.iter().any(|id| !is_valid_sys_id(id)) {
+            bail!("group assignment query contains an invalid sys_id");
+        }
+        let request = ListRequest::new(limit, 0)?;
+        let mut tickets = Vec::new();
+        for chunk in group_ids.chunks(GROUP_ID_CHUNK) {
+            let body = self
+                .get(
+                    &table_path(kind),
+                    &[
+                        (
+                            "sysparm_query",
+                            format!(
+                                "active=true^assignment_groupIN{}^assigned_to!={user_sys_id}^ORassigned_toISEMPTY^ORDERBYDESCnumber",
+                                chunk.join(",")
+                            ),
+                        ),
+                        ("sysparm_fields", TICKET_LIST_FIELDS.to_owned()),
+                        ("sysparm_limit", request.limit.to_string()),
+                        ("sysparm_offset", "0".to_owned()),
+                        ("sysparm_display_value", "true".to_owned()),
+                    ],
+                )
+                .await?;
+            tickets.extend(parse_list_response(&body, kind)?);
+        }
+        tickets.sort_by(|left, right| right.number.cmp(&left.number));
+        tickets.dedup_by(|left, right| left.number == right.number);
+        tickets.truncate(request.limit as usize);
+        Ok(tickets)
     }
 
     pub async fn my_lists(&self, user_name: &str) -> anyhow::Result<Vec<SavedList>> {
@@ -794,6 +869,36 @@ fn table_path(kind: TicketKind) -> String {
     format!("{TABLE_PATH}/{}", kind.table())
 }
 
+fn parse_user_groups(body: &[u8]) -> anyhow::Result<Vec<String>> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum GroupId {
+        Id(String),
+        Reference { value: String },
+    }
+
+    #[derive(Deserialize)]
+    struct Membership {
+        group: GroupId,
+    }
+
+    let response: ResultEnvelope<Vec<Membership>> = serde_json::from_slice(body)
+        .context("service portal returned malformed group memberships")?;
+    response
+        .result
+        .into_iter()
+        .map(|membership| {
+            let id = match membership.group {
+                GroupId::Id(id) | GroupId::Reference { value: id } => id,
+            };
+            if !is_valid_sys_id(&id) {
+                bail!("group membership contains an invalid group sys_id");
+            }
+            Ok(id)
+        })
+        .collect()
+}
+
 fn ensure_sys_id(kind: TicketKind, sys_id: &str) -> anyhow::Result<()> {
     if !is_valid_sys_id(sys_id) {
         bail!("{} sys_id is invalid", kind.noun());
@@ -869,6 +974,120 @@ mod tests {
     fn client(server: &Server) -> ServiceNowClient {
         let profile = LoginProfile::new(server.url(), "token".into(), "activity".into());
         ServiceNowClient::new(&profile).unwrap()
+    }
+
+    #[tokio::test]
+    async fn loads_all_active_user_groups_without_truncating_memberships() {
+        let mut server = Server::new_async().await;
+        let page: Vec<_> = (0..100)
+            .map(|index| serde_json::json!({"group": format!("group{index:03}")}))
+            .collect();
+        let first = server
+            .mock("GET", "/api/now/table/sys_user_grmember")
+            .match_query(Matcher::AllOf(vec![
+                Matcher::UrlEncoded(
+                    "sysparm_query".into(),
+                    "user=user1^group.active=true^ORDERBYsys_id".into(),
+                ),
+                Matcher::UrlEncoded("sysparm_limit".into(), "100".into()),
+                Matcher::UrlEncoded("sysparm_offset".into(), "0".into()),
+                Matcher::UrlEncoded("sysparm_display_value".into(), "false".into()),
+            ]))
+            .with_body(serde_json::json!({"result": page}).to_string())
+            .create_async()
+            .await;
+        let second = server
+            .mock("GET", "/api/now/table/sys_user_grmember")
+            .match_query(Matcher::UrlEncoded("sysparm_offset".into(), "100".into()))
+            .with_body(r#"{"result":[{"group":{"value":"group099","display_value":"Desk"}},{"group":"group100"}]}"#)
+            .create_async()
+            .await;
+        let groups = client(&server).user_groups("user1").await.unwrap();
+        assert_eq!(groups.len(), 101);
+        assert_eq!(groups.first().unwrap(), "group000");
+        assert_eq!(groups.last().unwrap(), "group100");
+        first.assert_async().await;
+        second.assert_async().await;
+    }
+
+    #[test]
+    fn rejects_malformed_or_unsafe_group_memberships() {
+        for body in [
+            &br#"{"result":{}}"#[..],
+            &br#"{"result":[{"group":{}}]}"#[..],
+            &br#"{"result":[{"group":"bad^ORsys_id!=x"}]}"#[..],
+        ] {
+            assert!(super::parse_user_groups(body).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn merges_newest_group_tickets_across_id_chunks() {
+        let mut server = Server::new_async().await;
+        let groups: Vec<_> = (0..101).map(|index| format!("group{index:03}")).collect();
+        let mut requests = Vec::new();
+        for (chunk, response) in [
+            (
+                &groups[..100],
+                r#"{"result":[{"number":"INC009"},{"number":"INC007"}]}"#,
+            ),
+            (
+                &groups[100..],
+                r#"{"result":[{"number":"INC010"},{"number":"INC009"}]}"#,
+            ),
+        ] {
+            requests.push(
+                server
+                    .mock("GET", "/api/now/table/incident")
+                    .match_query(Matcher::AllOf(vec![
+                        Matcher::UrlEncoded(
+                            "sysparm_query".into(),
+                            format!(
+                                "active=true^assignment_groupIN{}^assigned_to!=user1^ORassigned_toISEMPTY^ORDERBYDESCnumber",
+                                chunk.join(",")
+                            ),
+                        ),
+                        Matcher::UrlEncoded("sysparm_limit".into(), "2".into()),
+                    ]))
+                    .with_body(response)
+                    .create_async()
+                    .await,
+            );
+        }
+        let client = client(&server);
+        let tickets = client
+            .group_assignments(TicketKind::Incident, &groups, "user1", 2)
+            .await
+            .unwrap();
+        assert_eq!(
+            tickets
+                .iter()
+                .map(|ticket| ticket.number.as_str())
+                .collect::<Vec<_>>(),
+            ["INC010", "INC009"]
+        );
+        assert!(
+            client
+                .group_assignments(TicketKind::Incident, &[], "user1", 20)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            client
+                .group_assignments(TicketKind::Incident, &groups, "bad^id", 20)
+                .await
+                .is_err()
+        );
+        assert!(
+            client
+                .group_assignments(TicketKind::Incident, &["bad^id".into()], "user1", 20)
+                .await
+                .is_err()
+        );
+        for request in requests {
+            request.assert_async().await;
+        }
     }
 
     #[tokio::test]

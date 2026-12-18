@@ -1,31 +1,603 @@
-use clap::Args;
+use std::io::{IsTerminal, Write, stdout};
+use std::time::Duration;
 
-use crate::client::ServiceNowClient;
+use anyhow::{Context, bail};
+use clap::Args;
+use crossterm::{
+    cursor::MoveTo,
+    execute,
+    terminal::{Clear, ClearType},
+};
+use ratatui::text::Line;
+
+use crate::client::{CurrentUser, ServiceNowClient};
 use crate::credentials::KeyringCredentialStore;
+use crate::images::is_valid_sys_id;
+use crate::query::{Column, Filter, ListQuery, MultiFilter, Selection};
+use crate::ticket::{ListRequest, TicketKind, TicketSummary};
+
+const LIST_LIMIT: u32 = 20;
+const DEFAULT_WIDTH: usize = 80;
+const MIN_COLUMN_WIDTH: usize = 36;
+const SEPARATOR: &str = " │ ";
+
+#[derive(Debug)]
+struct Assignments {
+    user: CurrentUser,
+    incidents: Vec<TicketSummary>,
+    cases: Vec<TicketSummary>,
+    group_incidents: Vec<TicketSummary>,
+    group_cases: Vec<TicketSummary>,
+}
 
 #[derive(Debug, Args)]
-pub struct StatusCommand {}
+pub struct StatusCommand {
+    /// Refresh every SECONDS (default: 30); requires a terminal
+    #[arg(long, value_name = "SECONDS", num_args = 0..=1, default_missing_value = "30",
+        value_parser = clap::value_parser!(u32).range(1..))]
+    pub watch: Option<u32>,
+}
 
 impl StatusCommand {
     pub async fn run(self) -> anyhow::Result<()> {
-        let Ok(profile) = KeyringCredentialStore::load() else {
-            println!("Not logged in");
-            return Ok(());
-        };
-
-        let user = match ServiceNowClient::new(&profile) {
-            Ok(client) => client.current_user().await,
-            Err(error) => Err(error),
-        };
-
-        match user {
-            Ok(user) => println!(
-                "Logged in as {} ({})",
-                user.name(),
-                profile.service_endpoint()
-            ),
-            Err(error) => println!("Not logged in ({error:#})"),
+        check_watch(self.watch, stdout().is_terminal())?;
+        let profile = KeyringCredentialStore::load()
+            .context("cannot show assignments without a saved login; run `spc login` first")?;
+        let client = ServiceNowClient::new(&profile)?;
+        loop {
+            let assignments = load_assignments(&client).await?;
+            let refreshed_at = self
+                .watch
+                .map(|_| {
+                    time::OffsetDateTime::now_local()
+                        .context("failed to determine local refresh time")
+                        .map(format_refresh_time)
+                })
+                .transpose()?;
+            let (width, height) = if stdout().is_terminal() {
+                let (width, height) = crossterm::terminal::size()?;
+                let width = if self.watch.is_some() {
+                    width.saturating_sub(1).max(1)
+                } else {
+                    width
+                };
+                (width as usize, self.watch.map(|_| height as usize))
+            } else {
+                (DEFAULT_WIDTH, None)
+            };
+            let display = format_status(
+                &assignments,
+                profile.service_endpoint(),
+                width,
+                height,
+                refreshed_at.as_deref(),
+            );
+            if self.watch.is_some() {
+                execute!(stdout(), MoveTo(0, 0), Clear(ClearType::All))?;
+                print!("{display}");
+            } else {
+                println!("{display}");
+            }
+            stdout().flush()?;
+            match self.watch {
+                Some(seconds) => tokio::time::sleep(Duration::from_secs(u64::from(seconds))).await,
+                None => return Ok(()),
+            }
         }
-        Ok(())
+    }
+}
+
+fn format_refresh_time(value: time::OffsetDateTime) -> String {
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+        value.year(),
+        u8::from(value.month()),
+        value.day(),
+        value.hour(),
+        value.minute(),
+        value.second()
+    )
+}
+
+fn check_watch(watch: Option<u32>, interactive: bool) -> anyhow::Result<()> {
+    if watch.is_some() && !interactive {
+        bail!("`spc status --watch` needs an interactive terminal");
+    }
+    Ok(())
+}
+
+async fn load_assignments(client: &ServiceNowClient) -> anyhow::Result<Assignments> {
+    let user = client
+        .current_user()
+        .await
+        .context("the saved session is not valid; run `spc login` again")?;
+    let id = user
+        .user_sys_id
+        .as_deref()
+        .filter(|id| is_valid_sys_id(id))
+        .context("current user response has no valid user sys_id")?;
+    let groups = client
+        .user_groups(id)
+        .await
+        .context("failed to load your assignment groups")?;
+    let mut personal_query = ListQuery::active();
+    personal_query.set_filter(
+        Column::AssignedTo,
+        Filter::Multi(MultiFilter {
+            values: vec![Selection {
+                value: id.to_owned(),
+                label: user.name().to_owned(),
+            }],
+            include_empty: false,
+        }),
+    );
+    let request = ListRequest::new(LIST_LIMIT, 0)?;
+    let (incidents, cases, group_incidents, group_cases) = tokio::try_join!(
+        async {
+            client
+                .list(TicketKind::Incident, &personal_query, request)
+                .await
+                .context("failed to load assigned incidents")
+        },
+        async {
+            client
+                .list(TicketKind::UniBeCase, &personal_query, request)
+                .await
+                .context("failed to load assigned UniBe cases")
+        },
+        async {
+            client
+                .group_assignments(TicketKind::Incident, &groups, id, LIST_LIMIT)
+                .await
+                .context("failed to load group incidents")
+        },
+        async {
+            client
+                .group_assignments(TicketKind::UniBeCase, &groups, id, LIST_LIMIT)
+                .await
+                .context("failed to load group UniBe cases")
+        }
+    )?;
+    Ok(Assignments {
+        user,
+        incidents,
+        cases,
+        group_incidents,
+        group_cases,
+    })
+}
+
+fn clean(value: &str) -> String {
+    value
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
+
+fn width(value: &str) -> usize {
+    Line::from(value).width()
+}
+
+fn shorten(value: &str, max_width: usize) -> String {
+    let value = clean(value);
+    if width(&value) <= max_width {
+        return value;
+    }
+    if max_width == 0 {
+        return String::new();
+    }
+    let mut result = String::new();
+    for character in value.chars() {
+        result.push(character);
+        if width(&result) >= max_width {
+            result.pop();
+            break;
+        }
+    }
+    result.push('…');
+    result
+}
+
+fn row(ticket: &TicketSummary, max_width: usize, show_group: bool) -> String {
+    let number = shorten(&ticket.number, max_width);
+    let remaining = max_width.saturating_sub(width(&number));
+    if remaining <= 2 {
+        return number;
+    }
+    let state = if ticket.state.is_empty() {
+        String::new()
+    } else {
+        format!("  [{}]", shorten(&ticket.state, 12))
+    };
+    let state = if width(&state) + 2 < remaining {
+        state
+    } else {
+        String::new()
+    };
+    let group = ticket
+        .assignment_group
+        .as_ref()
+        .filter(|_| show_group)
+        .map(|group| format!("  ({})", shorten(&group.display_value, 12)))
+        .filter(|group| width(group) + width(&state) + 10 <= remaining)
+        .unwrap_or_default();
+    let description_width = remaining - 2 - width(&state) - width(&group);
+    format!(
+        "{number}  {}{state}{group}",
+        shorten(&ticket.short_description, description_width)
+    )
+}
+
+fn section(
+    title: &str,
+    tickets: &[TicketSummary],
+    max_width: usize,
+    max_rows: usize,
+    show_group: bool,
+) -> Vec<String> {
+    let mut lines = vec![shorten(title, max_width)];
+    if tickets.is_empty() {
+        lines.push(shorten("Nothing here ^_^", max_width));
+    } else {
+        let visible = if tickets.len() >= max_rows {
+            max_rows.saturating_sub(2)
+        } else {
+            tickets.len()
+        };
+        lines.extend(
+            tickets
+                .iter()
+                .take(visible)
+                .map(|ticket| row(ticket, max_width, show_group)),
+        );
+        if visible < tickets.len() {
+            lines.push(shorten(
+                &format!("+{} more", tickets.len() - visible),
+                max_width,
+            ));
+        }
+    }
+    lines
+}
+
+fn append_pair(
+    lines: &mut Vec<String>,
+    left: (&str, &[TicketSummary]),
+    right: (&str, &[TicketSummary]),
+    terminal_width: usize,
+    max_rows: usize,
+    show_group: bool,
+) {
+    if terminal_width >= 2 * MIN_COLUMN_WIDTH + width(SEPARATOR) {
+        let left_width = (terminal_width - width(SEPARATOR)) / 2;
+        let right_width = terminal_width - left_width - width(SEPARATOR);
+        let left_lines = section(left.0, left.1, left_width, max_rows, show_group);
+        let right_lines = section(right.0, right.1, right_width, max_rows, show_group);
+        for index in 0..left_lines.len().max(right_lines.len()) {
+            let lhs = left_lines.get(index).map(String::as_str).unwrap_or("");
+            let rhs = right_lines.get(index).map(String::as_str).unwrap_or("");
+            lines.push(format!(
+                "{lhs}{}{SEPARATOR}{rhs}",
+                " ".repeat(left_width - width(lhs))
+            ));
+        }
+    } else {
+        lines.extend(section(
+            left.0,
+            left.1,
+            terminal_width,
+            max_rows,
+            show_group,
+        ));
+        lines.push(String::new());
+        lines.extend(section(
+            right.0,
+            right.1,
+            terminal_width,
+            max_rows,
+            show_group,
+        ));
+    }
+}
+
+fn format_status(
+    assignments: &Assignments,
+    endpoint: &str,
+    terminal_width: usize,
+    terminal_height: Option<usize>,
+    refreshed_at: Option<&str>,
+) -> String {
+    let terminal_width = terminal_width.max(1);
+    let wide = terminal_width >= 2 * MIN_COLUMN_WIDTH + width(SEPARATOR);
+    let (personal_rows, group_rows) = if let Some(height) = terminal_height {
+        let available = height.saturating_sub(5);
+        if wide {
+            ((available / 2).max(2), (available - available / 2).max(2))
+        } else {
+            let rows = (available.saturating_sub(2) / 4).max(2);
+            (rows, rows)
+        }
+    } else {
+        (usize::MAX, usize::MAX)
+    };
+    let mut lines = vec![
+        shorten(
+            &format!("Logged in as {} ({endpoint})", assignments.user.name()),
+            terminal_width,
+        ),
+        String::new(),
+    ];
+    append_pair(
+        &mut lines,
+        ("Assigned Incidents", &assignments.incidents),
+        ("Assigned UniBe Cases", &assignments.cases),
+        terminal_width,
+        personal_rows,
+        false,
+    );
+    lines.push(String::new());
+    append_pair(
+        &mut lines,
+        ("Group Incidents", &assignments.group_incidents),
+        ("Group UniBe Cases", &assignments.group_cases),
+        terminal_width,
+        group_rows,
+        true,
+    );
+    if let Some(refreshed_at) = refreshed_at {
+        lines.push(String::new());
+        lines.push(shorten(
+            &format!("Last refreshed: {refreshed_at} (local)"),
+            terminal_width,
+        ));
+    }
+    lines.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use mockito::{Matcher, Server};
+
+    use super::*;
+    use crate::credentials::LoginProfile;
+    use crate::ticket::Reference;
+
+    fn ticket(number: &str, description: &str, state: &str) -> TicketSummary {
+        TicketSummary {
+            number: number.into(),
+            short_description: description.into(),
+            state: state.into(),
+            priority: String::new(),
+            assignment_group: None,
+            assigned_to: None,
+        }
+    }
+
+    fn assignments(
+        incidents: Vec<TicketSummary>,
+        group_incidents: Vec<TicketSummary>,
+    ) -> Assignments {
+        Assignments {
+            user: serde_json::from_str(r#"{"user_display_name":"Jane Doe"}"#).unwrap(),
+            incidents,
+            cases: Vec::new(),
+            group_incidents,
+            group_cases: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn loads_only_active_personal_assignments_from_both_tables() {
+        let mut server = Server::new_async().await;
+        let identity = server
+            .mock("GET", "/api/now/ui/user/current_user")
+            .with_body(r#"{"result":{"user_sys_id":"abc123","user_display_name":"Jane Doe"}}"#)
+            .create_async()
+            .await;
+        let memberships = server
+            .mock("GET", "/api/now/table/sys_user_grmember")
+            .match_query(Matcher::Any)
+            .with_body(r#"{"result":[]}"#)
+            .create_async()
+            .await;
+        let mut lists = Vec::new();
+        for (table, number) in [
+            ("incident", "INC001"),
+            ("sn_customerservice_unibe_case", "UniBe001"),
+        ] {
+            lists.push(
+                server
+                    .mock("GET", format!("/api/now/table/{table}").as_str())
+                    .match_query(Matcher::AllOf(vec![
+                        Matcher::UrlEncoded(
+                            "sysparm_query".into(),
+                            "active=true^assigned_toINabc123^ORDERBYDESCnumber".into(),
+                        ),
+                        Matcher::UrlEncoded("sysparm_limit".into(), "20".into()),
+                        Matcher::UrlEncoded("sysparm_offset".into(), "0".into()),
+                    ]))
+                    .with_body(format!(r#"{{"result":[{{"number":"{number}"}}]}}"#))
+                    .create_async()
+                    .await,
+            );
+        }
+        let profile = LoginProfile::new(server.url(), "token".into(), "activity".into());
+        let assignments = load_assignments(&ServiceNowClient::new(&profile).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(assignments.user.name(), "Jane Doe");
+        assert_eq!(assignments.incidents[0].number, "INC001");
+        assert_eq!(assignments.cases[0].number, "UniBe001");
+        assert!(assignments.group_incidents.is_empty());
+        identity.assert_async().await;
+        memberships.assert_async().await;
+        for list in lists {
+            list.assert_async().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn loads_group_tickets_without_personal_duplicates() {
+        let mut server = Server::new_async().await;
+        let identity = server
+            .mock("GET", "/api/now/ui/user/current_user")
+            .with_body(r#"{"result":{"user_sys_id":"user1"}}"#)
+            .create_async()
+            .await;
+        let membership = server
+            .mock("GET", "/api/now/table/sys_user_grmember")
+            .match_query(Matcher::UrlEncoded(
+                "sysparm_query".into(),
+                "user=user1^group.active=true^ORDERBYsys_id".into(),
+            ))
+            .with_body(r#"{"result":[{"group":"grp1"},{"group":"grp2"}]}"#)
+            .create_async()
+            .await;
+        let mut requests = Vec::new();
+        for table in ["incident", "sn_customerservice_unibe_case"] {
+            for (query, number) in [
+                (
+                    "active=true^assigned_toINuser1^ORDERBYDESCnumber",
+                    "Personal",
+                ),
+                (
+                    "active=true^assignment_groupINgrp1,grp2^assigned_to!=user1^ORassigned_toISEMPTY^ORDERBYDESCnumber",
+                    "Group",
+                ),
+            ] {
+                requests.push(
+                    server
+                        .mock("GET", format!("/api/now/table/{table}").as_str())
+                        .match_query(Matcher::UrlEncoded("sysparm_query".into(), query.into()))
+                        .with_body(format!(r#"{{"result":[{{"number":"{number}"}}]}}"#))
+                        .create_async()
+                        .await,
+                );
+            }
+        }
+        let profile = LoginProfile::new(server.url(), "token".into(), "activity".into());
+        let result = load_assignments(&ServiceNowClient::new(&profile).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(result.incidents[0].number, "Personal");
+        assert_eq!(result.group_incidents[0].number, "Group");
+        assert_eq!(result.cases[0].number, "Personal");
+        assert_eq!(result.group_cases[0].number, "Group");
+        identity.assert_async().await;
+        membership.assert_async().await;
+        for request in requests {
+            request.assert_async().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn rejects_missing_or_invalid_user_id_before_listing() {
+        for id in ["null", r#""a^b""#] {
+            let mut server = Server::new_async().await;
+            let identity = server
+                .mock("GET", "/api/now/ui/user/current_user")
+                .with_body(format!(r#"{{"result":{{"user_sys_id":{id}}}}}"#))
+                .create_async()
+                .await;
+            let profile = LoginProfile::new(server.url(), "token".into(), "activity".into());
+            let error = load_assignments(&ServiceNowClient::new(&profile).unwrap())
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("valid user sys_id"));
+            identity.assert_async().await;
+        }
+    }
+
+    #[test]
+    fn renders_responsive_sections_and_empty_states() {
+        let incidents = vec![ticket(
+            "INC001",
+            "An exceptionally long description with details",
+            "In Progress",
+        )];
+        let mut group = ticket("INC002", "Group queue ticket", "New");
+        group.assignment_group = Some(Reference {
+            display_value: "Service Desk".into(),
+            link: None,
+        });
+        let assignments = assignments(incidents, vec![group]);
+        let wide = format_status(
+            &assignments,
+            "https://portal.example",
+            110,
+            None,
+            Some("2026-12-18 09:15:29"),
+        );
+        assert!(wide.contains("Assigned Incidents"));
+        assert!(wide.contains("Assigned UniBe Cases"));
+        assert!(wide.contains("Group Incidents"));
+        assert!(wide.contains("Group UniBe Cases"));
+        assert!(wide.contains("Service Desk"));
+        assert!(wide.contains("Last refreshed: 2026-12-18 09:15:29 (local)"));
+        assert!(wide.contains("Nothing here ^_^"));
+        assert!(wide.contains("INC001"));
+        assert!(wide.contains("[In Progress]"));
+        assert!(wide.contains('…'));
+        assert!(wide.lines().all(|line| width(line) <= 110));
+        let narrow = format_status(&assignments, "https://portal.example", 42, None, None);
+        assert!(!narrow.contains('│'));
+        assert!(narrow.lines().all(|line| width(line) <= 42));
+        assert!(narrow.find("Assigned Incidents") < narrow.find("Assigned UniBe Cases"));
+        assert!(narrow.find("Assigned UniBe Cases") < narrow.find("Group Incidents"));
+        assert!(!narrow.contains("Last refreshed"));
+    }
+
+    #[test]
+    fn removes_control_characters_from_portal_content() {
+        let output = format_status(
+            &assignments(vec![ticket("INC001", "\x1b[2J Bad\nline", "New")], vec![]),
+            "https://portal.example",
+            80,
+            None,
+            None,
+        );
+        assert!(!output.contains('\x1b'));
+        assert!(output.contains("Bad line"));
+    }
+
+    #[test]
+    fn watch_requires_terminal_but_one_shot_supports_pipes() {
+        assert!(check_watch(Some(30), false).is_err());
+        assert!(check_watch(Some(30), true).is_ok());
+        assert!(check_watch(None, false).is_ok());
+    }
+
+    #[test]
+    fn truncation_respects_wide_unicode_characters() {
+        assert_eq!(shorten("長い説明", 3), "長…");
+        assert_eq!(width(&shorten("長い説明", 3)), 3);
+    }
+
+    #[test]
+    fn formats_local_refresh_time() {
+        let local = time::OffsetDateTime::from_unix_timestamp(0)
+            .unwrap()
+            .to_offset(time::UtcOffset::from_hms(1, 0, 0).unwrap());
+        assert_eq!(format_refresh_time(local), "1970-01-01 01:00:00");
+    }
+
+    #[test]
+    fn watch_keeps_both_queues_and_refresh_time_on_screen() {
+        let tickets: Vec<_> = (0..20)
+            .map(|index| ticket(&format!("INC{index:03}"), "Ticket", "New"))
+            .collect();
+        let assignments = assignments(tickets.clone(), tickets);
+        let output = format_status(
+            &assignments,
+            "https://portal.example",
+            100,
+            Some(24),
+            Some("2026-12-18 09:15:29"),
+        );
+        assert!(output.lines().count() <= 24);
+        assert!(output.contains("Assigned Incidents"));
+        assert!(output.contains("Group Incidents"));
+        assert!(output.contains("+13 more"));
+        assert!(output.contains("Last refreshed: 2026-12-18 09:15:29"));
     }
 }
