@@ -13,6 +13,11 @@ pub enum Prompt {
         default: usize,
         reply: oneshot::Sender<Option<usize>>,
     },
+    Input {
+        prompt: String,
+        initial: String,
+        reply: oneshot::Sender<Option<String>>,
+    },
     Compose {
         initial: String,
         help: Vec<String>,
@@ -66,6 +71,16 @@ impl Interaction for Bridge {
             prompt: prompt.to_owned(),
             labels,
             default,
+            reply,
+        };
+        self.ask(prompt, answer).await
+    }
+
+    async fn input(&mut self, prompt: &str, initial: &str) -> anyhow::Result<Option<String>> {
+        let (reply, answer) = oneshot::channel();
+        let prompt = Prompt::Input {
+            prompt: prompt.to_owned(),
+            initial: initial.to_owned(),
             reply,
         };
         self.ask(prompt, answer).await

@@ -1,6 +1,7 @@
 //! Ticket actions shared by the CLI and the TUI. User interaction goes through
 //! [`Interaction`], so both front ends run the same flows and send the same updates.
 
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::PathBuf;
 
@@ -14,9 +15,12 @@ use crate::assignment::{
 };
 use crate::categorization::{self, CategorizationUpdate};
 use crate::client::ServiceNowClient;
+use crate::creation::{
+    CreateDraft, CreateField, CreateForm, CreateRequest, CreatedTicket, find_choice,
+};
 use crate::images::{self, ImageRef, collect_images, temp_file_name, write_temp_image};
 use crate::journal::{JournalEntry, JournalKind, quote};
-use crate::resolution::{Resolution, display};
+use crate::resolution::{FieldChoice, Resolution, display};
 use crate::ticket::{Ticket, TicketKind, normalize_number};
 
 /// How a flow asks the user for decisions and reports results.
@@ -28,6 +32,13 @@ pub trait Interaction: Send {
         labels: Vec<String>,
         default: usize,
     ) -> impl Future<Output = anyhow::Result<Option<usize>>> + Send;
+
+    /// Asks for a single line of text; `None` means cancelled.
+    fn input(
+        &mut self,
+        prompt: &str,
+        initial: &str,
+    ) -> impl Future<Output = anyhow::Result<Option<String>>> + Send;
 
     /// Lets the user write text in the editor; `None` means the text was empty.
     fn compose(
@@ -448,6 +459,277 @@ pub async fn resolve(
     Ok(())
 }
 
+/// Values given on the command line; anything missing is asked for.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct CreateInput {
+    pub short_description: Option<String>,
+    pub description: Option<String>,
+    /// Value, sys_id, or label per field; a name to search for the affected user.
+    pub values: BTreeMap<CreateField, String>,
+}
+
+/// Picker entry for leaving an optional field empty.
+pub const NONE_LABEL: &str = "(none)";
+const SEARCH_AGAIN: &str = "Search again…";
+
+/// Asks for every field of the new-record form, then previews and creates the ticket.
+pub async fn create(
+    client: &ServiceNowClient,
+    kind: TicketKind,
+    mut input: CreateInput,
+    ui: &mut impl Interaction,
+) -> anyhow::Result<Option<CreatedTicket>> {
+    let form = client
+        .create_form(kind)
+        .await
+        .with_context(|| format!("could not load the new {} form", kind.noun()))?;
+    let mut draft = CreateDraft::default();
+    for field in form.offered() {
+        let label = form.label(field).to_owned();
+        let required = form.required(field);
+        let argument = input.values.remove(&field);
+        let value = match field {
+            CreateField::ShortDescription => {
+                let text = match input.short_description.take() {
+                    Some(text) => text,
+                    None => match ui.input(&label, "").await? {
+                        Some(text) => text,
+                        None => return cancelled(ui),
+                    },
+                };
+                draft.short_description = text.trim().to_owned();
+                if draft.short_description.is_empty() {
+                    ui.info(format!(
+                        "Aborted: the {} is required.",
+                        label.to_lowercase()
+                    ));
+                    return Ok(None);
+                }
+                continue;
+            }
+            CreateField::Description => {
+                let help = editor_help(
+                    &format!("New {}: {}", kind.noun(), draft.short_description),
+                    "Description of the ticket.",
+                );
+                draft.description = compose(ui, input.description.take(), "", help)
+                    .await?
+                    .unwrap_or_default();
+                continue;
+            }
+            CreateField::AffectedUser => {
+                choose_user(client, ui, &label, required, argument.as_deref()).await?
+            }
+            CreateField::Offering if draft.get(CreateField::Service).is_none() => continue,
+            _ => {
+                let options = field_options(client, &form, field, &draft).await?;
+                let default = form.default_choice(field).map(|choice| choice.value);
+                choose(
+                    ui,
+                    &label,
+                    &options,
+                    required,
+                    default.as_deref(),
+                    argument.as_deref(),
+                )
+                .await?
+            }
+        };
+        match value {
+            Some(value) => draft.set(field, value),
+            None => return cancelled(ui),
+        }
+    }
+    if let Some(field) = input.values.keys().next() {
+        bail!(
+            "the new {} form does not offer {}",
+            kind.noun(),
+            form.label(*field).to_lowercase()
+        );
+    }
+    let request = draft.request(&form)?;
+    submit_create(client, &request, ui).await
+}
+
+fn cancelled<T>(ui: &mut impl Interaction) -> anyhow::Result<Option<T>> {
+    ui.info("Cancelled.".to_owned());
+    Ok(None)
+}
+
+/// Shows the record to be created and creates it after confirmation; `None` if declined.
+pub async fn submit_create(
+    client: &ServiceNowClient,
+    request: &CreateRequest,
+    ui: &mut impl Interaction,
+) -> anyhow::Result<Option<CreatedTicket>> {
+    let prompt = format!("Create this {}?", request.kind.noun());
+    if !ui.confirm(request.describe(), &prompt).await? {
+        return cancelled(ui);
+    }
+    let created = client.create(request).await?;
+    ui.info(format!(
+        "Created {} {}.",
+        request.kind.noun(),
+        created.number
+    ));
+    for difference in created.differences(request) {
+        ui.warn(format!(
+            "ServiceNow changed the requested value. {difference}"
+        ));
+    }
+    Ok(Some(created))
+}
+
+/// Selectable values of a choice or reference field (the affected user is searched instead).
+pub async fn field_options(
+    client: &ServiceNowClient,
+    form: &CreateForm,
+    field: CreateField,
+    draft: &CreateDraft,
+) -> anyhow::Result<Vec<FieldChoice>> {
+    let label = form.label(field).to_lowercase();
+    let choices = match field {
+        CreateField::Channel => return Ok(form.channels()),
+        CreateField::CompetenceCenter => client.competence_centers().await,
+        CreateField::Service => {
+            let center = draft.get(CreateField::CompetenceCenter);
+            client
+                .create_services(center.map(|center| center.value.as_str()))
+                .await
+        }
+        CreateField::Offering => {
+            let service = draft
+                .get(CreateField::Service)
+                .context("choose a service first")?;
+            client.service_offerings(&service.value).await
+        }
+        CreateField::AssignmentGroup => client.assignment_groups(form.group_qualifier()).await,
+        CreateField::ShortDescription | CreateField::Description | CreateField::AffectedUser => {
+            bail!("{label} is not chosen from a list")
+        }
+    }
+    .with_context(|| format!("could not load the {label} list"))?;
+    Ok(choices.iter().map(field_choice).collect())
+}
+
+pub fn field_choice(choice: &Choice) -> FieldChoice {
+    FieldChoice {
+        value: choice.sys_id.clone(),
+        label: choice.label(),
+    }
+}
+
+/// Picker labels, with "(none)" first for optional fields, and the default's index.
+pub fn choice_labels(
+    options: &[FieldChoice],
+    required: bool,
+    default: Option<&str>,
+) -> (Vec<String>, usize) {
+    let offset = usize::from(!required);
+    let mut labels: Vec<String> = (!required)
+        .then(|| NONE_LABEL.to_owned())
+        .into_iter()
+        .collect();
+    labels.extend(options.iter().map(|option| option.label().to_owned()));
+    let default = default
+        .and_then(|value| options.iter().position(|option| option.value == value))
+        .map_or(0, |index| index + offset);
+    (labels, default)
+}
+
+/// Maps a picker index from [`choice_labels`] back to the value; `None` is "(none)".
+pub fn chosen(options: &[FieldChoice], required: bool, index: usize) -> Option<FieldChoice> {
+    let index = if required {
+        index
+    } else {
+        index.checked_sub(1)?
+    };
+    options.get(index).cloned()
+}
+
+/// Picks a value; the outer `None` means cancelled, the inner one "(none)".
+async fn choose(
+    ui: &mut impl Interaction,
+    label: &str,
+    options: &[FieldChoice],
+    required: bool,
+    default: Option<&str>,
+    argument: Option<&str>,
+) -> anyhow::Result<Option<Option<FieldChoice>>> {
+    if let Some(argument) = argument {
+        return Ok(Some(Some(find_choice(options, label, argument)?.clone())));
+    }
+    if options.is_empty() {
+        if required {
+            bail!("there is no {} to choose from", label.to_lowercase());
+        }
+        return Ok(Some(None));
+    }
+    let (labels, default) = choice_labels(options, required, default);
+    Ok(ui
+        .pick(label, labels, default)
+        .await?
+        .map(|index| chosen(options, required, index)))
+}
+
+/// Searches active users by name and lets the user pick one.
+async fn choose_user(
+    client: &ServiceNowClient,
+    ui: &mut impl Interaction,
+    label: &str,
+    required: bool,
+    argument: Option<&str>,
+) -> anyhow::Result<Option<Option<FieldChoice>>> {
+    let mut search = argument.map(str::to_owned);
+    let from_argument = search.is_some();
+    loop {
+        let text = match search.take() {
+            Some(text) => text,
+            None => {
+                let prompt = if required {
+                    format!("{label} (search by name)")
+                } else {
+                    format!("{label} (search by name, empty to skip)")
+                };
+                match ui.input(&prompt, "").await? {
+                    Some(text) => text,
+                    None => return Ok(None),
+                }
+            }
+        };
+        let text = text.trim();
+        if text.is_empty() {
+            if required {
+                ui.warn(format!("the {} is required", label.to_lowercase()));
+                continue;
+            }
+            return Ok(Some(None));
+        }
+        let users: Vec<FieldChoice> = client
+            .search_users(text)
+            .await
+            .context("could not search users")?
+            .iter()
+            .map(field_choice)
+            .collect();
+        match users.as_slice() {
+            [] => ui.warn(format!("no active user matches {text:?}")),
+            [user] if from_argument => return Ok(Some(Some(user.clone()))),
+            _ => {
+                let mut labels: Vec<String> = users.iter().map(|u| u.label().to_owned()).collect();
+                labels.push(SEARCH_AGAIN.to_owned());
+                match ui.pick(label, labels, 0).await? {
+                    Some(index) if index < users.len() => {
+                        return Ok(Some(Some(users[index].clone())));
+                    }
+                    Some(_) => {}
+                    None => return Ok(None),
+                }
+            }
+        }
+    }
+}
+
 pub fn ticket_title(ticket: &Ticket) -> String {
     if ticket.short_description.is_empty() {
         ticket.number.clone()
@@ -457,7 +739,7 @@ pub fn ticket_title(ticket: &Ticket) -> String {
 }
 
 /// `#` lines shown below the text in the editor.
-fn editor_help(title: &str, purpose: &str) -> Vec<String> {
+pub fn editor_help(title: &str, purpose: &str) -> Vec<String> {
     vec![
         title.to_owned(),
         purpose.to_owned(),
@@ -595,6 +877,7 @@ mod tests {
     #[derive(Default)]
     struct Scripted {
         picks: VecDeque<Option<usize>>,
+        inputs: VecDeque<Option<String>>,
         texts: VecDeque<Option<String>>,
         confirms: VecDeque<bool>,
         shown: Vec<String>,
@@ -610,6 +893,11 @@ mod tests {
             self.shown
                 .push(format!("pick {prompt}: {labels:?} default {default}"));
             Ok(self.picks.pop_front().expect("unexpected pick"))
+        }
+
+        async fn input(&mut self, prompt: &str, _initial: &str) -> anyhow::Result<Option<String>> {
+            self.shown.push(format!("input {prompt}"));
+            Ok(self.inputs.pop_front().expect("unexpected input"))
         }
 
         async fn compose(
@@ -749,5 +1037,179 @@ mod tests {
             preview,
             "INC001 — Broken:\n  Resolution code: Known Error\n  Resolution notes:\n    │ line 1\n    │ line 2"
         );
+    }
+
+    fn table(server: &mut Server, path: &str, body: String) -> mockito::Mock {
+        server
+            .mock("GET", path)
+            .match_query(Matcher::Any)
+            .with_body(format!(r#"{{"result":[{body}]}}"#))
+    }
+
+    #[tokio::test]
+    async fn create_wizard_uses_arguments_asks_the_rest_and_posts_after_confirmation() {
+        use crate::creation::tests::{CASE_FORM, id};
+        let mut server = Server::new_async().await;
+        let _form = server
+            .mock("GET", "/api/now/sp/page")
+            .match_query(Matcher::UrlEncoded("sys_id".into(), "-1".into()))
+            .with_body(CASE_FORM)
+            .create_async()
+            .await;
+        let user = format!(r#"{{"sys_id":"{}","name":"Ann Muster"}}"#, id(1));
+        let _users = table(&mut server, "/api/now/table/sys_user", user)
+            .create_async()
+            .await;
+        let center = format!(r#"{{"sys_id":"{}","name":"ID"}}"#, id(2));
+        let _centers = table(&mut server, "/api/now/table/u_competence_center", center)
+            .create_async()
+            .await;
+        let _domain = server
+            .mock(
+                "GET",
+                format!("/api/now/table/u_competence_center/{}", id(2)).as_str(),
+            )
+            .match_query(Matcher::Any)
+            .with_body(r#"{"result":{"u_domain":"id"}}"#)
+            .create_async()
+            .await;
+        let _services = server
+            .mock("GET", "/api/now/table/cmdb_ci_service")
+            .match_query(Matcher::UrlEncoded(
+                "sysparm_query".into(),
+                "service_classification=Business Service^u_domain=id^operational_status=1^nameISNOTEMPTY^ORDERBYname".into(),
+            ))
+            .with_body(format!(
+                r#"{{"result":[{{"sys_id":"{}","name":"Workplace"}}]}}"#,
+                id(4)
+            ))
+            .expect(2)
+            .create_async()
+            .await;
+        let group = format!(r#"{{"sys_id":"{}","name":"Desk"}}"#, id(6));
+        let _groups = table(&mut server, "/api/now/table/sys_user_group", group)
+            .create_async()
+            .await;
+        let post = server
+            .mock("POST", "/api/now/table/sn_customerservice_unibe_case")
+            .match_query(Matcher::Any)
+            .match_body(Matcher::Json(serde_json::json!({
+                "short_description": "Printer jam",
+                "description": "Tray 2",
+                "u_affected_user": id(1),
+                "contact_type": "phone",
+                "u_competence_center": id(2),
+                "assignment_group": id(6),
+            })))
+            .with_body(format!(
+                r#"{{"result":{{"sys_id":"{}","number":"UniBe0000042","assignment_group":{{"value":"{}","display_value":"Desk"}}}}}}"#,
+                id(9),
+                id(6)
+            ))
+            .expect(1)
+            .create_async()
+            .await;
+        let client = client(&server);
+        let input = || CreateInput {
+            short_description: None,
+            description: Some("Tray 2".into()),
+            values: [
+                (CreateField::AffectedUser, "Ann".to_owned()),
+                (CreateField::Channel, "PHONE".to_owned()),
+                (CreateField::CompetenceCenter, "id".to_owned()),
+            ]
+            .into_iter()
+            .collect(),
+        };
+
+        // Short description typed, service left empty, group picked, preview declined.
+        let mut ui = Scripted {
+            inputs: [Some("Printer jam".to_owned())].into(),
+            picks: [Some(0), Some(0)].into(),
+            confirms: [false].into(),
+            ..Scripted::default()
+        };
+        let created = create(&client, TicketKind::UniBeCase, input(), &mut ui)
+            .await
+            .unwrap();
+        assert_eq!(created, None);
+        assert!(
+            ui.shown.contains(&"Cancelled.".to_owned()),
+            "{:?}",
+            ui.shown
+        );
+        let preview = ui
+            .shown
+            .iter()
+            .find(|s| s.starts_with("New UniBe case:"))
+            .unwrap();
+        for expected in [
+            "Short description: Printer jam",
+            "Affected user: Ann Muster",
+            "Channel: Phone",
+            "Competence center: ID",
+            "Assignment group: Desk",
+            "│ Tray 2",
+            "Create this UniBe case?",
+        ] {
+            assert!(
+                preview.contains(expected),
+                "{expected} missing in\n{preview}"
+            );
+        }
+        assert!(!preview.contains("Service:"));
+        assert!(
+            ui.shown
+                .iter()
+                .any(|s| s.contains(r#"pick Service: ["(none)", "Workplace"]"#))
+        );
+
+        let mut ui = Scripted {
+            inputs: [Some("Printer jam".to_owned())].into(),
+            picks: [Some(0), Some(0)].into(),
+            confirms: [true].into(),
+            ..Scripted::default()
+        };
+        let created = create(&client, TicketKind::UniBeCase, input(), &mut ui)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(created.number, "UniBe0000042");
+        assert!(
+            ui.shown
+                .contains(&"Created UniBe case UniBe0000042.".to_owned())
+        );
+        post.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn create_rejects_unknown_channel_argument_before_posting() {
+        use crate::creation::tests::CASE_FORM;
+        let mut server = Server::new_async().await;
+        let _form = server
+            .mock("GET", "/api/now/sp/page")
+            .match_query(Matcher::Any)
+            .with_body(CASE_FORM)
+            .create_async()
+            .await;
+        let input = CreateInput {
+            short_description: Some("Printer".into()),
+            description: Some("x".into()),
+            values: [
+                (CreateField::AffectedUser, String::new()),
+                (CreateField::Channel, "fax".to_owned()),
+            ]
+            .into_iter()
+            .collect(),
+        };
+        let error = create(
+            &client(&server),
+            TicketKind::UniBeCase,
+            input,
+            &mut Scripted::default(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.to_string(), r#"no channel matches "fax""#);
     }
 }

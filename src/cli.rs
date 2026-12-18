@@ -115,7 +115,7 @@ mod tests {
         for args in [
             &["spc", "incident", "list", "--limit", "0"][..],
             &["spc", "incident", "list", "--state", "new"],
-            &["spc", "incident", "create"],
+            &["spc", "incident", "create", "INC001"],
             &["spc", "incident", "update", "INC001"],
         ] {
             assert!(Cli::try_parse_from(args).is_err(), "{args:?}");
@@ -189,6 +189,28 @@ mod tests {
                 "Fixed",
             ],
             &["spc", "incident", "categorize", "INC001"],
+            &["spc", "incident", "create"],
+            &[
+                "spc",
+                "case",
+                "create",
+                "-s",
+                "Printer jam",
+                "-m",
+                "Details",
+                "--affected-user",
+                "Muster",
+                "--channel",
+                "phone",
+                "--competence-center",
+                "IT",
+                "--service",
+                "Printing",
+                "--offering",
+                "Office",
+                "--group",
+                "Desk",
+            ],
             &[
                 "spc",
                 "case",
