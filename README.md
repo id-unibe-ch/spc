@@ -210,7 +210,7 @@ prefilled from the case, then links the case to the new incident (one incident
 per case). If linking fails, `spc` warns and names both records so you can link
 them in ServiceNow.
 
-`create` asks for everything the new-record form needs: affected user, channel (how the user contacted the service desk), short description, description (in your editor), competence center, business service (only those of the competence center's domain; all if no competence center is chosen), service offering (of that service), and assignment group. Any value given as an option skips its prompt; the record is always previewed before it is created. In `spc ui`, press `n` to fill in the same fields in a form; submitting shows the preview, and only `y` creates the ticket. Press `T` on an incident to create a task, or `I` on a case to create its incident.
+`create` asks for everything the new-record form needs: affected user, channel (how the user contacted the service desk), short description, description (write Markdown in your editor; it is saved as HTML for incidents and cases), competence center, business service (only those of the competence center's domain; all if no competence center is chosen), service offering (of that service), and assignment group. Any value given as an option skips its prompt; the record is always previewed before it is created. In `spc ui`, press `n` to fill in the same fields in a form; submitting shows the preview, and only `y` creates the ticket. Press `T` on an incident to create a task, or `I` on a case to create its incident.
 
 To see all options for any command, add `--help`:
 

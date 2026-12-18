@@ -24,6 +24,7 @@ use crate::activity::ActivityEntry;
 use crate::assignment::Choice;
 use crate::client::{CurrentUser, ServiceNowClient};
 use crate::creation::{CreateField, CreateForm, CreatedTicket};
+use crate::editor::CommentStyle;
 use crate::images::{self, ImageRef};
 use crate::journal::JournalKind;
 use crate::query::{Column, ListQuery, Sort};
@@ -248,6 +249,7 @@ enum Action {
 pub struct Compose {
     pub initial: String,
     pub help: Vec<String>,
+    pub style: CommentStyle,
     pub reply: oneshot::Sender<anyhow::Result<Option<String>>>,
 }
 
@@ -1239,10 +1241,12 @@ impl App {
                         dialog.draft.short_description
                     ),
                     "Description of the ticket.",
+                    CommentStyle::Html,
                 );
                 self.compose = Some(Compose {
                     initial: dialog.draft.description.clone(),
                     help,
+                    style: CommentStyle::Html,
                     reply,
                 });
                 let tx = self.tx.clone();
@@ -1383,11 +1387,13 @@ impl App {
             Prompt::Compose {
                 initial,
                 help,
+                style,
                 reply,
             } => {
                 self.compose = Some(Compose {
                     initial,
                     help,
+                    style,
                     reply,
                 });
             }
@@ -2277,6 +2283,7 @@ mod tests {
             .match_query(Matcher::Any)
             .match_body(Matcher::Json(serde_json::json!({
                 "short_description": "Jam",
+                "u_description_html": "<p>Paper jam</p>\n",
                 "contact_type": "web",
                 "assignment_group": id(6),
             })))
@@ -2319,6 +2326,7 @@ mod tests {
             app.handle(key(KeyCode::Char(c)));
         }
         app.handle(key(KeyCode::Enter));
+        app.create_dialog().unwrap().draft.description = "Paper jam".into();
         for _ in short..group {
             app.handle(key(KeyCode::Down));
         }
@@ -2348,6 +2356,7 @@ mod tests {
             for expected in [
                 "New UniBe case:",
                 "Short description: Jam",
+                "│ Paper jam",
                 "Channel: Web",
                 "Assignment group: Desk",
             ] {

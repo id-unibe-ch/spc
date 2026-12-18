@@ -2,6 +2,7 @@
 //! [`Interaction`], so both front ends run the same flows and send the same updates.
 
 use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::future::Future;
 use std::path::PathBuf;
 
@@ -18,6 +19,8 @@ use crate::client::ServiceNowClient;
 use crate::creation::{
     CreateDraft, CreateField, CreateForm, CreateRequest, CreatedTicket, find_choice,
 };
+use crate::description::description_markdown;
+use crate::editor::CommentStyle;
 use crate::images::{self, ImageRef, collect_images, temp_file_name, write_temp_image};
 use crate::journal::{JournalEntry, JournalKind, quote};
 use crate::resolution::{FieldChoice, Resolution, display};
@@ -45,6 +48,7 @@ pub trait Interaction: Send {
         &mut self,
         initial: &str,
         help: Vec<String>,
+        style: CommentStyle,
     ) -> impl Future<Output = anyhow::Result<Option<String>>> + Send;
 
     /// Shows `preview` and asks `prompt`; anything but an explicit yes is a no.
@@ -230,8 +234,16 @@ pub async fn assignment_group(
         let help = editor_help(
             &form.number,
             "Work note (internal) explaining the assignment group change.",
+            CommentStyle::Hash,
         );
-        let note = compose(ui, work_note, &default_work_note(kind, &group), help).await?;
+        let note = compose(
+            ui,
+            work_note,
+            &default_work_note(kind, &group),
+            help,
+            CommentStyle::Hash,
+        )
+        .await?;
         update.work_note = Some(normalize_work_note(&note.unwrap_or_default())?);
     }
     confirm_and_apply(client, kind, &form, update, ui).await
@@ -366,8 +378,16 @@ pub async fn categorize(
     let help = editor_help(
         &ticket_title(&ticket),
         "Work note (internal) explaining the recategorization.",
+        CommentStyle::Hash,
     );
-    let Some(note) = compose(ui, work_note, &update.default_work_note(kind, &form), help).await?
+    let Some(note) = compose(
+        ui,
+        work_note,
+        &update.default_work_note(kind, &form),
+        help,
+        CommentStyle::Hash,
+    )
+    .await?
     else {
         ui.info("Aborted: a work note is required.".to_owned());
         return Ok(());
@@ -422,8 +442,8 @@ pub async fn add_journal(
         JournalKind::WorkNote => "Work note (internal, only visible to agents).",
         JournalKind::Comment => "Additional comment: this text is SENT TO THE CUSTOMER.",
     };
-    let help = editor_help(&ticket_title(&ticket), purpose);
-    let Some(text) = compose(ui, message, "", help).await? else {
+    let help = editor_help(&ticket_title(&ticket), purpose, CommentStyle::Hash);
+    let Some(text) = compose(ui, message, "", help, CommentStyle::Hash).await? else {
         ui.info("Aborted: empty message.".to_owned());
         return Ok(());
     };
@@ -479,8 +499,9 @@ pub async fn resolve(
     let help = editor_help(
         &title,
         &format!("Resolution notes for {what} \"{}\".", code.label()),
+        CommentStyle::Hash,
     );
-    let Some(notes) = compose(ui, message, "", help).await? else {
+    let Some(notes) = compose(ui, message, "", help, CommentStyle::Hash).await? else {
         ui.info("Aborted: resolution notes are required.".to_owned());
         return Ok(());
     };
@@ -576,7 +597,12 @@ impl Prefill {
         }
         Self {
             short_description: case.short_description.clone(),
-            description: case.description.clone(),
+            description: description_markdown(
+                &case.u_description_html,
+                &case.description,
+                &HashMap::new(),
+            )
+            .unwrap_or_default(),
             values,
         }
     }
@@ -725,12 +751,18 @@ async fn prepare_create(
                 continue;
             }
             CreateField::Description => {
+                let style = if kind.supports_create() {
+                    CommentStyle::Html
+                } else {
+                    CommentStyle::Hash
+                };
                 let help = editor_help(
                     &format!("New {}: {}", kind.noun(), draft.short_description),
                     "Description of the ticket.",
+                    style,
                 );
                 let initial = input.prefill.description.clone();
-                draft.description = compose(ui, input.description.take(), &initial, help)
+                draft.description = compose(ui, input.description.take(), &initial, help, style)
                     .await?
                     .unwrap_or_default();
                 if required && draft.description.trim().is_empty() {
@@ -986,13 +1018,19 @@ pub fn ticket_title(ticket: &Ticket) -> String {
     }
 }
 
-/// `#` lines shown below the text in the editor.
-pub fn editor_help(title: &str, purpose: &str) -> Vec<String> {
+/// Help lines shown above the text in the editor.
+pub fn editor_help(title: &str, purpose: &str, style: CommentStyle) -> Vec<String> {
     vec![
         title.to_owned(),
         purpose.to_owned(),
         String::new(),
-        "Lines starting with '#' are ignored; an empty message aborts.".to_owned(),
+        match style {
+            CommentStyle::Hash => "Lines starting with '#' are ignored; an empty message aborts.",
+            CommentStyle::Html => {
+                "Write Markdown; headings starting with '#' are kept. An empty description aborts."
+            }
+        }
+        .to_owned(),
         "You will see a preview and confirm before anything is sent.".to_owned(),
     ]
 }
@@ -1003,13 +1041,14 @@ async fn compose(
     message: Option<String>,
     initial: &str,
     help: Vec<String>,
+    style: CommentStyle,
 ) -> anyhow::Result<Option<String>> {
     match message {
         Some(message) => {
             let message = message.trim();
             Ok((!message.is_empty()).then(|| message.to_owned()))
         }
-        None => ui.compose(initial, help).await,
+        None => ui.compose(initial, help, style).await,
     }
 }
 
@@ -1152,6 +1191,7 @@ mod tests {
             &mut self,
             _initial: &str,
             _help: Vec<String>,
+            _style: CommentStyle,
         ) -> anyhow::Result<Option<String>> {
             Ok(self.texts.pop_front().expect("unexpected compose"))
         }
@@ -1258,16 +1298,28 @@ mod tests {
     async fn message_flag_skips_editor_and_empty_text_aborts() {
         let mut ui = Scripted::default();
         assert_eq!(
-            compose(&mut ui, Some("  Hello \n".into()), "", Vec::new())
-                .await
-                .unwrap()
-                .as_deref(),
+            compose(
+                &mut ui,
+                Some("  Hello \n".into()),
+                "",
+                Vec::new(),
+                CommentStyle::Hash,
+            )
+            .await
+            .unwrap()
+            .as_deref(),
             Some("Hello")
         );
         assert_eq!(
-            compose(&mut ui, Some(" \n".into()), "", Vec::new())
-                .await
-                .unwrap(),
+            compose(
+                &mut ui,
+                Some(" \n".into()),
+                "",
+                Vec::new(),
+                CommentStyle::Hash,
+            )
+            .await
+            .unwrap(),
             None
         );
     }
@@ -1285,6 +1337,19 @@ mod tests {
             preview,
             "INC001 — Broken:\n  Resolution code: Known Error\n  Resolution notes:\n    │ line 1\n    │ line 2"
         );
+    }
+
+    #[test]
+    fn case_prefill_prefers_rich_description_and_falls_back_to_plain_text() {
+        let mut case: Ticket = serde_json::from_value(serde_json::json!({
+            "number": "UniBe001",
+            "u_description_html": "<p>Use <strong>this</strong>.</p>",
+            "description": "Older text",
+        }))
+        .unwrap();
+        assert_eq!(Prefill::from_case(&case).description, "Use **this**.");
+        case.u_description_html.clear();
+        assert_eq!(Prefill::from_case(&case).description, "Older text");
     }
 
     fn table(server: &mut Server, path: &str, body: String) -> mockito::Mock {
@@ -1343,7 +1408,7 @@ mod tests {
             .match_query(Matcher::Any)
             .match_body(Matcher::Json(serde_json::json!({
                 "short_description": "Printer jam",
-                "description": "Tray 2",
+                "u_description_html": "<p>Tray 2</p>\n",
                 "u_affected_user": id(1),
                 "contact_type": "phone",
                 "u_competence_center": id(2),
@@ -1641,7 +1706,7 @@ mod tests {
                 .match_query(Matcher::Any)
                 .match_body(Matcher::Json(serde_json::json!({
                     "short_description": "Printer",
-                    "description": "Tray 2",
+                    "u_description_html": "<p>Tray 2</p>\n",
                     "u_affected_user": id(1),
                     "caller_id": id(1),
                     "assignment_group": id(6),

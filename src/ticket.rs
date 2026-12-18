@@ -148,7 +148,12 @@ impl TicketKind {
     /// Fields `spc` always requires on creation, whatever the form says.
     pub fn create_requires(self, field: CreateField) -> bool {
         match self {
-            Self::Incident | Self::UniBeCase => field == CreateField::ShortDescription,
+            Self::Incident | Self::UniBeCase => {
+                matches!(
+                    field,
+                    CreateField::ShortDescription | CreateField::Description
+                )
+            }
             Self::IncidentTask => matches!(
                 field,
                 CreateField::ShortDescription
@@ -169,6 +174,13 @@ impl TicketKind {
     /// Whether the table has a `caller_id` field.
     pub fn has_caller(self) -> bool {
         matches!(self, Self::Incident)
+    }
+
+    pub fn create_description_field(self) -> &'static str {
+        match self {
+            Self::Incident | Self::UniBeCase => "u_description_html",
+            Self::IncidentTask => "description",
+        }
     }
 }
 

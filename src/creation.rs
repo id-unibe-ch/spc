@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 
 use anyhow::{Context, bail};
+use pulldown_cmark::{Event, Options, Parser, html};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -45,7 +46,7 @@ impl CreateField {
         Self::AssignedTo,
     ];
 
-    /// The ServiceNow field name (identical on both tables).
+    /// The default ServiceNow field name; incident and case descriptions use HTML instead.
     pub fn name(self) -> &'static str {
         match self {
             Self::ShortDescription => "short_description",
@@ -137,7 +138,15 @@ impl CreateForm {
     }
 
     pub fn field(&self, field: CreateField) -> Option<&FormField> {
-        self.fields.get(field.name())
+        self.fields.get(self.field_name(field))
+    }
+
+    fn field_name(&self, field: CreateField) -> &'static str {
+        if field == CreateField::Description {
+            self.kind.create_description_field()
+        } else {
+            field.name()
+        }
     }
 
     pub fn label(&self, field: CreateField) -> &str {
@@ -149,6 +158,9 @@ impl CreateForm {
 
     /// Whether the user is asked for this field.
     pub fn offers(&self, field: CreateField) -> bool {
+        if field == CreateField::Description && self.kind.supports_create() {
+            return true;
+        }
         match self.field(field) {
             Some(form) => !form.readonly,
             None => field.always_offered(),
@@ -171,7 +183,7 @@ impl CreateForm {
             CreateField::AffectedUser if self.kind.has_caller() => {
                 self.is_mandatory(field.name()) || self.is_mandatory(CALLER_FIELD)
             }
-            _ => self.is_mandatory(field.name()),
+            _ => self.is_mandatory(self.field_name(field)),
         }
     }
 
@@ -217,7 +229,9 @@ impl CreateForm {
         let mut defaults = Vec::new();
         let mut missing = Vec::new();
         for (name, field) in &self.fields {
-            let asked = CreateField::ALL.iter().any(|known| known.name() == name)
+            let asked = CreateField::ALL
+                .iter()
+                .any(|known| self.field_name(*known) == name)
                 || (name == CALLER_FIELD && self.kind.has_caller())
                 || IGNORED_FIELDS.contains(&name.as_str());
             if asked || !field.mandatory || field.readonly || !field.visible {
@@ -300,7 +314,13 @@ impl CreateDraft {
                 CreateField::ShortDescription => {
                     (!short_description.is_empty()).then(|| plain(short_description))
                 }
-                CreateField::Description => (!description.is_empty()).then(|| plain(description)),
+                CreateField::Description => (!description.is_empty()).then(|| {
+                    if form.kind.supports_create() {
+                        plain(&description_html(description))
+                    } else {
+                        plain(description)
+                    }
+                }),
                 _ => self.get(field).cloned(),
             };
             match value {
@@ -325,6 +345,7 @@ impl CreateDraft {
         }
         Ok(CreateRequest {
             kind: form.kind,
+            description_preview: (!description.is_empty()).then(|| description.to_owned()),
             labels: CreateField::ALL
                 .into_iter()
                 .map(|field| (field, form.label(field).to_owned()))
@@ -352,6 +373,16 @@ fn plain(text: &str) -> FieldChoice {
         value: text.to_owned(),
         label: String::new(),
     }
+}
+
+fn description_html(markdown: &str) -> String {
+    let parser = Parser::new_ext(markdown, Options::all()).map(|event| match event {
+        Event::Html(content) | Event::InlineHtml(content) => Event::Text(content),
+        other => other,
+    });
+    let mut html_text = String::new();
+    html::push_html(&mut html_text, parser);
+    html_text
 }
 
 fn validate_value(
@@ -383,6 +414,7 @@ fn validate_value(
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CreateRequest {
     pub kind: TicketKind,
+    description_preview: Option<String>,
     labels: BTreeMap<CreateField, String>,
     fields: Vec<(CreateField, FieldChoice)>,
     /// Mandatory fields sent with the form's default value, with a preview line.
@@ -424,7 +456,12 @@ impl CreateRequest {
             body.insert((*name).into(), value.value.clone().into());
         }
         for (field, value) in &self.fields {
-            body.insert(field.name().into(), value.value.clone().into());
+            let name = if *field == CreateField::Description {
+                self.kind.create_description_field()
+            } else {
+                field.name()
+            };
+            body.insert(name.into(), value.value.clone().into());
             if *field == CreateField::AffectedUser && self.kind.has_caller() {
                 body.insert(CALLER_FIELD.into(), value.value.clone().into());
             }
@@ -456,10 +493,9 @@ impl CreateRequest {
         for (_, label, value) in &self.links {
             lines.push(format!("  {label}: {}", value.label()));
         }
-        let mut description = None;
         for (field, value) in &self.fields {
             match field {
-                CreateField::Description => description = Some(value.value.as_str()),
+                CreateField::Description => {}
                 CreateField::ShortDescription => {
                     lines.push(format!("  {}: {}", self.label(*field), value.value));
                 }
@@ -474,7 +510,7 @@ impl CreateRequest {
         for (_, value) in &self.defaults {
             lines.push(format!("  {}", value.label));
         }
-        if let Some(description) = description {
+        if let Some(description) = &self.description_preview {
             lines.push(format!("  {}:", self.label(CreateField::Description)));
             lines.push(quote(description));
         }
@@ -628,6 +664,7 @@ pub(crate) mod tests {
     pub(crate) const INCIDENT_FORM: &str = r#"{"result":{"containers":[{"form":{
         "table":"incident","sys_id":"-1","_fields":{
         "short_description":{"label":"Short description","mandatory":false,"readonly":false,"visible":true,"value":""},
+        "u_description_html":{"label":"Description (HTML)","mandatory":true,"readonly":false,"visible":true,"value":""},
         "caller_id":{"label":"Caller","mandatory":false,"value":""},
         "caller_id.phone":{"label":"Business phone","mandatory":true,"value":""},
         "u_affected_user":{"label":"Affected user","mandatory":false,"value":""},
@@ -646,6 +683,7 @@ pub(crate) mod tests {
 
     pub(crate) const CASE_FORM: &str = r#"{"result":{"form":{"table":"sn_customerservice_unibe_case","_fields":{
         "short_description":{"label":"Short description","mandatory":true,"value":""},
+        "u_description_html":{"label":"Description (HTML)","mandatory":true,"value":""},
         "contact_type":{"label":"Channel","mandatory":false,"value":"web","choices":[
             {"label":"Web","value":"web"},{"label":"Phone","value":"phone"}]},
         "business_service":{"label":"Service","mandatory":false,"value":""},
@@ -689,6 +727,7 @@ pub(crate) mod tests {
         assert_eq!(offered.len(), CreateField::ALL.len() - 1);
         assert!(!offered.contains(&CreateField::AssignedTo));
         assert!(form.required(CreateField::Channel));
+        assert!(form.required(CreateField::Description));
         assert!(!form.required(CreateField::AffectedUser));
         assert_eq!(
             form.channels(),
@@ -714,7 +753,7 @@ pub(crate) mod tests {
             request.body(),
             serde_json::json!({
                 "short_description": "Printer broken",
-                "description": "It jams.",
+                "u_description_html": "<p>It jams.</p>\n",
                 "u_affected_user": id(1),
                 "caller_id": id(1),
                 "contact_type": "phone",
@@ -785,6 +824,22 @@ pub(crate) mod tests {
         let mut draft = incident_draft();
         draft.short_description = " ".into();
         assert!(draft.request(&form).is_err());
+        let mut draft = incident_draft();
+        draft.description.clear();
+        assert_eq!(
+            draft.request(&form).unwrap_err().to_string(),
+            "missing mandatory fields: Description (HTML)"
+        );
+        let case_form = parse_create_form(CASE_FORM.as_bytes(), TicketKind::UniBeCase).unwrap();
+        let mut case = CreateDraft {
+            short_description: "Question".into(),
+            ..CreateDraft::default()
+        };
+        case.set(CreateField::AssignmentGroup, Some(choice(&id(6), "Desk")));
+        assert_eq!(
+            case.request(&case_form).unwrap_err().to_string(),
+            "missing mandatory fields: Description (HTML)"
+        );
     }
 
     #[test]
@@ -803,6 +858,7 @@ pub(crate) mod tests {
         let form = parse_create_form(CASE_FORM.as_bytes(), TicketKind::UniBeCase).unwrap();
         let mut draft = CreateDraft {
             short_description: "Question".into(),
+            description: "See *details*.".into(),
             ..CreateDraft::default()
         };
         draft.set(CreateField::AffectedUser, Some(choice(&id(1), "Ann")));
@@ -812,10 +868,58 @@ pub(crate) mod tests {
             body,
             serde_json::json!({
                 "short_description": "Question",
+                "u_description_html": "<p>See <em>details</em>.</p>\n",
                 "u_affected_user": id(1),
                 "assignment_group": id(6),
             })
         );
+    }
+
+    #[test]
+    fn renders_markdown_and_escapes_raw_html_in_creation_body() {
+        let form = parse_create_form(CASE_FORM.as_bytes(), TicketKind::UniBeCase).unwrap();
+        let mut draft = CreateDraft {
+            short_description: "Question".into(),
+            description: "# Heading\n\nA **bold** <script>alert(1)</script> line.".into(),
+            ..CreateDraft::default()
+        };
+        draft.set(CreateField::AssignmentGroup, Some(choice(&id(6), "Desk")));
+        let request = draft.request(&form).unwrap();
+        let body = request.body();
+        let html = body["u_description_html"].as_str().unwrap();
+        assert!(html.contains("<h1>Heading</h1>"), "{html}");
+        assert!(html.contains("<strong>bold</strong>"), "{html}");
+        assert!(html.contains("&lt;script&gt;"), "{html}");
+        assert!(!html.contains("<script>"), "{html}");
+        assert!(!body.as_object().unwrap().contains_key("description"));
+        assert!(request.describe().contains("A **bold** <script>"));
+    }
+
+    #[test]
+    fn html_description_is_sent_even_if_form_omits_or_locks_field() {
+        let mut form = parse_create_form(INCIDENT_FORM.as_bytes(), TicketKind::Incident).unwrap();
+        form.fields.remove("u_description_html");
+        assert!(form.offers(CreateField::Description));
+        assert!(form.required(CreateField::Description));
+        assert!(
+            incident_draft()
+                .request(&form)
+                .unwrap()
+                .body()
+                .get("u_description_html")
+                .is_some()
+        );
+
+        form.fields.insert(
+            "u_description_html".into(),
+            FormField {
+                readonly: true,
+                mandatory: true,
+                ..FormField::default()
+            },
+        );
+        assert!(form.offers(CreateField::Description));
+        assert!(incident_draft().request(&form).is_ok());
     }
 
     #[test]
