@@ -1,6 +1,7 @@
 use clap::{Parser, Subcommand};
 
 use crate::commands::{
+    daemon::DaemonCommand,
     info::InfoCommand,
     login::LoginCommand,
     logout::LogoutCommand,
@@ -39,6 +40,8 @@ pub enum Command {
     ChangeTask(TaskCommand),
     /// Browse and work on tickets in a terminal UI
     Ui(UiCommand),
+    /// Watch your tickets and show desktop notifications (runs in the foreground)
+    Daemon(DaemonCommand),
 }
 
 impl Command {
@@ -54,6 +57,7 @@ impl Command {
             Command::Change(cmd) => cmd.run().await,
             Command::ChangeTask(cmd) => cmd.run(TicketKind::ChangeTask).await,
             Command::Ui(cmd) => cmd.run().await,
+            Command::Daemon(cmd) => cmd.run().await,
         }
     }
 }

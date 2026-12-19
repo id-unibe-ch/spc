@@ -1,5 +1,6 @@
 mod actions;
 mod activity;
+mod amb;
 mod assignment;
 mod attention;
 mod categorization;
@@ -7,6 +8,7 @@ mod change;
 mod cli;
 mod client;
 mod commands;
+mod config;
 mod creation;
 mod credentials;
 mod description;
@@ -14,12 +16,14 @@ mod editor;
 mod images;
 mod journal;
 mod list_filter;
+mod notifier;
 mod query;
 mod resolution;
 mod saved_lists;
 mod seen;
 mod ticket;
 mod ui;
+mod watch;
 
 use clap::Parser;
 

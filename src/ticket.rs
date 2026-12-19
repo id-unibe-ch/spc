@@ -53,6 +53,9 @@ impl ListedTicket {
     }
 }
 
+/// `glide_list` fields of `task` naming the users notified about a ticket.
+pub const WATCHER_FIELDS: [&str; 2] = ["watch_list", "work_notes_list"];
+
 impl TicketKind {
     pub const ALL: [TicketKind; 5] = [
         Self::Incident,
@@ -69,6 +72,15 @@ impl TicketKind {
             Self::IncidentTask => "incident_task",
             Self::Change => "change_request",
             Self::ChangeTask => "change_task",
+        }
+    }
+
+    /// Watcher fields the user can query on this table (`incident_task` refuses queries on
+    /// `work_notes_list` with 403).
+    pub fn watcher_fields(self) -> &'static [&'static str] {
+        match self {
+            Self::IncidentTask => &WATCHER_FIELDS[..1],
+            _ => &WATCHER_FIELDS,
         }
     }
 

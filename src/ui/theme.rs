@@ -33,9 +33,7 @@ impl Default for Theme {
 
 impl Theme {
     pub(super) fn load() -> anyhow::Result<Self> {
-        let path = confy::get_configuration_file_path("spc", Some("config"))
-            .context("could not resolve the TUI configuration path")?;
-        Self::load_from_path(&path)
+        Self::load_from_path(&crate::config::path()?)
     }
 
     fn load_from_path(path: &Path) -> anyhow::Result<Self> {
