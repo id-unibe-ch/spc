@@ -4782,6 +4782,7 @@ dependencies = [
  "confy",
  "crossterm",
  "dialoguer",
+ "dirs",
  "fuzzy-matcher",
  "htmd",
  "image",

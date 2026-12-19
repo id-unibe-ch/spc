@@ -2,13 +2,16 @@ use std::io::IsTerminal;
 
 use anyhow::{Context, bail};
 use clap::{Args, Subcommand, ValueEnum};
-use comfy_table::{Attribute, Cell, ContentArrangement, Table, presets::UTF8_FULL_CONDENSED};
+use comfy_table::{
+    Attribute, Cell, Color, ContentArrangement, Table, presets::UTF8_FULL_CONDENSED,
+};
 use serde::Serialize;
 use termimad::MadSkin;
 use url::Url;
 
 use crate::actions::{self, Interaction, load_activity, load_images, load_related};
 use crate::activity::{ActivityEntry, activity_markdown};
+use crate::attention::{self, Attention};
 use crate::change::{PlanField, WorkTime};
 use crate::client::ServiceNowClient;
 use crate::creation::CreateField;
@@ -21,8 +24,9 @@ use crate::images::{
 use crate::journal::JournalKind;
 use crate::list_filter::ListOptions;
 use crate::query::{Column, Sort};
+use crate::seen::Seen;
 use crate::ticket::{
-    ListRequest, Reference, Related, Ticket, TicketKind, TicketSummary, normalize_number,
+    ListRequest, Reference, Related, Ticket, TicketKind, TicketSummary, Tracking, normalize_number,
 };
 
 #[derive(Debug, Subcommand)]
@@ -225,6 +229,44 @@ fn print_warning(text: String) {
     eprintln!("warning: {text}");
 }
 
+/// The current user's user name, looked up only when an [`Attention::Updated`] marker depends
+/// on it (the other markers need no request).
+async fn attention_user(
+    client: &ServiceNowClient,
+    kind: TicketKind,
+    seen: &Seen,
+    trackings: &[&Tracking],
+) -> Option<String> {
+    let context = attention::Context {
+        seen,
+        user_name: None,
+    };
+    let needed = trackings.iter().any(|tracking| {
+        context.attention(kind, tracking).is_none() && context.may_be_updated(tracking)
+    });
+    if !needed {
+        return None;
+    }
+    match client.current_user().await {
+        Ok(user) => user.user_name.filter(|name| !name.is_empty()),
+        Err(error) => {
+            print_warning(format!(
+                "could not load the current user; updates are not marked: {error:#}"
+            ));
+            None
+        }
+    }
+}
+
+/// A list row with what it needs from the agent (`attention` is omitted from JSON when none).
+#[derive(Serialize)]
+pub struct ListRow {
+    #[serde(flatten)]
+    pub summary: TicketSummary,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attention: Option<Attention>,
+}
+
 /// Asks through dialoguer prompts and `$EDITOR`, printing results to stdout.
 struct Terminal;
 
@@ -283,6 +325,8 @@ impl Interaction for Terminal {
 struct TicketDetail<'a> {
     #[serde(flatten)]
     ticket: &'a Ticket,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    attention: Option<Attention>,
     #[serde(skip_serializing_if = "Option::is_none")]
     related: Option<&'a Related>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -373,11 +417,17 @@ Filter query:
   priority:<1-5>              priority
   number:<prefix>             ticket number starts with
   short:<text>                short description contains
+  attention:reply|new         customer replied and awaits an answer / still new
 
 Examples:
   spc incident list -f 'assignee:me state:new,\"in progress\"'
   spc incident list -f 'group:mine -priority:4,5 vpn' --sort priority --sort-direction asc
-  spc case list --assigned-to-group --all -s printer";
+  spc case list --assigned-to-group --all -s printer
+  spc case list -f 'group:mine attention:reply'
+
+The Attention column marks tickets that need you: reply (the customer answered
+and no agent replied since), new (still in its initial state), or updated
+(changed by someone else since you last opened it with show or the TUI).";
 
 impl ListArgs {
     fn options(&self) -> ListOptions {
@@ -402,9 +452,23 @@ impl ListArgs {
         let client = client()?;
         let query = options.query(&client, kind).await?;
         let tickets = client.list(kind, &query, request).await?;
+        let seen = Seen::load_or_warn(&mut print_warning);
+        let trackings: Vec<_> = tickets.iter().map(|ticket| &ticket.tracking).collect();
+        let user_name = attention_user(&client, kind, &seen, &trackings).await;
+        let context = attention::Context {
+            seen: &seen,
+            user_name: user_name.as_deref(),
+        };
+        let rows: Vec<ListRow> = tickets
+            .into_iter()
+            .map(|summary| ListRow {
+                attention: context.attention(kind, &summary.tracking),
+                summary,
+            })
+            .collect();
         let output = match self.format {
-            OutputFormat::Json => serde_json::to_string_pretty(&tickets)?,
-            OutputFormat::Text => format_list(kind, &tickets),
+            OutputFormat::Json => serde_json::to_string_pretty(&rows)?,
+            OutputFormat::Text => format_list(kind, &rows),
         };
         println!("{output}");
         Ok(())
@@ -431,6 +495,19 @@ impl ShowArgs {
         let number = normalize_number(kind, &self.number)?;
         let client = client()?;
         let ticket = client.ticket(kind, number).await?;
+        let tracking = ticket.tracking();
+        let mut seen = Seen::load_or_warn(&mut print_warning);
+        let attention = if self.open {
+            None
+        } else {
+            let user_name = attention_user(&client, kind, &seen, &[&tracking]).await;
+            attention::Context {
+                seen: &seen,
+                user_name: user_name.as_deref(),
+            }
+            .attention(kind, &tracking)
+        };
+        seen.mark_and_save(&tracking, &mut print_warning);
         if self.open {
             let url = ticket_browser_url(client.base_url(), kind, &ticket)?;
             open::that_detached(url.as_str()).with_context(|| {
@@ -463,6 +540,7 @@ impl ShowArgs {
             OutputFormat::Json => {
                 let detail = TicketDetail {
                     ticket: &ticket,
+                    attention,
                     related: (!related.is_empty()).then_some(&related),
                     activity: activity.as_deref(),
                     next_states,
@@ -476,7 +554,7 @@ impl ShowArgs {
                     Vec::new()
                 };
                 let styled = std::io::stdout().is_terminal();
-                println!("{}", format_metadata(kind, &ticket));
+                println!("{}", format_metadata(kind, &ticket, attention));
                 if !related.is_empty() {
                     println!();
                     print!("{}", render_markdown("## Related\n", styled));
@@ -1100,8 +1178,21 @@ fn reference(reference: &Option<Reference>, missing: &str) -> String {
         .map_or_else(|| missing.to_owned(), |r| r.display_value.clone())
 }
 
-pub fn format_list(kind: TicketKind, tickets: &[TicketSummary]) -> String {
-    if tickets.is_empty() {
+/// Colors an attention keyword; comfy-table drops styling when stdout is not a terminal.
+fn attention_cell(attention: Option<Attention>) -> Cell {
+    let Some(attention) = attention else {
+        return Cell::new("");
+    };
+    let cell = Cell::new(attention.column());
+    match attention {
+        Attention::Reply => cell.fg(Color::Yellow).add_attribute(Attribute::Bold),
+        Attention::New => cell.fg(Color::Cyan),
+        Attention::Updated => cell,
+    }
+}
+
+pub fn format_list(kind: TicketKind, rows: &[ListRow]) -> String {
+    if rows.is_empty() {
         return format!("No {} found.", kind.plural());
     }
 
@@ -1111,63 +1202,80 @@ pub fn format_list(kind: TicketKind, tickets: &[TicketSummary]) -> String {
             "Number",
             "Priority",
             "State",
+            "Attention",
             "Assignment group",
             "Assigned to",
             "Short description",
         ]
         .map(header),
     );
-    for ticket in tickets {
+    for row in rows {
+        let ticket = &row.summary;
         table.add_row([
-            ticket.number.clone(),
-            ticket.priority.clone(),
-            ticket.state.clone(),
-            reference(&ticket.assignment_group, "Unassigned"),
-            reference(&ticket.assigned_to, "-"),
-            ticket.short_description.clone(),
+            Cell::new(&ticket.number),
+            Cell::new(&ticket.priority),
+            Cell::new(&ticket.state),
+            attention_cell(row.attention),
+            Cell::new(reference(&ticket.assignment_group, "Unassigned")),
+            Cell::new(reference(&ticket.assigned_to, "-")),
+            Cell::new(&ticket.short_description),
         ]);
     }
     table.to_string()
 }
 
 /// Labelled detail fields in display order (the caller is omitted for tables without one).
-fn metadata_rows(kind: TicketKind, ticket: &Ticket) -> Vec<(&'static str, String)> {
-    if kind == TicketKind::Change {
-        return change_rows(ticket);
+fn metadata_rows(
+    kind: TicketKind,
+    ticket: &Ticket,
+    attention: Option<Attention>,
+) -> Vec<(&'static str, String)> {
+    let mut rows = if kind == TicketKind::Change {
+        change_rows(ticket)
+    } else {
+        vec![
+            ("Number", ticket.number.clone()),
+            ("Short description", ticket.short_description.clone()),
+            ("State", ticket.state.clone()),
+            ("Priority", ticket.priority.clone()),
+            ("Impact", text_or(&ticket.impact, "-")),
+            ("Urgency", text_or(&ticket.urgency, "-")),
+            ("Caller", reference(&ticket.caller_id, "-")),
+            ("Affected user", reference(&ticket.u_affected_user, "-")),
+            ("Opened by", reference(&ticket.opened_by, "-")),
+            ("Company", reference(&ticket.company, "-")),
+            ("Assigned to", reference(&ticket.assigned_to, "Unassigned")),
+            (
+                "Assignment group",
+                reference(&ticket.assignment_group, "Unassigned"),
+            ),
+            (
+                "Technical service",
+                reference(&ticket.u_technical_service, "-"),
+            ),
+            ("Service offering", reference(&ticket.service_offering, "-")),
+            ("Business service", reference(&ticket.business_service, "-")),
+            ("Channel", text_or(&ticket.contact_type, "-")),
+            (
+                "Competence center",
+                reference(&ticket.u_competence_center, "-"),
+            ),
+        ]
+    };
+    if kind != TicketKind::Change {
+        if !kind.has_caller() {
+            rows.retain(|(label, _)| *label != "Caller");
+        }
+        if kind == TicketKind::IncidentTask {
+            rows.retain(|(label, _)| TASK_ROWS.contains(label));
+        }
     }
-    let mut rows = vec![
-        ("Number", ticket.number.clone()),
-        ("Short description", ticket.short_description.clone()),
-        ("State", ticket.state.clone()),
-        ("Priority", ticket.priority.clone()),
-        ("Impact", text_or(&ticket.impact, "-")),
-        ("Urgency", text_or(&ticket.urgency, "-")),
-        ("Caller", reference(&ticket.caller_id, "-")),
-        ("Affected user", reference(&ticket.u_affected_user, "-")),
-        ("Opened by", reference(&ticket.opened_by, "-")),
-        ("Company", reference(&ticket.company, "-")),
-        ("Assigned to", reference(&ticket.assigned_to, "Unassigned")),
-        (
-            "Assignment group",
-            reference(&ticket.assignment_group, "Unassigned"),
-        ),
-        (
-            "Technical service",
-            reference(&ticket.u_technical_service, "-"),
-        ),
-        ("Service offering", reference(&ticket.service_offering, "-")),
-        ("Business service", reference(&ticket.business_service, "-")),
-        ("Channel", text_or(&ticket.contact_type, "-")),
-        (
-            "Competence center",
-            reference(&ticket.u_competence_center, "-"),
-        ),
-    ];
-    if !kind.has_caller() {
-        rows.retain(|(label, _)| *label != "Caller");
-    }
-    if kind == TicketKind::IncidentTask {
-        rows.retain(|(label, _)| TASK_ROWS.contains(label));
+    if let Some(attention) = attention {
+        let after_state = rows
+            .iter()
+            .position(|(label, _)| *label == "State")
+            .map_or(0, |i| i + 1);
+        rows.insert(after_state, ("Attention", attention.label().to_owned()));
     }
     rows
 }
@@ -1285,17 +1393,22 @@ pub fn related_table(related: &Related, width: Option<u16>) -> String {
     table.to_string()
 }
 
-pub fn format_metadata(kind: TicketKind, ticket: &Ticket) -> String {
-    metadata_table(kind, ticket, None)
+pub fn format_metadata(kind: TicketKind, ticket: &Ticket, attention: Option<Attention>) -> String {
+    metadata_table(kind, ticket, attention, None)
 }
 
 /// The metadata table, wrapped to `width` columns when given.
-pub fn metadata_table(kind: TicketKind, ticket: &Ticket, width: Option<u16>) -> String {
+pub fn metadata_table(
+    kind: TicketKind,
+    ticket: &Ticket,
+    attention: Option<Attention>,
+    width: Option<u16>,
+) -> String {
     let mut table = new_table();
     if let Some(width) = width {
         table.set_width(width);
     }
-    for (label, value) in metadata_rows(kind, ticket) {
+    for (label, value) in metadata_rows(kind, ticket, attention) {
         table.add_row([header(label), Cell::new(value)]);
     }
     table.to_string()
@@ -1393,7 +1506,23 @@ mod tests {
             r#"{"number":"INC001","short_description":"Broken","state":"New","priority":"3 - Moderate","assignment_group":{"display_value":"Service Desk"},"assigned_to":{"display_value":"Ada Lovelace"}}"#,
         )
         .unwrap();
-        let output = format_list(TicketKind::Incident, &[summary]);
+        let rows = [
+            ListRow {
+                summary: summary.clone(),
+                attention: Some(Attention::Reply),
+            },
+            ListRow {
+                summary,
+                attention: None,
+            },
+        ];
+        let output = format_list(TicketKind::Incident, &rows);
+        assert!(output.contains("Reply"), "{output}");
+        let json = serde_json::to_value(&rows).unwrap();
+        assert_eq!(json[0]["attention"], "reply");
+        assert_eq!(json[0]["number"], "INC001");
+        assert!(json[1].get("attention").is_none());
+        assert!(json[1].get("sys_updated_on").is_none());
 
         assert!(output.contains("Assignment group"));
         assert!(output.contains("Assigned to"));
@@ -1412,7 +1541,7 @@ mod tests {
 
     #[test]
     fn case_metadata_and_list_omit_incident_wording() {
-        let metadata = format_metadata(TicketKind::UniBeCase, &ticket());
+        let metadata = format_metadata(TicketKind::UniBeCase, &ticket(), None);
 
         assert!(!metadata.contains("Caller"), "{metadata}");
         assert!(metadata.contains("Affected user"));
@@ -1424,7 +1553,7 @@ mod tests {
 
     #[test]
     fn metadata_table_shows_references_and_placeholders() {
-        let output = format_metadata(TicketKind::Incident, &ticket());
+        let output = format_metadata(TicketKind::Incident, &ticket(), None);
 
         assert!(output.contains("Ada Lovelace"));
         assert!(output.contains("Unassigned"));
@@ -1454,7 +1583,7 @@ mod tests {
                 "test_plan":"  ","close_notes":"Done"}"#,
         )
         .unwrap();
-        let rows = metadata_rows(TicketKind::Change, &ticket);
+        let rows = metadata_rows(TicketKind::Change, &ticket, None);
         let row = |label| {
             rows.iter()
                 .find(|(l, _)| *l == label)
@@ -1484,6 +1613,7 @@ mod tests {
             crate::activity::parse_journal("10.12.2026 15:57:13 - Tech (Work notes)\nchecked\n");
         let json = serde_json::to_value(TicketDetail {
             ticket: &ticket,
+            attention: Some(Attention::New),
             related: None,
             activity: Some(&activity),
             next_states: None,
@@ -1491,6 +1621,7 @@ mod tests {
         .unwrap();
         let without = serde_json::to_value(TicketDetail {
             ticket: &ticket,
+            attention: None,
             related: None,
             activity: None,
             next_states: None,
@@ -1498,6 +1629,8 @@ mod tests {
         .unwrap();
 
         assert!(without.get("activity").is_none());
+        assert!(without.get("attention").is_none());
+        assert!(without.get("sys_updated_by").is_none());
         assert!(without.get("related").is_none());
         assert!(without.get("incident").is_none());
         assert!(without.get("next_states").is_none());
@@ -1505,6 +1638,7 @@ mod tests {
         assert!(without.get("change").is_none());
 
         assert_eq!(json["number"], "INC001");
+        assert_eq!(json["attention"], "new");
         assert_eq!(json["caller_id"]["display_value"], "Grace Hopper");
         assert_eq!(json["activity"][0]["type"], "work_note");
         assert_eq!(json["activity"][0]["text"], "checked");

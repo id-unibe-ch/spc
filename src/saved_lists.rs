@@ -2,7 +2,7 @@ use anyhow::{Context, bail};
 use serde_json::Value;
 
 use crate::query::{Column, ListQuery, Sort};
-use crate::ticket::{ListedTicket, TicketKind, TicketSummary};
+use crate::ticket::{ListedTicket, TicketKind, TicketSummary, normalize_record};
 
 #[derive(Clone, Debug)]
 pub struct SavedList {
@@ -203,24 +203,7 @@ pub fn parse_task_rows(body: &[u8]) -> anyhow::Result<Vec<ListedTicket>> {
                 bail!("task list contains an unsupported ticket class");
             };
             let mut record = row.clone();
-            for name in ["number", "short_description", "state", "priority"] {
-                if let Some(value) = record.get_mut(name)
-                    && value.is_object()
-                {
-                    *value = value
-                        .get("display_value")
-                        .cloned()
-                        .with_context(|| format!("task list field {name} has no display value"))?;
-                }
-            }
-            for name in ["assignment_group", "assigned_to"] {
-                if let Some(value) = record.get_mut(name)
-                    && let Some(reference) = value.as_object_mut()
-                    && reference.contains_key("display_value")
-                {
-                    reference.remove("value");
-                }
-            }
+            normalize_record(&mut record);
             let summary: TicketSummary =
                 serde_json::from_value(record).context("invalid task list row")?;
             Ok(ListedTicket::from_summary(kind, summary))

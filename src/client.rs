@@ -48,7 +48,7 @@ const COOKIE_NAME: &str = "glide_user_activity";
 const TABLE_PATH: &str = "/api/now/table";
 const ATTACHMENT_PATH: &str = "/api/now/attachment";
 const MAX_DOWNLOAD_BYTES: usize = 25 * 1024 * 1024;
-const TICKET_FIELDS: &str = "sys_id,number,short_description,state,priority,impact,urgency,caller_id,u_affected_user,opened_by,company,assigned_to,assignment_group,u_description_html,description,u_technical_service,service_offering,business_service,contact_type,u_competence_center,incident,comments_and_work_notes";
+const TICKET_FIELDS: &str = "sys_id,number,short_description,state,priority,impact,urgency,caller_id,u_affected_user,opened_by,company,assigned_to,assignment_group,u_description_html,description,u_technical_service,service_offering,business_service,contact_type,u_competence_center,incident,comments_and_work_notes,u_customer_reply_pending,sys_updated_on,sys_updated_by";
 /// The Change Management API (`sn_chg_rest`): process states, transitions, and creation.
 const CHANGE_API_PATH: &str = "/api/sn_chg_rest/change";
 const CHANGE_CREATE_PATH: &str = "/api/sn_chg_rest/v1/change";
@@ -57,8 +57,7 @@ const CI_PATH: &str = "/api/now/table/cmdb_ci";
 const CI_SEARCH_LIMIT: &str = "50";
 const PORTAL_PAGE_PATH: &str = "/api/now/sp/page";
 const TICKET_PAGE_ID: &str = "ticket";
-const TICKET_LIST_FIELDS: &str =
-    "number,short_description,state,priority,assignment_group,assigned_to";
+const TICKET_LIST_FIELDS: &str = "number,short_description,state,priority,assignment_group,assigned_to,sys_id,u_customer_reply_pending,sys_updated_on,sys_updated_by";
 /// The new-record form; opening it does not create anything.
 const NEW_RECORD_ID: &str = "-1";
 /// Upper bound of users returned by the type-ahead search.
@@ -188,7 +187,7 @@ impl ServiceNowClient {
                     // ServiceNow cannot fit them into its unused pagination `Link` header.
                     ("sysparm_suppress_pagination_header", "true".to_owned()),
                     ("sysparm_fields", TICKET_LIST_FIELDS.to_owned()),
-                    ("sysparm_display_value", "true".to_owned()),
+                    ("sysparm_display_value", "all".to_owned()),
                 ],
             )
             .await?;
@@ -256,7 +255,7 @@ impl ServiceNowClient {
                         ("sysparm_fields", TICKET_LIST_FIELDS.to_owned()),
                         ("sysparm_limit", request.limit.to_string()),
                         ("sysparm_offset", "0".to_owned()),
-                        ("sysparm_display_value", "true".to_owned()),
+                        ("sysparm_display_value", "all".to_owned()),
                     ],
                 )
                 .await?;
@@ -264,6 +263,60 @@ impl ServiceNowClient {
         }
         tickets.sort_by(|left, right| right.number.cmp(&left.number));
         tickets.dedup_by(|left, right| left.number == right.number);
+        tickets.truncate(request.limit as usize);
+        Ok(tickets)
+    }
+
+    /// Active tickets of `kind` with an unanswered customer reply, assigned to the user or to one
+    /// of their groups, most recently updated first.
+    pub async fn reply_pending(
+        &self,
+        kind: TicketKind,
+        group_ids: &[String],
+        user_sys_id: &str,
+        limit: u32,
+    ) -> anyhow::Result<Vec<TicketSummary>> {
+        if !is_valid_sys_id(user_sys_id) || group_ids.iter().any(|id| !is_valid_sys_id(id)) {
+            bail!("reply query contains an invalid sys_id");
+        }
+        let request = ListRequest::new(limit, 0)?;
+        let mut chunks: Vec<&[String]> = group_ids.chunks(GROUP_ID_CHUNK).collect();
+        if chunks.is_empty() {
+            chunks.push(&[]);
+        }
+        let mut tickets = Vec::new();
+        for (index, chunk) in chunks.into_iter().enumerate() {
+            let mut assignee = Vec::new();
+            if index == 0 {
+                assignee.push(format!("assigned_to={user_sys_id}"));
+            }
+            if !chunk.is_empty() {
+                assignee.push(format!("assignment_groupIN{}", chunk.join(",")));
+            }
+            let body = self
+                .get(
+                    &table_path(kind),
+                    &[
+                        (
+                            "sysparm_query",
+                            format!(
+                                "active=true^u_customer_reply_pending=true^{}^ORDERBYDESCsys_updated_on",
+                                assignee.join("^OR")
+                            ),
+                        ),
+                        ("sysparm_fields", TICKET_LIST_FIELDS.to_owned()),
+                        ("sysparm_limit", request.limit.to_string()),
+                        ("sysparm_offset", "0".to_owned()),
+                        ("sysparm_suppress_pagination_header", "true".to_owned()),
+                        ("sysparm_display_value", "all".to_owned()),
+                    ],
+                )
+                .await?;
+            tickets.extend(parse_list_response(&body, kind)?);
+        }
+        let mut numbers = BTreeSet::new();
+        tickets.retain(|ticket| numbers.insert(ticket.number.clone()));
+        tickets.sort_by(|left, right| right.tracking.updated_on.cmp(&left.tracking.updated_on));
         tickets.truncate(request.limit as usize);
         Ok(tickets)
     }
@@ -342,10 +395,7 @@ impl ServiceNowClient {
                             TICKET_LIST_FIELDS.into()
                         },
                     ),
-                    (
-                        "sysparm_display_value",
-                        if mixed { "all" } else { "true" }.into(),
-                    ),
+                    ("sysparm_display_value", "all".into()),
                 ],
             )
             .await?;
@@ -378,7 +428,7 @@ impl ServiceNowClient {
                     ("sysparm_query", format!("number={number}")),
                     ("sysparm_limit", "2".to_owned()),
                     ("sysparm_fields", fields),
-                    ("sysparm_display_value", "true".to_owned()),
+                    ("sysparm_display_value", "all".to_owned()),
                 ],
             )
             .await?;
@@ -1059,7 +1109,7 @@ impl ServiceNowClient {
                     ),
                     ("sysparm_fields", TICKET_LIST_FIELDS.to_owned()),
                     ("sysparm_limit", RELATED_LIMIT.to_owned()),
-                    ("sysparm_display_value", "true".to_owned()),
+                    ("sysparm_display_value", "all".to_owned()),
                 ],
             )
             .await?;
@@ -1076,7 +1126,7 @@ impl ServiceNowClient {
                     ("sysparm_query", format!("sys_id={sys_id}")),
                     ("sysparm_fields", TICKET_LIST_FIELDS.to_owned()),
                     ("sysparm_limit", "1".to_owned()),
-                    ("sysparm_display_value", "true".to_owned()),
+                    ("sysparm_display_value", "all".to_owned()),
                 ],
             )
             .await?;
@@ -1519,11 +1569,11 @@ mod tests {
                 Matcher::UrlEncoded("sysparm_offset".into(), "10".into()),
                 Matcher::UrlEncoded(
                     "sysparm_fields".into(),
-                    "number,short_description,state,priority,assignment_group,assigned_to".into(),
+                    "number,short_description,state,priority,assignment_group,assigned_to,sys_id,u_customer_reply_pending,sys_updated_on,sys_updated_by".into(),
                 ),
-                Matcher::UrlEncoded("sysparm_display_value".into(), "true".into()),
+                Matcher::UrlEncoded("sysparm_display_value".into(), "all".into()),
             ]))
-            .with_body(r#"{"result":[{"number":"INC002","short_description":"Second","state":"New","priority":"2 - High","assignment_group":""}]}"#)
+            .with_body(r#"{"result":[{"number":{"display_value":"INC002","value":"INC002"},"short_description":{"display_value":"Second","value":"Second"},"state":{"display_value":"New","value":"1"},"priority":{"display_value":"2 - High","value":"2"},"assignment_group":{"display_value":"","value":""},"assigned_to":{"display_value":"Jane Doe","value":"0123456789abcdef0123456789abcdef","link":"https://x/api/now/table/sys_user/0123456789abcdef0123456789abcdef"},"sys_id":{"display_value":"abc","value":"abc"},"u_customer_reply_pending":{"display_value":"true","value":"true"},"sys_updated_on":{"display_value":"01.02.2026 09:00:00","value":"2026-02-01 08:00:00"},"sys_updated_by":{"display_value":"jane","value":"jane"}}]}"#)
             .create_async()
             .await;
 
@@ -1536,7 +1586,19 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(incidents[0].number, "INC002");
+        let incident = &incidents[0];
+        assert_eq!(incident.number, "INC002");
+        assert_eq!(incident.state, "New");
+        assert_eq!(
+            incident.assigned_to.as_ref().unwrap().display_value,
+            "Jane Doe"
+        );
+        assert!(incident.assignment_group.is_none());
+        assert_eq!(incident.tracking.state_value, "1");
+        assert!(incident.tracking.reply_pending);
+        assert_eq!(incident.tracking.sys_id, "abc");
+        assert_eq!(incident.tracking.updated_on, "2026-02-01 08:00:00");
+        assert_eq!(incident.tracking.updated_by, "jane");
         mock.assert_async().await;
     }
 
@@ -1596,7 +1658,7 @@ mod tests {
             .match_query(Matcher::AllOf(vec![
                 Matcher::UrlEncoded("sysparm_query".into(), "number=INC001".into()),
                 Matcher::UrlEncoded("sysparm_limit".into(), "2".into()),
-                Matcher::UrlEncoded("sysparm_display_value".into(), "true".into()),
+                Matcher::UrlEncoded("sysparm_display_value".into(), "all".into()),
                 Matcher::Regex("u_description_html".into()),
             ]))
             .with_body(r#"{"result":[{"number":"INC001","short_description":"Broken","state":"New","priority":"1 - Critical","u_description_html":"<p>Hi</p>"}]}"#)

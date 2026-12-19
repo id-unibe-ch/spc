@@ -22,6 +22,7 @@ use super::picker::{Item, Picker, PickerOutcome, TextInput};
 use crate::actions::{self, CreateInput, load_activity, load_images, load_related};
 use crate::activity::ActivityEntry;
 use crate::assignment::Choice;
+use crate::attention::{self, Attention};
 use crate::change::WorkTime;
 use crate::client::{CurrentUser, ServiceNowClient};
 use crate::creation::{CreateField, CreateForm, CreatedTicket};
@@ -31,6 +32,7 @@ use crate::journal::JournalKind;
 use crate::query::{Column, ListQuery, Sort};
 use crate::resolution::{FieldChoice, fallback_states};
 use crate::saved_lists::{SavedList, Source, SourceKind};
+use crate::seen::Seen;
 use crate::ticket::{ListRequest, ListedTicket, Related, Ticket, TicketKind, TicketSummary};
 
 pub const KINDS: [TicketKind; 4] = TicketKind::ALL;
@@ -181,6 +183,8 @@ pub struct Detail {
     /// The possible next states of a change.
     pub next_states: Option<Vec<String>>,
     pub warnings: Vec<String>,
+    /// Computed before the ticket is marked seen, so the pane still says why it was flagged.
+    pub attention: Option<Attention>,
 }
 
 pub struct DetailView {
@@ -273,6 +277,8 @@ pub struct App {
     pub sources: Vec<Source>,
     pub lists: Vec<TicketList>,
     user_name: Option<String>,
+    /// Which ticket versions the user has opened, for the "updated" marker.
+    seen: Seen,
     pub detail: Option<DetailView>,
     detail_generation: u64,
     pub modal: Option<Modal>,
@@ -306,6 +312,13 @@ impl App {
             .as_deref()
             .filter(|id| images::is_valid_sys_id(id))
             .map(|id| Item::new(id, format!("Me ({})", user.name())));
+        let mut seen_warning = None;
+        // Tests must not read or write the user's real store.
+        let seen = if cfg!(test) {
+            Seen::disabled()
+        } else {
+            Seen::load_or_warn(&mut |warning| seen_warning = Some(warning))
+        };
         Self {
             client,
             tx,
@@ -316,10 +329,11 @@ impl App {
             sources: KINDS.into_iter().map(Source::default).collect(),
             lists: KINDS.iter().map(|_| TicketList::new(None)).collect(),
             user_name: user.user_name.clone(),
+            seen,
             detail: None,
             detail_generation: 0,
             modal: None,
-            status: None,
+            status: seen_warning.map(Note::Warning),
             action: None,
             states: Default::default(),
             groups: None,
@@ -527,6 +541,32 @@ impl App {
         self.schedule_detail();
     }
 
+    /// What the row needs from the agent (see [`Attention`]).
+    pub fn attention(&self, kind: TicketKind, summary: &TicketSummary) -> Option<Attention> {
+        attention::Context {
+            seen: &self.seen,
+            user_name: self.user_name.as_deref(),
+        }
+        .attention(kind, &summary.tracking)
+    }
+
+    /// Selects the next loaded row (wrapping around) that needs attention.
+    fn next_attention(&mut self) {
+        let list = self.list();
+        let count = list.rows.len();
+        let current = list.table.selected().unwrap_or(count.saturating_sub(1));
+        let next = (1..=count)
+            .map(|offset| (current + offset) % count)
+            .find(|&index| {
+                let row = &list.rows[index];
+                self.attention(row.kind, &row.summary).is_some()
+            });
+        match next {
+            Some(index) => self.select_row(index),
+            None => self.info("no loaded ticket needs attention"),
+        }
+    }
+
     fn move_rows(&mut self, delta: isize) {
         let current = self.list().table.selected().unwrap_or(0);
         self.select_row(current.saturating_add_signed(delta));
@@ -628,12 +668,24 @@ impl App {
         view.loading = false;
         view.cache = None;
         match result {
-            Ok(content) => {
+            Ok(mut content) => {
                 if let Some(warning) = content.warnings.last() {
                     self.status = Some(Note::Warning(warning.clone()));
                 }
+                let tracking = content.ticket.tracking();
+                content.attention = attention::Context {
+                    seen: &self.seen,
+                    user_name: self.user_name.as_deref(),
+                }
+                .attention(content.kind, &tracking);
                 view.error = None;
                 view.content = Some(content);
+                let mut warning = None;
+                self.seen
+                    .mark_and_save(&tracking, &mut |text| warning = Some(text));
+                if let Some(warning) = warning {
+                    self.warn(warning);
+                }
             }
             Err(error) => view.error = Some(format!("{error:#}")),
         }
@@ -1597,6 +1649,7 @@ impl App {
                 let current = self.list().query.search.clone().unwrap_or_default();
                 self.modal = Some(Modal::Search(TextInput::new(&current)));
             }
+            KeyCode::Char('u') => self.next_attention(),
             KeyCode::Char('i') => self.open_viewer(),
             KeyCode::Char('o') => self.choose_image_to_open(),
             KeyCode::Char('w') => self.start_action(Action::WorkNote),
@@ -1951,6 +2004,7 @@ async fn fetch_detail(
         related,
         next_states,
         warnings: activity_warnings,
+        attention: None,
     })
 }
 
@@ -2170,6 +2224,7 @@ mod tests {
                     priority: String::new(),
                     assignment_group: None,
                     assigned_to: None,
+                    tracking: Default::default(),
                 },
             )]),
         );
@@ -2207,6 +2262,7 @@ mod tests {
                 priority: String::new(),
                 assignment_group: None,
                 assigned_to: None,
+                tracking: Default::default(),
             },
         ));
         app.lists[KINDS.len()].table.select(Some(0));

@@ -1,6 +1,7 @@
 mod actions;
 mod activity;
 mod assignment;
+mod attention;
 mod categorization;
 mod change;
 mod cli;
@@ -16,6 +17,7 @@ mod list_filter;
 mod query;
 mod resolution;
 mod saved_lists;
+mod seen;
 mod ticket;
 mod ui;
 
