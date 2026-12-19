@@ -129,7 +129,7 @@ pub async fn load_related(
                 return related;
             }
             let (tasks, cases, changes) = tokio::join!(
-                client.linked_to_incident(TicketKind::IncidentTask, &ticket.sys_id),
+                client.tasks_of(TicketKind::IncidentTask, &ticket.sys_id),
                 client.linked_to_incident(TicketKind::UniBeCase, &ticket.sys_id),
                 client.linked_to_incident(TicketKind::Change, &ticket.sys_id),
             );
@@ -160,14 +160,23 @@ pub async fn load_related(
             related.incident =
                 load_reference(client, TicketKind::Incident, incident, &mut *warn).await;
             if valid {
-                match client
-                    .linked_to_change(TicketKind::UniBeCase, &ticket.sys_id)
-                    .await
-                {
+                let (cases, tasks) = tokio::join!(
+                    client.linked_to_change(TicketKind::UniBeCase, &ticket.sys_id),
+                    client.tasks_of(TicketKind::ChangeTask, &ticket.sys_id),
+                );
+                match cases {
                     Ok(cases) => related.cases = cases,
                     Err(error) => warn(format!("could not load linked UniBe cases: {error:#}")),
                 }
+                match tasks {
+                    Ok(tasks) => related.change_tasks = tasks,
+                    Err(error) => warn(format!("could not load change tasks: {error:#}")),
+                }
             }
+        }
+        TicketKind::ChangeTask => {
+            let change = ticket.change_request.as_ref();
+            related.change = load_reference(client, TicketKind::Change, change, &mut *warn).await;
         }
         TicketKind::UniBeCase | TicketKind::IncidentTask => {
             let incident = ticket.incident.as_ref();
@@ -1109,10 +1118,12 @@ pub async fn create(
     input: CreateInput,
     ui: &mut impl Interaction,
 ) -> anyhow::Result<Option<CreatedTicket>> {
-    if !kind.supports_create() {
+    if let Some((parent, _)) = kind.parent() {
         bail!(
-            "{} are created from their incident (`spc incident create-task`)",
-            kind.plural()
+            "{} are created from their {} (`spc {} create-task`)",
+            kind.plural(),
+            parent.noun(),
+            parent.command()
         );
     }
     match prepare_create(client, kind, input, ui).await? {
@@ -1121,27 +1132,30 @@ pub async fn create(
     }
 }
 
-/// Creates a task of the incident `incident_number`.
+/// Creates a task of the `parent` record `parent_number` (an incident or change).
 pub async fn create_task(
     client: &ServiceNowClient,
-    incident_number: &str,
+    parent: TicketKind,
+    parent_number: &str,
     input: CreateInput,
     ui: &mut impl Interaction,
 ) -> anyhow::Result<Option<CreatedTicket>> {
-    let number = normalize_number(TicketKind::Incident, incident_number)?;
-    let incident = client.ticket(TicketKind::Incident, number).await?;
-    let field = TicketKind::IncidentTask
-        .incident_field()
-        .context("incident tasks have no incident field")?;
-    let Some(mut request) = prepare_create(client, TicketKind::IncidentTask, input, ui).await?
-    else {
+    let task_kind = parent
+        .task_kind()
+        .with_context(|| format!("{} have no tasks", parent.plural()))?;
+    let (_, field) = task_kind
+        .parent()
+        .with_context(|| format!("{} have no parent record", task_kind.plural()))?;
+    let number = normalize_number(parent, parent_number)?;
+    let record = client.ticket(parent, number).await?;
+    let Some(mut request) = prepare_create(client, task_kind, input, ui).await? else {
         return Ok(None);
     };
     request.link(
         field,
-        "Incident",
-        &incident.sys_id,
-        &ticket_title(&incident),
+        &capitalize(parent.noun()),
+        &record.sys_id,
+        &ticket_title(&record),
     )?;
     submit_create(client, &request, ui).await
 }
@@ -1343,7 +1357,9 @@ pub async fn field_options(
 ) -> anyhow::Result<Vec<FieldChoice>> {
     let label = form.label(field).to_lowercase();
     let choices = match field {
-        CreateField::Channel | CreateField::ChangeType => return Ok(form.choices(field)),
+        CreateField::Channel | CreateField::ChangeType | CreateField::ChangeTaskType => {
+            return Ok(form.choices(field));
+        }
         CreateField::CompetenceCenter => client.competence_centers().await,
         CreateField::Service => {
             let center = draft.get(CreateField::CompetenceCenter);
@@ -2307,10 +2323,16 @@ mod tests {
             confirms: [true].into(),
             ..Scripted::default()
         };
-        let created = create_task(&client(&server), "INC001", input, &mut ui)
-            .await
-            .unwrap()
-            .unwrap();
+        let created = create_task(
+            &client(&server),
+            TicketKind::Incident,
+            "INC001",
+            input,
+            &mut ui,
+        )
+        .await
+        .unwrap()
+        .unwrap();
         assert_eq!(created.number, "TASK0000042");
         let preview = &ui.shown[0];
         for expected in [
@@ -2328,17 +2350,129 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn create_change_task_links_the_change_and_sends_the_type() {
+        use crate::creation::tests::id;
+        let mut server = Server::new_async().await;
+        let _change = server
+            .mock("GET", "/api/now/table/change_request")
+            .match_query(Matcher::Any)
+            .with_body(format!(
+                r#"{{"result":[{{"sys_id":"{}","number":"CHG001","short_description":"Upgrade"}}]}}"#,
+                id(8)
+            ))
+            .create_async()
+            .await;
+        let _form = server
+            .mock("GET", "/api/now/sp/page")
+            .match_query(Matcher::AllOf(vec![
+                Matcher::UrlEncoded("table".into(), "change_task".into()),
+                Matcher::UrlEncoded("sys_id".into(), "-1".into()),
+            ]))
+            .with_body(
+                r#"{"result":{"form":{"table":"change_task","_fields":{
+                "short_description":{"label":"Short description","mandatory":false,"value":""},
+                "change_task_type":{"label":"Change task type","mandatory":false,"value":"planning",
+                    "choices":[{"label":"Planning","value":"planning"},
+                    {"label":"Implementation","value":"implementation"}]},
+                "assignment_group":{"label":"Assignment group","mandatory":true,"value":"",
+                    "ed":{"qualifier":"active=true"}}}}}}"#,
+            )
+            .create_async()
+            .await;
+        let _groups = server
+            .mock("GET", "/api/now/table/sys_user_group")
+            .match_query(Matcher::Any)
+            .with_body(format!(
+                r#"{{"result":[{{"sys_id":"{}","name":"Network"}}]}}"#,
+                id(6)
+            ))
+            .create_async()
+            .await;
+        let post = server
+            .mock("POST", "/api/now/table/change_task")
+            .match_query(Matcher::Any)
+            .match_body(Matcher::Json(serde_json::json!({
+                "short_description": "Swap switch",
+                "description": "Rack 3",
+                "change_task_type": "implementation",
+                "assignment_group": id(6),
+                "change_request": id(8),
+            })))
+            .with_body(format!(
+                r#"{{"result":{{"sys_id":"{}","number":"CTASK0000042"}}}}"#,
+                id(9)
+            ))
+            .expect(1)
+            .create_async()
+            .await;
+        let input = CreateInput {
+            short_description: Some("Swap switch".into()),
+            description: Some("Rack 3".into()),
+            values: [
+                (CreateField::ChangeTaskType, "Implementation".to_owned()),
+                (CreateField::AssignmentGroup, "Network".to_owned()),
+            ]
+            .into_iter()
+            .collect(),
+            ..CreateInput::default()
+        };
+        let mut ui = Scripted {
+            confirms: [true].into(),
+            ..Scripted::default()
+        };
+        let created = create_task(
+            &client(&server),
+            TicketKind::Change,
+            "CHG001",
+            input,
+            &mut ui,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(created.number, "CTASK0000042");
+        let preview = &ui.shown[0];
+        for expected in [
+            "Change: CHG001",
+            "Change task type: Implementation",
+            "Assignment group: Network",
+            "Create this change task?",
+        ] {
+            assert!(
+                preview.contains(expected),
+                "{expected} missing in\n{preview}"
+            );
+        }
+        post.assert_async().await;
+    }
+
+    #[tokio::test]
     async fn tasks_require_a_description_and_cannot_be_created_standalone() {
         let server = Server::new_async().await;
-        let error = create(
+        for (kind, hint) in [
+            (TicketKind::IncidentTask, "spc incident create-task"),
+            (TicketKind::ChangeTask, "spc change create-task"),
+        ] {
+            let error = create(
+                &client(&server),
+                kind,
+                CreateInput::default(),
+                &mut Scripted::default(),
+            )
+            .await
+            .unwrap_err();
+            assert!(error.to_string().contains(hint), "{error}");
+        }
+        let error = create_task(
             &client(&server),
-            TicketKind::IncidentTask,
+            TicketKind::UniBeCase,
+            "UniBe001",
             CreateInput::default(),
             &mut Scripted::default(),
         )
         .await
         .unwrap_err();
-        assert!(error.to_string().contains("spc incident create-task"));
+        assert!(error.to_string().contains("have no tasks"), "{error}");
     }
 
     const MINIMAL_INCIDENT_FORM: &str = r#"{"result":{"form":{"table":"incident","_fields":{
@@ -2650,6 +2784,15 @@ mod tests {
             .with_body(r#"{"result":[{"number":"UniBe003"}]}"#)
             .create_async()
             .await;
+        let change_tasks = server
+            .mock("GET", "/api/now/table/change_task")
+            .match_query(Matcher::UrlEncoded(
+                "sysparm_query".into(),
+                format!("change_request={}^ORDERBYnumber", id(8)),
+            ))
+            .with_body(r#"{"result":[{"number":"CTASK001"}]}"#)
+            .create_async()
+            .await;
         let change: Ticket = serde_json::from_str(&format!(
             r#"{{"sys_id":"{}","number":"CHG001","u_incident_chg":{{"display_value":"INC001",
             "link":"https://x/api/now/table/incident/{}"}}}}"#,
@@ -2662,9 +2805,44 @@ mod tests {
         })
         .await;
         let numbers: Vec<_> = related.rows().iter().map(|(_, row)| &row.number).collect();
-        assert_eq!(numbers, ["INC001", "UniBe003"]);
+        assert_eq!(numbers, ["INC001", "UniBe003", "CTASK001"]);
         assert_eq!(warnings.len(), 1);
-        for mock in [tasks, cases, changes, change_cases, parent] {
+
+        let parent_change = server
+            .mock("GET", "/api/now/table/change_request")
+            .match_query(Matcher::UrlEncoded(
+                "sysparm_query".into(),
+                format!("sys_id={}", id(8)),
+            ))
+            .with_body(r#"{"result":[{"number":"CHG001","state":"Implement"}]}"#)
+            .create_async()
+            .await;
+        let change_task: Ticket = serde_json::from_str(&format!(
+            r#"{{"number":"CTASK001","change_request":{{"display_value":"CHG001",
+            "link":"https://x/api/now/table/change_request/{}"}}}}"#,
+            id(8)
+        ))
+        .unwrap();
+        let related = load_related(&client, TicketKind::ChangeTask, &change_task, &mut |w| {
+            warnings.push(w)
+        })
+        .await;
+        let rows = related.rows();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            (rows[0].0, rows[0].1.number.as_str()),
+            (TicketKind::Change, "CHG001")
+        );
+        assert_eq!(warnings.len(), 1);
+        for mock in [
+            tasks,
+            cases,
+            changes,
+            change_cases,
+            change_tasks,
+            parent,
+            parent_change,
+        ] {
             mock.assert_async().await;
         }
     }

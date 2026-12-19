@@ -47,7 +47,7 @@ const KEY_HELP: &[(&str, &str)] = &[
     ("a", "change the assignee"),
     ("A", "assign to me"),
     ("n", "create a ticket"),
-    ("T", "create a task for the incident"),
+    ("T", "create a task for the incident or change"),
     ("I", "create an incident from the case"),
     ("C", "create a change from the incident or case"),
     ("t", "move a change to its next state"),

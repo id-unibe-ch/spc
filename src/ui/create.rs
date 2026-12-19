@@ -133,7 +133,9 @@ impl CreateDialog {
         self.kind = match self.kind {
             TicketKind::Incident => TicketKind::UniBeCase,
             TicketKind::UniBeCase => TicketKind::Change,
-            TicketKind::Change | TicketKind::IncidentTask => TicketKind::Incident,
+            TicketKind::Change | TicketKind::IncidentTask | TicketKind::ChangeTask => {
+                TicketKind::Incident
+            }
         };
         self.form = None;
         self.error = None;

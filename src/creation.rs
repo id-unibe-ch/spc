@@ -34,13 +34,15 @@ pub enum CreateField {
     AssignedTo,
     /// Normal, emergency, or standard change.
     ChangeType,
+    /// Planning, implementation, testing, or review change task.
+    ChangeTaskType,
     ConfigurationItem,
     PlannedStart,
     PlannedEnd,
 }
 
 impl CreateField {
-    pub const ALL: [CreateField; 13] = [
+    pub const ALL: [CreateField; 14] = [
         Self::AffectedUser,
         Self::Channel,
         Self::ShortDescription,
@@ -51,6 +53,7 @@ impl CreateField {
         Self::AssignmentGroup,
         Self::AssignedTo,
         Self::ChangeType,
+        Self::ChangeTaskType,
         Self::ConfigurationItem,
         Self::PlannedStart,
         Self::PlannedEnd,
@@ -69,6 +72,7 @@ impl CreateField {
             Self::AssignmentGroup => "assignment_group",
             Self::AssignedTo => "assigned_to",
             Self::ChangeType => "type",
+            Self::ChangeTaskType => "change_task_type",
             Self::ConfigurationItem => "cmdb_ci",
             Self::PlannedStart => "start_date",
             Self::PlannedEnd => "end_date",
@@ -86,7 +90,7 @@ impl CreateField {
             Self::Offering => "Service offering",
             Self::AssignmentGroup => "Assignment group",
             Self::AssignedTo => "Assigned to",
-            Self::ChangeType => "Type",
+            Self::ChangeType | Self::ChangeTaskType => "Type",
             Self::ConfigurationItem => "Configuration item",
             Self::PlannedStart => "Planned start date",
             Self::PlannedEnd => "Planned end date",
@@ -474,7 +478,7 @@ fn validate_value(
                 bail!("{label} is not a valid date and time");
             }
         }
-        CreateField::Channel | CreateField::ChangeType => {
+        CreateField::Channel | CreateField::ChangeType | CreateField::ChangeTaskType => {
             let choices = form.choices(field);
             if value.value.chars().any(char::is_control)
                 || (!choices.is_empty() && !choices.iter().any(|c| c.value == value.value))

@@ -87,7 +87,7 @@ normal browser and copy the session into `spc`:
 the portal before saving them.
 
 `spc info` checks the saved login. `spc status` shows your 20 newest active
-incidents, UniBe cases, incident tasks, and changes assigned directly to you, plus 20 per
+incidents, UniBe cases, incident tasks, changes, and change tasks assigned directly to you, plus 20 per
 type assigned to your groups (without repeating your own tickets). A **Needs
 Attention** section on top collects the tickets that need you (see
 [See what needs you](#see-what-needs-you)), including every incident and case of
@@ -123,7 +123,7 @@ Theme colors accept terminal color names or `#RRGGBB`. Available roles are
 `selection_foreground`, and `selection_background`. Invalid settings produce a
 warning and leave the built-in theme in use.
 
-The source pane separates **Built-in** views from ServiceNow **My lists**. A saved task list shows incidents, UniBe cases, and incident tasks together, with a type beside each ticket; other task types are excluded. Press `f` to filter a mixed list by ticket type (All, Incidents, UniBe cases, or Incident tasks). State filtering is available after choosing one type. Other-table lists are shown but unavailable. Filters, search, and sort refine a saved list without changing it in ServiceNow. Saved grouping appears as a flat list with a notice; OR/NQ conditions show an error rather than unrestricted results.
+The source pane separates **Built-in** views from ServiceNow **My lists**. A saved task list shows incidents, UniBe cases, incident tasks, changes, and change tasks together, with a type beside each ticket; other task types are excluded. Press `f` to filter a mixed list by ticket type (All, Incidents, UniBe cases, Incident tasks, Changes, or Change tasks). State filtering is available after choosing one type. Other-table lists are shown but unavailable. Filters, search, and sort refine a saved list without changing it in ServiceNow. Saved grouping appears as a flat list with a notice; OR/NQ conditions show an error rather than unrestricted results.
 
 ### Use quick commands
 
@@ -137,6 +137,7 @@ spc task list --assigned-to-group
 spc task show TASK0012345
 spc change list
 spc change show CHG0012345 --timeline
+spc change-task show CTASK0012345
 ```
 
 Add `--open` to `show` to open the ticket in your system browser without
@@ -144,8 +145,8 @@ printing its details.
 
 `show` lists related records: an incident shows its incident tasks and the
 UniBe case and changes linked to it; a case shows its incident and change; a
-task shows its incident; a change shows its incident and case. The web portal
-does not show these links.
+task shows its incident; a change shows its incident, case, and change tasks; a
+change task shows its change. The web portal does not show these links.
 
 ### See what needs you
 
@@ -224,6 +225,12 @@ offers `list`, `show`, `work-note`, `assignment-group`, `assigned-to`, and
 `resolve`; resolving a task asks for a closing state (Closed Complete,
 Incomplete, or Skipped) and close notes.
 
+Change tasks (`CTASK…`) do the same for a change: `spc change-task` offers the
+same actions. Resolving a change task sets it to Closed with a close code
+(Successful, Successful with issues, or Unsuccessful) and close notes; canceled
+tasks cannot be closed. `show` adds the task type, planned start and end, hold
+reason, close code, and close notes.
+
 ### Work on changes
 
 Change requests (`CHG…`) follow a process (New → Assess → Authorize →
@@ -240,6 +247,7 @@ spc change plan CHG0012345 implementation   # edit a plan in your editor
 spc change schedule CHG0012345 --start "2026-12-24 08:00" --end "2026-12-24 09:00"
 spc incident create-change INC0012345
 spc case create-change UniBe0003963
+spc change create-task CHG0012345 --type implementation --group "Network"
 ```
 
 `show` lists the change details, its plans, and the states it can move to
@@ -253,7 +261,8 @@ change per case).
 
 In `spc ui`, press `t` to transition a change, `S`/`F` to record the actual
 start/finish, `p` to edit a plan, `d` to set the schedule, and `C` on an
-incident or case to create a change for it.
+incident or case to create a change for it, or `T` on a change to create a
+change task.
 
 ### Create a ticket
 
@@ -269,12 +278,14 @@ spc case create-incident UniBe0003963
 
 `create-task` asks for a short description, description, assignment group, and
 optionally an assignee of that group, then creates the task under the incident.
+`spc change create-task` works the same for changes and also asks for the task
+type (planning, implementation, testing, or review; `--type`).
 `create-incident` runs the normal incident creation with every prompt
 prefilled from the case, then links the case to the new incident (one incident
 per case). If linking fails, `spc` warns and names both records so you can link
 them in ServiceNow.
 
-`create` asks for everything the new-record form needs: affected user, channel (how the user contacted the service desk), short description, description (write Markdown in your editor; it is saved as HTML for incidents and cases), competence center, business service (only those of the competence center's domain; all if no competence center is chosen), service offering (of that service), and assignment group. Any value given as an option skips its prompt; the record is always previewed before it is created. In `spc ui`, press `n` to fill in the same fields in a form; submitting shows the preview, and only `y` creates the ticket. Press `T` on an incident to create a task, or `I` on a case to create its incident.
+`create` asks for everything the new-record form needs: affected user, channel (how the user contacted the service desk), short description, description (write Markdown in your editor; it is saved as HTML for incidents and cases), competence center, business service (only those of the competence center's domain; all if no competence center is chosen), service offering (of that service), and assignment group. Any value given as an option skips its prompt; the record is always previewed before it is created. In `spc ui`, press `n` to fill in the same fields in a form; submitting shows the preview, and only `y` creates the ticket. Press `T` on an incident or change to create a task, or `I` on a case to create its incident.
 
 To see all options for any command, add `--help`:
 
@@ -284,6 +295,7 @@ spc incident --help
 spc case --help
 spc task --help
 spc change --help
+spc change-task --help
 ```
 
 ## Made with AI

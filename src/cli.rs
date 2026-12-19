@@ -8,6 +8,7 @@ use crate::commands::{
     ticket::{CaseCommand, ChangeCommand, IncidentCommand, TaskCommand},
     ui::UiCommand,
 };
+use crate::ticket::TicketKind;
 
 #[derive(Debug, Parser)]
 #[command(version, about = "Service portal CLI")]
@@ -34,6 +35,8 @@ pub enum Command {
     Task(TaskCommand),
     /// Manage change requests (CHG…)
     Change(ChangeCommand),
+    /// Manage change tasks (CTASK…)
+    ChangeTask(TaskCommand),
     /// Browse and work on tickets in a terminal UI
     Ui(UiCommand),
 }
@@ -47,8 +50,9 @@ impl Command {
             Command::Status(cmd) => cmd.run().await,
             Command::Incident(cmd) => cmd.run().await,
             Command::Case(cmd) => cmd.run().await,
-            Command::Task(cmd) => cmd.run().await,
+            Command::Task(cmd) => cmd.run(TicketKind::IncidentTask).await,
             Command::Change(cmd) => cmd.run().await,
+            Command::ChangeTask(cmd) => cmd.run(TicketKind::ChangeTask).await,
             Command::Ui(cmd) => cmd.run().await,
         }
     }
@@ -136,6 +140,27 @@ mod tests {
             ],
             &["spc", "case", "create-incident", "UniBe001", "-s", "x"],
             &["spc", "incident", "create"],
+            &["spc", "change-task", "list", "--assigned-to-group"],
+            &["spc", "change-task", "show", "CTASK001", "--format", "json"],
+            &[
+                "spc",
+                "change-task",
+                "resolve",
+                "CTASK001",
+                "--code",
+                "successful",
+            ],
+            &["spc", "change-task", "assigned-to", "CTASK001", "--me"],
+            &[
+                "spc",
+                "change",
+                "create-task",
+                "CHG001",
+                "--type",
+                "implementation",
+                "--group",
+                "Network",
+            ],
         ] {
             assert!(Cli::try_parse_from(args).is_ok(), "{args:?}");
         }
@@ -147,6 +172,18 @@ mod tests {
             &["spc", "case", "create-task", "UniBe001"],
             &["spc", "incident", "create-incident", "INC001"],
             &["spc", "incident", "create-task"],
+            &[
+                "spc",
+                "incident",
+                "create-task",
+                "INC001",
+                "--type",
+                "planning",
+            ],
+            &["spc", "change-task", "reply", "CTASK001"],
+            &["spc", "change-task", "create"],
+            &["spc", "change-task", "transition", "CTASK001"],
+            &["spc", "change-task", "create-task", "CTASK001"],
         ] {
             assert!(Cli::try_parse_from(args).is_err(), "{args:?}");
         }

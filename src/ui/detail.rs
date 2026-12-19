@@ -40,7 +40,7 @@ pub fn render(content: &Detail, width: u16, graphics: bool) -> Text<'static> {
     }
 
     let mut markdown = description_section(&content.ticket, &content.images);
-    if content.kind.supports_change_process() {
+    if content.kind.shows_close_sections() {
         markdown.push_str(&change_sections(&content.ticket));
         if let Some(states) = &content.next_states {
             markdown.push_str(&next_states_section(states));
