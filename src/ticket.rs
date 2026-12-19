@@ -262,6 +262,37 @@ impl Reference {
     }
 }
 
+/// Raw (non-display) values of a record that drive [`crate::attention`].
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq)]
+pub struct Tracking {
+    #[serde(default, deserialize_with = "nullable_string")]
+    pub sys_id: String,
+    /// Raw state code, e.g. `1` (New).
+    #[serde(default, deserialize_with = "nullable_string")]
+    pub state_value: String,
+    /// The caller answered and no agent has replied since (set by ServiceNow).
+    #[serde(
+        default,
+        rename = "u_customer_reply_pending",
+        deserialize_with = "flag"
+    )]
+    pub reply_pending: bool,
+    /// Last update in UTC (`YYYY-MM-DD HH:MM:SS`, sortable as text).
+    #[serde(
+        default,
+        rename = "sys_updated_on",
+        deserialize_with = "nullable_string"
+    )]
+    pub updated_on: String,
+    /// User name of the last updater (`system` for background jobs).
+    #[serde(
+        default,
+        rename = "sys_updated_by",
+        deserialize_with = "nullable_string"
+    )]
+    pub updated_by: String,
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct TicketSummary {
     pub number: String,
@@ -275,6 +306,8 @@ pub struct TicketSummary {
     pub assignment_group: Option<Reference>,
     #[serde(default, deserialize_with = "optional_reference")]
     pub assigned_to: Option<Reference>,
+    #[serde(flatten, skip_serializing)]
+    pub tracking: Tracking,
 }
 
 impl TicketSummary {
@@ -287,6 +320,7 @@ impl TicketSummary {
             priority: ticket.priority.clone(),
             assignment_group: ticket.assignment_group.clone(),
             assigned_to: ticket.assigned_to.clone(),
+            tracking: ticket.tracking(),
         }
     }
 }
@@ -353,6 +387,41 @@ pub struct Ticket {
     /// Journal text, only used as a fallback source for the activity timeline.
     #[serde(default, deserialize_with = "nullable_string", skip_serializing)]
     pub comments_and_work_notes: String,
+    #[serde(default, deserialize_with = "nullable_string", skip_serializing)]
+    pub state_value: String,
+    #[serde(
+        default,
+        rename = "u_customer_reply_pending",
+        deserialize_with = "flag",
+        skip_serializing
+    )]
+    pub reply_pending: bool,
+    #[serde(
+        default,
+        rename = "sys_updated_on",
+        deserialize_with = "nullable_string",
+        skip_serializing
+    )]
+    pub updated_on: String,
+    #[serde(
+        default,
+        rename = "sys_updated_by",
+        deserialize_with = "nullable_string",
+        skip_serializing
+    )]
+    pub updated_by: String,
+}
+
+impl Ticket {
+    pub fn tracking(&self) -> Tracking {
+        Tracking {
+            sys_id: self.sys_id.clone(),
+            state_value: self.state_value.clone(),
+            reply_pending: self.reply_pending,
+            updated_on: self.updated_on.clone(),
+            updated_by: self.updated_by.clone(),
+        }
+    }
 }
 
 /// Fields only change requests have (display values); empty ones are omitted from JSON.
@@ -548,15 +617,76 @@ pub fn normalize_number(kind: TicketKind, number: &str) -> anyhow::Result<&str> 
     Ok(number)
 }
 
-pub fn parse_list_response(body: &[u8], kind: TicketKind) -> anyhow::Result<Vec<TicketSummary>> {
-    #[derive(Deserialize)]
-    struct TableResponse {
-        result: Vec<TicketSummary>,
-    }
+/// Fields whose raw value is kept when a record is requested with `sysparm_display_value=all`.
+const RAW_FIELDS: [&str; 3] = [
+    "sys_updated_on",
+    "sys_updated_by",
+    "u_customer_reply_pending",
+];
 
-    serde_json::from_slice::<TableResponse>(body)
-        .map(|response| response.result)
-        .with_context(|| format!("service portal returned a malformed {} list", kind.noun()))
+/// Reference fields of [`Ticket`] and [`TicketSummary`]; other objects with a `link` are too.
+const REFERENCE_FIELDS: [&str; 11] = [
+    "assignment_group",
+    "assigned_to",
+    "caller_id",
+    "u_affected_user",
+    "opened_by",
+    "company",
+    "u_technical_service",
+    "service_offering",
+    "business_service",
+    "u_competence_center",
+    "incident",
+];
+
+/// Flattens a record requested with `sysparm_display_value=all` (`{display_value, value}` per
+/// field) to the shape of `sysparm_display_value=true`: references keep `display_value` and
+/// `link`, [`RAW_FIELDS`] keep their raw value, and the raw state code becomes `state_value`.
+/// Records already in display shape are left unchanged.
+pub(crate) fn normalize_record(record: &mut Value) {
+    let Some(fields) = record.as_object_mut() else {
+        return;
+    };
+    let raw_state = fields
+        .get("state")
+        .and_then(|state| state.get("value"))
+        .cloned();
+    for (name, value) in fields.iter_mut() {
+        let Value::Object(object) = value else {
+            continue;
+        };
+        if !object.contains_key("display_value") {
+            continue;
+        }
+        if object.contains_key("link") || REFERENCE_FIELDS.contains(&name.as_str()) {
+            object.remove("value");
+            continue;
+        }
+        let key = if RAW_FIELDS.contains(&name.as_str()) {
+            "value"
+        } else {
+            "display_value"
+        };
+        if let Some(inner) = object.get(key) {
+            *value = inner.clone();
+        }
+    }
+    if let Some(raw_state) = raw_state {
+        fields.insert("state_value".to_owned(), raw_state);
+    }
+}
+
+pub fn parse_list_response(body: &[u8], kind: TicketKind) -> anyhow::Result<Vec<TicketSummary>> {
+    let parse = || -> anyhow::Result<Vec<TicketSummary>> {
+        let mut response: Value = serde_json::from_slice(body)?;
+        let rows = response
+            .get_mut("result")
+            .and_then(Value::as_array_mut)
+            .context("missing result array")?;
+        rows.iter_mut().for_each(normalize_record);
+        Ok(serde_json::from_value(Value::Array(std::mem::take(rows)))?)
+    };
+    parse().with_context(|| format!("service portal returned a malformed {} list", kind.noun()))
 }
 
 pub fn parse_lookup_response(
@@ -564,25 +694,23 @@ pub fn parse_lookup_response(
     kind: TicketKind,
     requested_number: &str,
 ) -> anyhow::Result<Ticket> {
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum LookupResult {
-        Many(Vec<Ticket>),
-        One(Box<Ticket>),
-    }
-
-    #[derive(Deserialize)]
-    struct TableResponse {
-        result: LookupResult,
-    }
-
     let noun = kind.noun();
-    let response: TableResponse = serde_json::from_slice(body)
-        .with_context(|| format!("service portal returned a malformed {noun} response"))?;
-    let mut tickets = match response.result {
-        LookupResult::Many(tickets) => tickets,
-        LookupResult::One(ticket) => vec![*ticket],
+    let parse = || -> anyhow::Result<Vec<Ticket>> {
+        let mut response: Value = serde_json::from_slice(body)?;
+        let result = response
+            .get_mut("result")
+            .map(Value::take)
+            .context("missing result")?;
+        let mut records = match result {
+            Value::Array(records) => records,
+            record @ Value::Object(_) => vec![record],
+            _ => bail!("unexpected result"),
+        };
+        records.iter_mut().for_each(normalize_record);
+        Ok(serde_json::from_value(Value::Array(records))?)
     };
+    let mut tickets =
+        parse().with_context(|| format!("service portal returned a malformed {noun} response"))?;
     match tickets.len() {
         0 => bail!("{noun} {requested_number} was not found"),
         1 if tickets[0].number.eq_ignore_ascii_case(requested_number) => Ok(tickets.remove(0)),
@@ -595,6 +723,15 @@ pub(crate) fn nullable_string<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<String, D::Error> {
     Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+/// Accepts booleans and ServiceNow's `"true"`/`"false"` strings; anything else is `false`.
+fn flag<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    Ok(match Value::deserialize(deserializer)? {
+        Value::Bool(value) => value,
+        Value::String(value) => value.eq_ignore_ascii_case("true"),
+        _ => false,
+    })
 }
 
 /// Accepts reference objects; empty strings, null and malformed values become `None`.
@@ -639,6 +776,22 @@ mod tests {
         );
         assert!(normalize_number(TicketKind::Incident, " \t ").is_err());
         assert!(normalize_number(TicketKind::Incident, "INC\n001").is_err());
+    }
+
+    #[test]
+    fn detail_keeps_display_text_raw_tracking_and_references_from_display_all() {
+        let body = br#"{"result":{"sys_id":{"display_value":"abc","value":"abc"},"number":{"display_value":"INC1","value":"INC1"},"state":{"display_value":"On Hold","value":"3"},"caller_id":{"display_value":"Ann","value":"0123456789abcdef0123456789abcdef"},"u_customer_reply_pending":{"display_value":"false","value":"false"},"sys_updated_on":{"display_value":"01.02.2026 09:00:00","value":"2026-02-01 08:00:00"},"sys_updated_by":{"display_value":"ann","value":"ann"}}}"#;
+
+        let ticket = parse_lookup_response(body, TicketKind::Incident, "INC1").unwrap();
+
+        assert_eq!(ticket.state, "On Hold");
+        assert_eq!(ticket.caller_id.as_ref().unwrap().display_value, "Ann");
+        let tracking = ticket.tracking();
+        assert_eq!(tracking.sys_id, "abc");
+        assert_eq!(tracking.state_value, "3");
+        assert!(!tracking.reply_pending);
+        assert_eq!(tracking.updated_on, "2026-02-01 08:00:00");
+        assert_eq!(tracking.updated_by, "ann");
     }
 
     #[test]

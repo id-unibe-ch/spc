@@ -7,6 +7,7 @@
 
 use anyhow::{Context, bail};
 
+use crate::attention::Attention;
 use crate::client::ServiceNowClient;
 use crate::images::is_valid_sys_id;
 use crate::query::{Atom, Condition, ListQuery, Operator};
@@ -21,6 +22,7 @@ pub enum Qualifier {
     Priority,
     Number,
     ShortDescription,
+    Attention,
 }
 
 impl Qualifier {
@@ -32,6 +34,7 @@ impl Qualifier {
             Self::Priority => "priority",
             Self::Number => "number",
             Self::ShortDescription => "short",
+            Self::Attention => "attention",
         }
     }
 
@@ -43,9 +46,10 @@ impl Qualifier {
             "priority" => Self::Priority,
             "number" => Self::Number,
             "short" | "short_description" => Self::ShortDescription,
+            "attention" => Self::Attention,
             _ => bail!(
                 "unknown filter qualifier {name:?} (expected assignee, group, state, priority, \
-                 number, or short)"
+                 number, short, or attention)"
             ),
         })
     }
@@ -153,6 +157,9 @@ pub fn parse(input: &str) -> anyhow::Result<Parsed> {
             };
             if value.text.is_empty() {
                 bail!("filter {name}: has an empty value");
+            }
+            if qualifier == Qualifier::Attention {
+                attention_value(&value)?;
             }
             values.push(value);
         }
@@ -307,8 +314,30 @@ fn term_atoms(term: &Term, context: &Lookups) -> anyhow::Result<Vec<Atom>> {
                 ));
             }
         }
+        Qualifier::Attention => {
+            for value in &term.values {
+                let (field, code) = attention_value(value)?
+                    .query()
+                    .context("attention filter is local only")?;
+                atoms.push(Atom::new(field, Operator::Equals, vec![code.to_owned()]));
+            }
+        }
     }
     Ok(atoms)
+}
+
+/// `reply` and `new` are server-side fields; `updated` depends on what this machine has seen,
+/// so filtering on it would break paging and is rejected.
+fn attention_value(value: &Value) -> anyhow::Result<Attention> {
+    match value.text.to_ascii_lowercase().as_str() {
+        "reply" => Ok(Attention::Reply),
+        "new" => Ok(Attention::New),
+        "updated" => bail!(
+            "attention:updated cannot be filtered on the server (it is tracked locally); \
+             updated tickets are marked in the list instead"
+        ),
+        _ => bail!("unknown attention {:?} (expected reply or new)", value.text),
+    }
 }
 
 fn state_code(value: &Value, states: Option<&[FieldChoice]>) -> anyhow::Result<String> {
@@ -521,6 +550,22 @@ mod tests {
              ^priorityNOT IN4,5^ORDERBYDESCnumber"
         );
         assert!(encode("-number:INC", &lookups).is_err());
+    }
+
+    #[test]
+    fn attention_uses_server_fields_and_rejects_local_updated() {
+        let lookups = Lookups::default();
+        assert_eq!(
+            encode("attention:reply,NEW", &lookups).unwrap(),
+            "u_customer_reply_pending=true^ORstate=1^ORDERBYDESCnumber"
+        );
+        assert_eq!(
+            encode("-attention:reply", &lookups).unwrap(),
+            "u_customer_reply_pending!=true^ORDERBYDESCnumber"
+        );
+        let error = parse("attention:updated").unwrap_err().to_string();
+        assert!(error.contains("tracked locally"), "{error}");
+        assert!(parse("attention:soon").is_err());
     }
 
     #[test]

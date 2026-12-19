@@ -17,6 +17,7 @@ use super::detail;
 use super::filter::{self, EMPTY_LABEL, FilterDialog, Row as FilterRow};
 use super::picker::Picker;
 use super::theme::Theme;
+use crate::attention::Attention;
 use crate::commands::ticket::image_label;
 use crate::creation::CreateField;
 use crate::images::ImageRef;
@@ -36,6 +37,8 @@ const KEY_HELP: &[(&str, &str)] = &[
     ("f", "filter (ticket type on mixed lists)"),
     ("s", "sort the list"),
     ("/", "full-text search"),
+    ("u", "next ticket needing attention"),
+    ("  ● + •", "  customer replied / new / updated by others"),
     ("w", "add a work note"),
     ("R", "reply to the customer"),
     ("x", "resolve"),
@@ -126,6 +129,11 @@ fn reference(reference: &Option<Reference>) -> String {
 
 fn draw_list(frame: &mut Frame, app: &mut App, area: Rect, theme: &Theme) {
     let focused = app.focus == Focus::List;
+    let markers: Vec<Option<Attention>> = app.lists[app.kind]
+        .rows
+        .iter()
+        .map(|row| app.attention(row.kind, &row.summary))
+        .collect();
     let list = &mut app.lists[app.kind];
     let sort = list.query.sort;
     let arrow = if sort.descending { "▼" } else { "▲" };
@@ -184,9 +192,26 @@ fn draw_list(frame: &mut Frame, app: &mut App, area: Rect, theme: &Theme) {
     if mixed {
         headers.insert(1, Cell::from("Type").bold());
     }
+    // The attention marker follows the State column.
+    let marker_index = Column::ALL
+        .iter()
+        .position(|column| *column == Column::State)
+        .map_or(0, |index| index + 1 + usize::from(mixed));
+    headers.insert(marker_index, Cell::from(""));
     let header = Row::new(headers);
-    let rows = list.rows.iter().map(|row| {
+    let rows = list.rows.iter().zip(markers).map(|(row, attention)| {
         let summary = &row.summary;
+        let marker = match attention {
+            Some(attention @ Attention::Reply) => Span::styled(
+                attention.marker(),
+                Style::default().fg(theme.warning).bold(),
+            ),
+            Some(attention @ Attention::New) => {
+                Span::styled(attention.marker(), Style::default().fg(theme.accent))
+            }
+            Some(attention) => Span::raw(attention.marker()),
+            None => Span::raw(""),
+        };
         let mut cells = vec![
             Cell::from(summary.number.clone()),
             Cell::from(summary.short_description.clone()),
@@ -198,6 +223,7 @@ fn draw_list(frame: &mut Frame, app: &mut App, area: Rect, theme: &Theme) {
         if mixed {
             cells.insert(1, Cell::from(row.kind.noun()));
         }
+        cells.insert(marker_index, Cell::from(marker));
         Row::new(cells)
     });
     let mut widths = vec![
@@ -211,6 +237,7 @@ fn draw_list(frame: &mut Frame, app: &mut App, area: Rect, theme: &Theme) {
     if mixed {
         widths.insert(1, Constraint::Length(11));
     }
+    widths.insert(marker_index, Constraint::Length(1));
     let highlight = if focused {
         theme.selected_style(true)
     } else {
@@ -523,6 +550,10 @@ fn draw_filter(frame: &mut Frame, dialog: &FilterDialog, area: Rect, theme: &The
                 FilterRow::TicketType => Line::from(format!(
                     "Ticket type         {}",
                     dialog.ticket_type().map_or("All", |kind| kind.plural())
+                )),
+                FilterRow::Attention => Line::from(format!(
+                    "Attention           {}",
+                    dialog.attention().map_or("Any", Attention::label)
                 )),
                 FilterRow::Column(Column::State) if !dialog.state_enabled() => {
                     Line::from("    State             (select a ticket type first)".dim())

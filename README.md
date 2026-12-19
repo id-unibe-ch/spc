@@ -88,7 +88,10 @@ the portal before saving them.
 
 `spc info` checks the saved login. `spc status` shows your 20 newest active
 incidents, UniBe cases, incident tasks, and changes assigned directly to you, plus 20 per
-type assigned to your groups (without repeating your own tickets). Sections appear side by
+type assigned to your groups (without repeating your own tickets). A **Needs
+Attention** section on top collects the tickets that need you (see
+[See what needs you](#see-what-needs-you)), including every incident and case of
+yours or your groups with an unanswered customer reply. Sections appear side by
 side where the terminal is wide enough. Refresh the dashboard every 30 seconds
 with `spc status --watch`, or choose an interval with `spc status --watch 10`.
 Watch mode shows the local time of the last successful refresh. Press Ctrl-C
@@ -144,6 +147,28 @@ UniBe case and changes linked to it; a case shows its incident and change; a
 task shows its incident; a change shows its incident and case. The web portal
 does not show these links.
 
+### See what needs you
+
+Lists, `show`, `spc status`, and the TUI mark tickets that need your attention,
+most important first:
+
+| Marker | TUI | Meaning |
+|---|---|---|
+| `Reply` | `●` | The customer answered and no agent has replied since (incidents and cases) |
+| `New` | `+` | The ticket is still in its initial state (New, or Open for tasks) |
+| `Updated` | `•` | Someone else changed the ticket since you last opened it |
+
+`reply` and `new` come from ServiceNow (`u_customer_reply_pending` and the
+state), so they need no extra requests and can be filtered with
+`-f attention:reply,new` or the TUI filter's **Attention** row. `updated` is
+tracked on this computer: opening a ticket with `show` or in the TUI detail pane
+marks it as seen in `spc/seen.json` in your state directory
+(`$XDG_STATE_HOME`, or `~/.local/state` by default). Changes by you or by
+ServiceNow background jobs (`system`) are ignored, tickets you never opened only
+count as updated when they changed after `spc` first created that file, and
+entries are forgotten after 180 days. In the TUI, press `u` to jump to the next
+ticket that needs attention.
+
 ### Filter and sort lists
 
 `list` shows active tickets, newest first. Add `--all` to include resolved, closed, and canceled tickets. Filter with `-f`/`--filter`, which you can repeat; terms are combined with AND:
@@ -164,6 +189,7 @@ spc incident list -s "vpn timeout"
 | `priority:<1-5>` | Priority |
 | `number:<prefix>` | Ticket number starts with the value |
 | `short:<text>` | Short description contains the value |
+| `attention:reply` / `new` | Customer reply awaits an answer / ticket is still new (`updated` cannot be filtered) |
 
 - Commas separate alternatives (OR).
 - Put `-` before a qualifier to exclude matches.

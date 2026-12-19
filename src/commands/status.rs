@@ -10,10 +10,12 @@ use crossterm::{
 };
 use ratatui::text::Line;
 
+use crate::attention::{self, Attention};
 use crate::client::{CurrentUser, ServiceNowClient};
 use crate::credentials::KeyringCredentialStore;
 use crate::images::is_valid_sys_id;
 use crate::query::{Column, Filter, ListQuery, MultiFilter, Selection};
+use crate::seen::Seen;
 use crate::ticket::{ListRequest, TicketKind, TicketSummary};
 
 const LIST_LIMIT: u32 = 20;
@@ -32,6 +34,49 @@ struct Assignments {
     group_tasks: Vec<TicketSummary>,
     changes: Vec<TicketSummary>,
     group_changes: Vec<TicketSummary>,
+    /// Incidents and cases (yours or your groups') with an unanswered customer reply; loaded
+    /// separately so replies beyond the list limits are not missed.
+    replies: Vec<(TicketKind, TicketSummary)>,
+    /// Filled by [`Assignments::mark_attention`]; the state column shows the reason instead.
+    attention: Vec<TicketSummary>,
+}
+
+impl Assignments {
+    /// Collects the tickets needing attention: every reply first, then new and updated tickets
+    /// from the lists already loaded (no extra requests).
+    fn mark_attention(&mut self, seen: &Seen) {
+        let context = attention::Context {
+            seen,
+            user_name: self.user.user_name.as_deref(),
+        };
+        let lists = [
+            (TicketKind::Incident, &self.incidents),
+            (TicketKind::UniBeCase, &self.cases),
+            (TicketKind::Incident, &self.group_incidents),
+            (TicketKind::UniBeCase, &self.group_cases),
+            (TicketKind::IncidentTask, &self.tasks),
+            (TicketKind::IncidentTask, &self.group_tasks),
+            (TicketKind::Change, &self.changes),
+            (TicketKind::Change, &self.group_changes),
+        ];
+        let replies = self.replies.iter().map(|(kind, ticket)| (*kind, ticket));
+        let others = lists
+            .into_iter()
+            .flat_map(|(kind, tickets)| tickets.iter().map(move |ticket| (kind, ticket)));
+        let mut found: Vec<(Attention, TicketSummary)> = Vec::new();
+        for (kind, ticket) in replies.chain(others) {
+            if found.iter().any(|(_, known)| known.number == ticket.number) {
+                continue;
+            }
+            if let Some(attention) = context.attention(kind, &ticket.tracking) {
+                let mut ticket = ticket.clone();
+                ticket.state = attention.column().to_owned();
+                found.push((attention, ticket));
+            }
+        }
+        found.sort_by_key(|(attention, _)| *attention);
+        self.attention = found.into_iter().map(|(_, ticket)| ticket).collect();
+    }
 }
 
 #[derive(Debug, Args)]
@@ -49,7 +94,11 @@ impl StatusCommand {
             .context("cannot show assignments without a saved login; run `spc login` first")?;
         let client = ServiceNowClient::new(&profile)?;
         loop {
-            let assignments = load_assignments(&client).await?;
+            let mut assignments = load_assignments(&client).await?;
+            // Reloaded on every refresh to pick up tickets opened elsewhere meanwhile.
+            assignments.mark_attention(&Seen::load_or_warn(&mut |warning| {
+                eprintln!("warning: {warning}")
+            }));
             let refreshed_at = self
                 .watch
                 .map(|_| {
@@ -145,6 +194,8 @@ async fn load_assignments(client: &ServiceNowClient) -> anyhow::Result<Assignmen
         group_tasks,
         changes,
         group_changes,
+        reply_incidents,
+        reply_cases,
     ) = tokio::try_join!(
         async {
             client
@@ -193,8 +244,29 @@ async fn load_assignments(client: &ServiceNowClient) -> anyhow::Result<Assignmen
                 .group_assignments(TicketKind::Change, &groups, id, LIST_LIMIT)
                 .await
                 .context("failed to load group changes")
+        },
+        async {
+            client
+                .reply_pending(TicketKind::Incident, &groups, id, LIST_LIMIT)
+                .await
+                .context("failed to load incidents with customer replies")
+        },
+        async {
+            client
+                .reply_pending(TicketKind::UniBeCase, &groups, id, LIST_LIMIT)
+                .await
+                .context("failed to load UniBe cases with customer replies")
         }
     )?;
+    let replies = reply_incidents
+        .into_iter()
+        .map(|ticket| (TicketKind::Incident, ticket))
+        .chain(
+            reply_cases
+                .into_iter()
+                .map(|ticket| (TicketKind::UniBeCase, ticket)),
+        )
+        .collect();
     Ok(Assignments {
         user,
         incidents,
@@ -205,6 +277,8 @@ async fn load_assignments(client: &ServiceNowClient) -> anyhow::Result<Assignmen
         group_tasks,
         changes,
         group_changes,
+        replies,
+        attention: Vec::new(),
     })
 }
 
@@ -378,14 +452,15 @@ fn format_status(
             ("Group Changes", assignments.group_changes.as_slice(), true),
         ),
     ];
-    // Header (2 lines), blank lines between pairs, and the refresh line (2) stay on screen.
+    // Header (2 lines), blank lines between sections, and the refresh line (2) stay on screen.
+    // Part 0 is the full-width attention section, then one part per pair (two when narrow).
     let rows = |index: usize| match terminal_height {
         Some(height) => {
-            let available = height.saturating_sub(4 + pairs.len() - 1);
+            let available = height.saturating_sub(4 + pairs.len());
             let (available, parts) = if wide {
-                (available, pairs.len())
+                (available, pairs.len() + 1)
             } else {
-                (available.saturating_sub(pairs.len()), 2 * pairs.len())
+                (available.saturating_sub(pairs.len()), 2 * pairs.len() + 1)
             };
             let extra = usize::from(index < available % parts);
             (available / parts + extra).max(2)
@@ -399,11 +474,16 @@ fn format_status(
         ),
         String::new(),
     ];
+    lines.extend(section(
+        "Needs Attention",
+        &assignments.attention,
+        terminal_width,
+        rows(0),
+        true,
+    ));
     for (index, (left, right)) in pairs.into_iter().enumerate() {
-        if index > 0 {
-            lines.push(String::new());
-        }
-        append_pair(&mut lines, left, right, terminal_width, rows(index));
+        lines.push(String::new());
+        append_pair(&mut lines, left, right, terminal_width, rows(index + 1));
     }
     if let Some(refreshed_at) = refreshed_at {
         lines.push(String::new());
@@ -431,6 +511,7 @@ mod tests {
             priority: String::new(),
             assignment_group: None,
             assigned_to: None,
+            tracking: Default::default(),
         }
     }
 
@@ -448,6 +529,8 @@ mod tests {
             group_tasks: Vec::new(),
             changes: Vec::new(),
             group_changes: Vec::new(),
+            replies: Vec::new(),
+            attention: Vec::new(),
         }
     }
 
@@ -484,6 +567,21 @@ mod tests {
                         Matcher::UrlEncoded("sysparm_offset".into(), "0".into()),
                     ]))
                     .with_body(format!(r#"{{"result":[{{"number":"{number}"}}]}}"#))
+                    .create_async()
+                    .await,
+            );
+        }
+        for table in ["incident", "sn_customerservice_unibe_case"] {
+            lists.push(
+                server
+                    .mock("GET", format!("/api/now/table/{table}").as_str())
+                    .match_query(Matcher::UrlEncoded(
+                        "sysparm_query".into(),
+                        "active=true^u_customer_reply_pending=true^assigned_to=abc123\
+                         ^ORDERBYDESCsys_updated_on"
+                            .into(),
+                    ))
+                    .with_body(r#"{"result":[]}"#)
                     .create_async()
                     .await,
             );
@@ -549,6 +647,21 @@ mod tests {
                 );
             }
         }
+        for table in ["incident", "sn_customerservice_unibe_case"] {
+            requests.push(
+                server
+                    .mock("GET", format!("/api/now/table/{table}").as_str())
+                    .match_query(Matcher::UrlEncoded(
+                        "sysparm_query".into(),
+                        "active=true^u_customer_reply_pending=true^assigned_to=user1\
+                         ^ORassignment_groupINgrp1,grp2^ORDERBYDESCsys_updated_on"
+                            .into(),
+                    ))
+                    .with_body(r#"{"result":[{"number":{"display_value":"Reply","value":"Reply"},"u_customer_reply_pending":{"display_value":"true","value":"true"}}]}"#)
+                    .create_async()
+                    .await,
+            );
+        }
         let profile = LoginProfile::new(server.url(), "token".into(), "activity".into());
         let result = load_assignments(&ServiceNowClient::new(&profile).unwrap())
             .await
@@ -561,6 +674,9 @@ mod tests {
         assert_eq!(result.group_tasks[0].number, "Group");
         assert_eq!(result.changes[0].number, "Personal");
         assert_eq!(result.group_changes[0].number, "Group");
+        assert_eq!(result.replies.len(), 2);
+        assert_eq!(result.replies[1].0, TicketKind::UniBeCase);
+        assert!(result.replies[0].1.tracking.reply_pending);
         identity.assert_async().await;
         membership.assert_async().await;
         for request in requests {
@@ -629,6 +745,42 @@ mod tests {
     }
 
     #[test]
+    fn attention_section_lists_replies_first_without_duplicates() {
+        let mut new = ticket("INC002", "Untouched", "New");
+        new.tracking.state_value = "1".into();
+        let mut reply = ticket("INC001", "Customer answered", "In Progress");
+        reply.tracking.reply_pending = true;
+        let mut updated = ticket("TASK001", "Changed by Bob", "Open");
+        updated.tracking.sys_id = "t1".into();
+        updated.tracking.updated_on = "2999-01-01 00:00:00".into();
+        updated.tracking.updated_by = "bob".into();
+        let mut assignments = assignments(vec![new, reply.clone()], Vec::new());
+        assignments.user = serde_json::from_str(r#"{"user_name":"jane"}"#).unwrap();
+        assignments.tasks = vec![updated, ticket("TASK002", "Quiet", "Open")];
+        assignments.replies = vec![(TicketKind::Incident, reply)];
+
+        assignments.mark_attention(&Seen::disabled());
+
+        let marked: Vec<_> = assignments
+            .attention
+            .iter()
+            .map(|ticket| (ticket.number.as_str(), ticket.state.as_str()))
+            .collect();
+        assert_eq!(
+            marked,
+            [
+                ("INC001", "Reply"),
+                ("INC002", "New"),
+                ("TASK001", "Updated")
+            ]
+        );
+        let output = format_status(&assignments, "https://portal.example", 110, Some(30), None);
+        assert!(output.find("Needs Attention") < output.find("Assigned Incidents"));
+        assert!(output.contains("[Reply]"));
+        assert!(output.lines().count() <= 30, "{output}");
+    }
+
+    #[test]
     fn removes_control_characters_from_portal_content() {
         let output = format_status(
             &assignments(vec![ticket("INC001", "\x1b[2J Bad\nline", "New")], vec![]),
@@ -680,7 +832,8 @@ mod tests {
         assert!(output.contains("Group Incidents"));
         assert!(output.contains("Group Incident Tasks"));
         assert!(output.contains("Group Changes"));
-        assert!(output.contains("+17 more"), "{output}");
+        assert!(output.contains("Needs Attention"));
+        assert!(output.contains("+19 more"));
         let narrow = format_status(&assignments, "https://portal.example", 60, Some(40), None);
         assert!(narrow.lines().count() <= 40);
         assert!(narrow.contains("Group Incident Tasks"));

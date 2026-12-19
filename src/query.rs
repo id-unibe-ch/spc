@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use crate::attention::Attention;
 use crate::ticket::TicketKind;
 use anyhow::bail;
 
@@ -311,6 +312,8 @@ pub struct ListQuery {
     pub ticket_type: Option<TicketKind>,
     /// Full-text search over the table's text index.
     pub search: Option<String>,
+    /// Only tickets with this server-side attention (`Updated` is local and never set here).
+    pub attention: Option<Attention>,
     pub sort: Sort,
 }
 
@@ -344,6 +347,9 @@ impl ListQuery {
         }
         for condition in &self.conditions {
             terms.push(condition.encode()?);
+        }
+        if let Some((field, value)) = self.attention.and_then(Attention::query) {
+            terms.push(format!("{field}={value}"));
         }
         if let Some(search) = self.search.as_deref().filter(|s| !s.trim().is_empty()) {
             terms.push(format!("123TEXTQUERY321={}", query_value(search)?));

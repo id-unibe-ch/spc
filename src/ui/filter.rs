@@ -4,6 +4,7 @@
 use crossterm::event::{KeyCode, KeyEvent};
 
 use super::picker::{Item, Picker, PickerOutcome, TextInput};
+use crate::attention::Attention;
 use crate::query::{
     Column, Filter, FilterKind, ListQuery, MultiFilter, Selection, TextFilter, TextOperator,
 };
@@ -17,6 +18,7 @@ pub const EMPTY_LABEL: &str = "(empty)";
 pub enum Row {
     Active,
     TicketType,
+    Attention,
     Column(Column),
     Apply,
 }
@@ -59,6 +61,7 @@ impl FilterDialog {
         if self.mixed {
             rows.push(Row::TicketType);
         }
+        rows.push(Row::Attention);
         rows.extend(Column::filterable().map(Row::Column));
         rows.push(Row::Apply);
         rows
@@ -70,6 +73,10 @@ impl FilterDialog {
 
     pub fn ticket_type(&self) -> Option<TicketKind> {
         self.query.ticket_type
+    }
+
+    pub fn attention(&self) -> Option<Attention> {
+        self.query.attention
     }
 
     pub fn state_enabled(&self) -> bool {
@@ -173,6 +180,7 @@ impl FilterDialog {
                         self.query.ticket_type = None;
                         self.query.filters.remove(&Column::State);
                     }
+                    Row::Attention => self.query.attention = None,
                     Row::Apply => {}
                 }
                 FilterOutcome::None
@@ -202,6 +210,15 @@ impl FilterDialog {
                         Some(TicketKind::Change) => None,
                     };
                     self.query.filters.remove(&Column::State);
+                    FilterOutcome::None
+                }
+                Row::Attention => {
+                    // Only one value: saved lists cannot combine local alternatives with OR.
+                    self.query.attention = match self.query.attention {
+                        None => Some(Attention::Reply),
+                        Some(Attention::Reply) => Some(Attention::New),
+                        Some(_) => None,
+                    };
                     FilterOutcome::None
                 }
                 Row::Apply => FilterOutcome::Apply(self.query.clone()),
@@ -263,6 +280,9 @@ pub fn summary(query: &ListQuery) -> String {
     }
     if query.active_only {
         parts.push("active".to_owned());
+    }
+    if let Some(attention) = query.attention {
+        parts.push(format!("attention: {}", attention.keyword()));
     }
     for (column, filter) in &query.filters {
         if filter_is_empty(filter) {
@@ -328,6 +348,26 @@ mod tests {
             dialog.query().encode().unwrap(),
             "short_descriptionSTARTSWITHvpn^ORDERBYDESCnumber"
         );
+    }
+
+    #[test]
+    fn attention_cycles_through_server_side_values() {
+        let mut dialog = FilterDialog::new(&ListQuery::active(), false);
+        dialog.cursor = row_index(Row::Attention);
+        dialog.handle(key(KeyCode::Enter));
+        assert_eq!(dialog.attention(), Some(Attention::Reply));
+        assert_eq!(
+            dialog.query().encode().unwrap(),
+            "active=true^u_customer_reply_pending=true^ORDERBYDESCnumber"
+        );
+        assert_eq!(summary(&dialog.query()), "active · attention: reply");
+        dialog.handle(key(KeyCode::Enter));
+        assert_eq!(
+            dialog.query().encode().unwrap(),
+            "active=true^state=1^ORDERBYDESCnumber"
+        );
+        dialog.handle(key(KeyCode::Enter));
+        assert_eq!(dialog.attention(), None);
     }
 
     #[test]

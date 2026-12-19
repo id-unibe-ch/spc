@@ -26,6 +26,7 @@ pub fn render(content: &Detail, width: u16, graphics: bool) -> Text<'static> {
     text.extend(ansi(&metadata_table(
         content.kind,
         &content.ticket,
+        content.attention,
         Some(width),
     )));
     text.lines.push(Line::default());
