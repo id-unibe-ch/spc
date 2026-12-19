@@ -1,4 +1,4 @@
-//! Creating incidents and UniBe cases: the new-record portal form, the user's draft,
+//! Creating incidents, UniBe cases, tasks, and changes: the new-record portal form, the user's draft,
 //! and the validated request that is sent to ServiceNow.
 
 use std::collections::BTreeMap;
@@ -9,6 +9,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::assignment::{FieldValue, field_value, find_new_form, literal_qualifier, text};
+use crate::change::{CHANGE_TYPES, ensure_order, is_api_time};
 use crate::images::is_valid_sys_id;
 use crate::journal::quote;
 use crate::resolution::FieldChoice;
@@ -31,10 +32,15 @@ pub enum CreateField {
     Offering,
     AssignmentGroup,
     AssignedTo,
+    /// Normal, emergency, or standard change.
+    ChangeType,
+    ConfigurationItem,
+    PlannedStart,
+    PlannedEnd,
 }
 
 impl CreateField {
-    pub const ALL: [CreateField; 9] = [
+    pub const ALL: [CreateField; 13] = [
         Self::AffectedUser,
         Self::Channel,
         Self::ShortDescription,
@@ -44,6 +50,10 @@ impl CreateField {
         Self::Offering,
         Self::AssignmentGroup,
         Self::AssignedTo,
+        Self::ChangeType,
+        Self::ConfigurationItem,
+        Self::PlannedStart,
+        Self::PlannedEnd,
     ];
 
     /// The default ServiceNow field name; incident and case descriptions use HTML instead.
@@ -58,10 +68,14 @@ impl CreateField {
             Self::Offering => "service_offering",
             Self::AssignmentGroup => "assignment_group",
             Self::AssignedTo => "assigned_to",
+            Self::ChangeType => "type",
+            Self::ConfigurationItem => "cmdb_ci",
+            Self::PlannedStart => "start_date",
+            Self::PlannedEnd => "end_date",
         }
     }
 
-    fn default_label(self) -> &'static str {
+    pub fn default_label(self) -> &'static str {
         match self {
             Self::ShortDescription => "Short description",
             Self::Description => "Description",
@@ -72,12 +86,31 @@ impl CreateField {
             Self::Offering => "Service offering",
             Self::AssignmentGroup => "Assignment group",
             Self::AssignedTo => "Assigned to",
+            Self::ChangeType => "Type",
+            Self::ConfigurationItem => "Configuration item",
+            Self::PlannedStart => "Planned start date",
+            Self::PlannedEnd => "Planned end date",
         }
     }
 
     /// Free text instead of a value chosen from a list.
     pub fn is_text(self) -> bool {
         matches!(self, Self::ShortDescription | Self::Description)
+    }
+
+    /// A date and time typed as local `YYYY-MM-DD HH:MM`, stored as UTC API value.
+    pub fn is_time(self) -> bool {
+        matches!(self, Self::PlannedStart | Self::PlannedEnd)
+    }
+
+    /// Found by searching for a name instead of choosing from a full list.
+    pub fn is_searched(self) -> bool {
+        matches!(self, Self::AffectedUser | Self::ConfigurationItem)
+    }
+
+    /// Whether the stored value can be compared with the requested one after creation.
+    fn compared(self) -> bool {
+        !self.is_text() && !self.is_time()
     }
 
     /// Asked for even when the table's form does not show the field (the column exists).
@@ -161,6 +194,10 @@ impl CreateForm {
         if field == CreateField::Description && self.kind.supports_create() {
             return true;
         }
+        // The change type is read-only on the form but chosen when creating through the API.
+        if field == CreateField::ChangeType && self.kind.create_requires(field) {
+            return true;
+        }
         match self.field(field) {
             Some(form) => !form.readonly,
             None => field.always_offered(),
@@ -200,9 +237,35 @@ impl CreateForm {
             .cloned()
     }
 
-    /// Selectable channels, without the "-- None --" entry.
-    pub fn channels(&self) -> Vec<FieldChoice> {
-        self.field(CreateField::Channel)
+    /// Selectable values of a choice field taken from the form (channel, change type),
+    /// without the "-- None --" entry.
+    pub fn choices(&self, field: CreateField) -> Vec<FieldChoice> {
+        let choices = self
+            .field(field)
+            .map(|form| form.choices.clone())
+            .unwrap_or_default();
+        if field != CreateField::ChangeType {
+            return choices;
+        }
+        CHANGE_TYPES
+            .iter()
+            .map(|value| {
+                choices
+                    .iter()
+                    .find(|choice| choice.value == *value)
+                    .cloned()
+                    .unwrap_or_else(|| FieldChoice {
+                        value: (*value).to_owned(),
+                        label: capitalized(value),
+                    })
+            })
+            .collect()
+    }
+
+    /// Selectable values of any choice field of the form (e.g. `close_code`).
+    pub fn choices_named(&self, name: &str) -> Vec<FieldChoice> {
+        self.fields
+            .get(name)
             .map(|field| field.choices.clone())
             .unwrap_or_default()
     }
@@ -335,6 +398,11 @@ impl CreateDraft {
         if !missing.is_empty() {
             bail!("missing mandatory fields: {}", missing.join(", "));
         }
+        let time = |field| self.get(field).map_or("", |value| value.value.as_str());
+        ensure_order(
+            time(CreateField::PlannedStart),
+            time(CreateField::PlannedEnd),
+        )?;
         let (defaults, unsupported) = form.unasked_mandatory();
         if !unsupported.is_empty() {
             bail!(
@@ -368,6 +436,14 @@ impl CreateDraft {
     }
 }
 
+fn capitalized(text: &str) -> String {
+    let mut chars = text.chars();
+    chars
+        .next()
+        .map(|first| first.to_uppercase().chain(chars).collect())
+        .unwrap_or_default()
+}
+
 fn plain(text: &str) -> FieldChoice {
     FieldChoice {
         value: text.to_owned(),
@@ -393,8 +469,13 @@ fn validate_value(
     let label = form.label(field);
     match field {
         CreateField::ShortDescription | CreateField::Description => {}
-        CreateField::Channel => {
-            let choices = form.channels();
+        CreateField::PlannedStart | CreateField::PlannedEnd => {
+            if !is_api_time(&value.value) {
+                bail!("{label} is not a valid date and time");
+            }
+        }
+        CreateField::Channel | CreateField::ChangeType => {
+            let choices = form.choices(field);
             if value.value.chars().any(char::is_control)
                 || (!choices.is_empty() && !choices.iter().any(|c| c.value == value.value))
             {
@@ -475,7 +556,7 @@ impl CreateRequest {
         fields.extend(
             self.fields
                 .iter()
-                .filter(|(field, _)| !field.is_text())
+                .filter(|(field, _)| field.compared())
                 .map(|(field, _)| field.name()),
         );
         fields.join(",")
@@ -532,7 +613,7 @@ impl CreatedTicket {
         request
             .fields
             .iter()
-            .filter(|(field, _)| !field.is_text())
+            .filter(|(field, _)| field.compared())
             .filter_map(|(field, value)| {
                 let stored = self.fields.get(field.name())?;
                 (stored.value != value.value).then(|| {
@@ -690,6 +771,92 @@ pub(crate) mod tests {
         "service_offering":{"label":"Service offering","mandatory":false,"value":""},
         "assignment_group":{"label":"Assignment group","mandatory":true,"value":""}}}}}"#;
 
+    pub(crate) const CHANGE_FORM: &str = r#"{"result":{"containers":[{"form":{
+        "table":"change_request","sys_id":"-1","_fields":{
+        "type":{"label":"Type","mandatory":false,"readonly":true,"value":"normal","choices":[
+            {"label":"Standard","value":"standard"},{"label":"Normal","value":"normal"},
+            {"label":"Emergency","value":"emergency"},{"label":"Model","value":"model"}]},
+        "short_description":{"label":"Short description","mandatory":true,"value":""},
+        "description":{"label":"Description","mandatory":false,"value":""},
+        "u_competence_center":{"label":"Competence Center","mandatory":false,"value":""},
+        "cmdb_ci":{"label":"Configuration item","mandatory":true,"value":""},
+        "assignment_group":{"label":"Assignment group","mandatory":false,"value":"",
+            "ed":{"qualifier":"active=true"}},
+        "start_date":{"label":"Planned start date","mandatory":false,"value":""},
+        "end_date":{"label":"Planned end date","mandatory":false,"value":""},
+        "risk":{"label":"Risk","mandatory":true,"value":"3","choices":[{"label":"Moderate","value":"3"}]},
+        "close_code":{"label":"Close code","mandatory":false,"value":"","choices":[
+            {"label":"-- None --","value":""},{"label":"Successful","value":"successful"},
+            {"label":"Unsuccessful","value":"unsuccessful"}]}}}}]}}"#;
+
+    pub(crate) fn change_draft() -> CreateDraft {
+        let mut draft = CreateDraft {
+            short_description: "Patch web".into(),
+            description: "Kernel update.".into(),
+            ..CreateDraft::default()
+        };
+        draft.set(
+            CreateField::ChangeType,
+            Some(choice("emergency", "Emergency")),
+        );
+        draft.set(
+            CreateField::ConfigurationItem,
+            Some(choice(&id(3), "web01")),
+        );
+        draft.set(CreateField::AssignmentGroup, Some(choice(&id(6), "Desk")));
+        draft.set(
+            CreateField::PlannedStart,
+            Some(choice("2026-12-23 08:00:00", "2026-12-23 09:00")),
+        );
+        draft.set(
+            CreateField::PlannedEnd,
+            Some(choice("2026-12-23 10:00:00", "2026-12-23 11:00")),
+        );
+        draft
+    }
+
+    #[test]
+    fn change_form_offers_change_types_and_close_codes() {
+        let form = parse_create_form(CHANGE_FORM.as_bytes(), TicketKind::Change).unwrap();
+        assert!(form.offers(CreateField::ChangeType));
+        assert!(form.required(CreateField::ConfigurationItem));
+        assert_eq!(
+            form.choices(CreateField::ChangeType),
+            vec![
+                choice("normal", "Normal"),
+                choice("emergency", "Emergency"),
+                choice("standard", "Standard")
+            ]
+        );
+        assert_eq!(
+            form.choices_named("close_code"),
+            vec![
+                choice("successful", "Successful"),
+                choice("unsuccessful", "Unsuccessful")
+            ]
+        );
+    }
+
+    #[test]
+    fn change_request_sends_type_ci_schedule_and_rejects_reversed_times() {
+        let form = parse_create_form(CHANGE_FORM.as_bytes(), TicketKind::Change).unwrap();
+        let request = change_draft().request(&form).unwrap();
+        let body = request.body();
+        assert_eq!(body["type"], "emergency");
+        assert_eq!(body["cmdb_ci"], id(3));
+        assert_eq!(body["start_date"], "2026-12-23 08:00:00");
+        assert_eq!(body["end_date"], "2026-12-23 10:00:00");
+        assert_eq!(body["risk"], "3");
+        assert!(body.get("caller_id").is_none());
+
+        let mut reversed = change_draft();
+        reversed.set(
+            CreateField::PlannedEnd,
+            Some(choice("2026-12-23 07:00:00", "2026-12-23 08:00")),
+        );
+        assert!(reversed.request(&form).is_err());
+    }
+
     pub(crate) fn id(n: u8) -> String {
         format!("{n:032x}")
     }
@@ -724,13 +891,13 @@ pub(crate) mod tests {
             "Competence Center"
         );
         let offered = form.offered();
-        assert_eq!(offered.len(), CreateField::ALL.len() - 1);
+        assert_eq!(offered.len(), TicketKind::Incident.create_fields().len());
         assert!(!offered.contains(&CreateField::AssignedTo));
         assert!(form.required(CreateField::Channel));
         assert!(form.required(CreateField::Description));
         assert!(!form.required(CreateField::AffectedUser));
         assert_eq!(
-            form.channels(),
+            form.choices(CreateField::Channel),
             vec![choice("email", "E-Mail"), choice("phone", "Phone")]
         );
         assert_eq!(form.group_qualifier(), "active=true^typeLIKEabc");

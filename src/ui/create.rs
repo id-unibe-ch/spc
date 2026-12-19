@@ -1,15 +1,16 @@
 //! The "new ticket" form: one row per field of the new-record form, edited inline
-//! (short description), in `$EDITOR` (description), or through a picker.
+//! (short description, planned times), in `$EDITOR` (description), or through a picker.
 
 use crossterm::event::{KeyCode, KeyEvent};
 
 use super::picker::{Item, Picker, PickerOutcome, TextInput};
-use crate::actions::{choice_labels, chosen};
+use crate::actions::{choice_labels, chosen, searched_noun, time_choice};
+use crate::change::TIME_INPUT_HINT;
 use crate::creation::{CreateDraft, CreateField, CreateForm};
 use crate::resolution::FieldChoice;
 use crate::ticket::TicketKind;
 
-pub const USER_SEARCH_HINT: &str = "type at least 2 characters of a name";
+pub const SEARCH_HINT: &str = "type at least 2 characters of a name";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Row {
@@ -33,8 +34,8 @@ pub enum CreateOutcome {
     LoadForm,
     /// A picker was opened: load its options.
     LoadOptions(CreateField),
-    /// The affected-user search text changed.
-    SearchUsers(String),
+    /// The search text of a searched field (affected user, configuration item) changed.
+    Search(CreateField, String),
     EditDescription,
     Submit,
 }
@@ -112,8 +113,8 @@ impl CreateDialog {
                 .map(|(index, label)| Item::new(index.to_string(), label))
                 .collect(),
         );
-        if field == CreateField::AffectedUser && options.is_empty() {
-            open.picker.hint = Some("no matching active users".to_owned());
+        if field.is_searched() && options.is_empty() {
+            open.picker.hint = Some(format!("no matching {}s", searched_noun(field)));
         }
         if open.picker.query.text.is_empty() {
             open.picker.cursor = default;
@@ -131,7 +132,8 @@ impl CreateDialog {
     fn switch_kind(&mut self) -> CreateOutcome {
         self.kind = match self.kind {
             TicketKind::Incident => TicketKind::UniBeCase,
-            TicketKind::UniBeCase | TicketKind::IncidentTask => TicketKind::Incident,
+            TicketKind::UniBeCase => TicketKind::Change,
+            TicketKind::Change | TicketKind::IncidentTask => TicketKind::Incident,
         };
         self.form = None;
         self.error = None;
@@ -147,8 +149,8 @@ impl CreateDialog {
             return CreateOutcome::None;
         }
         let mut picker = Picker::single(self.label(field), Vec::new(), 0);
-        let outcome = if field == CreateField::AffectedUser {
-            picker.hint = Some(USER_SEARCH_HINT.to_owned());
+        let outcome = if field.is_searched() {
+            picker.hint = Some(SEARCH_HINT.to_owned());
             CreateOutcome::None
         } else {
             picker.loading = true;
@@ -163,6 +165,18 @@ impl CreateDialog {
         outcome
     }
 
+    /// The typed time of `field` (empty clears it); the planned end must follow the start.
+    fn time_value(&self, field: CreateField, text: &str) -> anyhow::Result<Option<FieldChoice>> {
+        if text.trim().is_empty() {
+            return Ok(None);
+        }
+        let start = self.draft.get(CreateField::PlannedStart);
+        let after = start
+            .filter(|_| field == CreateField::PlannedEnd)
+            .map(|start| start.value.as_str());
+        time_choice(text, after).map(Some)
+    }
+
     pub fn handle(&mut self, key: KeyEvent) -> CreateOutcome {
         if let Some(mut open) = self.picker.take() {
             match open.picker.handle(key) {
@@ -173,19 +187,36 @@ impl CreateDialog {
                     }
                 }
                 PickerOutcome::Accept(None) | PickerOutcome::Cancel => {}
-                PickerOutcome::QueryChanged if open.field == CreateField::AffectedUser => {
+                PickerOutcome::QueryChanged if open.field.is_searched() => {
                     let text = open.picker.query.text.trim().to_owned();
+                    let field = open.field;
                     self.picker = Some(open);
-                    return CreateOutcome::SearchUsers(text);
+                    return CreateOutcome::Search(field, text);
                 }
                 PickerOutcome::QueryChanged | PickerOutcome::None => self.picker = Some(open),
             }
             return CreateOutcome::None;
         }
+        let rows = self.rows();
+        let row = rows[self.cursor.min(rows.len() - 1)];
         if let Some(mut input) = self.editing.take() {
-            match key.code {
-                KeyCode::Enter => self.draft.short_description = input.text.trim().to_owned(),
-                KeyCode::Esc => {}
+            match (key.code, row) {
+                (KeyCode::Enter, Row::Field(field)) if field.is_time() => {
+                    match self.time_value(field, &input.text) {
+                        Ok(value) => {
+                            self.draft.set(field, value);
+                            self.error = None;
+                        }
+                        Err(error) => {
+                            self.error = Some(format!("{error:#}"));
+                            self.editing = Some(input);
+                        }
+                    }
+                }
+                (KeyCode::Enter, _) => {
+                    self.draft.short_description = input.text.trim().to_owned();
+                }
+                (KeyCode::Esc, _) => self.error = None,
                 _ => {
                     input.handle(key);
                     self.editing = Some(input);
@@ -193,8 +224,6 @@ impl CreateDialog {
             }
             return CreateOutcome::None;
         }
-        let rows = self.rows();
-        let row = rows[self.cursor.min(rows.len() - 1)];
         self.error = None;
         match key.code {
             KeyCode::Esc => CreateOutcome::Cancel,
@@ -227,6 +256,12 @@ impl CreateDialog {
                     CreateOutcome::None
                 }
                 Row::Field(CreateField::Description) => CreateOutcome::EditDescription,
+                Row::Field(field) if field.is_time() => {
+                    let current = self.draft.display(field);
+                    self.editing = Some(TextInput::new(&current));
+                    self.error = Some(format!("{}: {TIME_INPUT_HINT}", self.label(field)));
+                    CreateOutcome::None
+                }
                 Row::Field(field) => self.open_picker(field),
                 Row::Submit => CreateOutcome::Submit,
             },
@@ -241,7 +276,7 @@ mod tests {
 
     use super::*;
     use crate::creation::parse_create_form;
-    use crate::creation::tests::{INCIDENT_FORM, id};
+    use crate::creation::tests::{CHANGE_FORM, INCIDENT_FORM, id};
 
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
@@ -312,13 +347,69 @@ mod tests {
     }
 
     #[test]
+    fn change_dialog_searches_items_and_edits_planned_times_inline() {
+        let mut dialog = CreateDialog::new(TicketKind::Change);
+        dialog.form_loaded(parse_create_form(CHANGE_FORM.as_bytes(), TicketKind::Change).unwrap());
+        assert_eq!(
+            dialog
+                .draft
+                .get(CreateField::ChangeType)
+                .map(|c| c.value.as_str()),
+            Some("normal")
+        );
+        dialog.cursor = row_of(&dialog, CreateField::ConfigurationItem);
+        assert_eq!(dialog.handle(key(KeyCode::Enter)), CreateOutcome::None);
+        assert_eq!(
+            dialog.handle(key(KeyCode::Char('w'))),
+            CreateOutcome::Search(CreateField::ConfigurationItem, "w".into())
+        );
+        dialog.options_loaded(CreateField::ConfigurationItem, Vec::new());
+        assert_eq!(
+            dialog.picker.as_ref().unwrap().picker.hint.as_deref(),
+            Some("no matching operational configuration items")
+        );
+        dialog.handle(key(KeyCode::Esc));
+
+        let start = row_of(&dialog, CreateField::PlannedStart);
+        let end = row_of(&dialog, CreateField::PlannedEnd);
+        dialog.cursor = start;
+        dialog.handle(key(KeyCode::Enter));
+        assert!(dialog.editing.is_some());
+        for c in "2026-12-23 08:00".chars() {
+            dialog.handle(key(KeyCode::Char(c)));
+        }
+        dialog.handle(key(KeyCode::Enter));
+        assert!(dialog.editing.is_none());
+        let stored = dialog
+            .draft
+            .get(CreateField::PlannedStart)
+            .cloned()
+            .unwrap();
+        assert_eq!(stored.label, "2026-12-23 08:00");
+
+        dialog.cursor = end;
+        dialog.handle(key(KeyCode::Enter));
+        for c in "2026-12-22 08:00".chars() {
+            dialog.handle(key(KeyCode::Char(c)));
+        }
+        dialog.handle(key(KeyCode::Enter));
+        assert!(
+            dialog.editing.is_some(),
+            "an end before the start is refused"
+        );
+        assert!(dialog.error.is_some());
+        dialog.handle(key(KeyCode::Esc));
+        assert_eq!(dialog.draft.get(CreateField::PlannedEnd), None);
+    }
+
+    #[test]
     fn user_picker_searches_and_type_switch_keeps_texts() {
         let mut dialog = dialog();
         dialog.cursor = row_of(&dialog, CreateField::AffectedUser);
         assert_eq!(dialog.handle(key(KeyCode::Enter)), CreateOutcome::None);
         assert_eq!(
             dialog.handle(key(KeyCode::Char('m'))),
-            CreateOutcome::SearchUsers("m".into())
+            CreateOutcome::Search(CreateField::AffectedUser, "m".into())
         );
         dialog.options_loaded(
             CreateField::AffectedUser,

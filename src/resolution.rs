@@ -371,6 +371,16 @@ pub fn fallback_states(kind: TicketKind) -> Vec<FieldChoice> {
             ("4", "Closed Incomplete"),
             ("7", "Closed Skipped"),
         ],
+        TicketKind::Change => &[
+            ("-5", "New"),
+            ("-4", "Assess"),
+            ("-3", "Authorize"),
+            ("-2", "Scheduled"),
+            ("-1", "Implement"),
+            ("0", "Review"),
+            ("3", "Closed"),
+            ("4", "Canceled"),
+        ],
     };
     states
         .iter()

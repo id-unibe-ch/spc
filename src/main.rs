@@ -2,6 +2,7 @@ mod actions;
 mod activity;
 mod assignment;
 mod categorization;
+mod change;
 mod cli;
 mod client;
 mod commands;

@@ -15,6 +15,10 @@ use crate::assignment::{
     with_current,
 };
 use crate::categorization::{self, CategorizationUpdate};
+use crate::change::{
+    CLOSE_CODE_FIELD, CLOSE_NOTES_FIELD, FALLBACK_CLOSE_CODES, PlanField, TIME_INPUT_HINT,
+    Transition, WorkTime, ensure_order, local_display, parse_local_time,
+};
 use crate::client::ServiceNowClient;
 use crate::creation::{
     CreateDraft, CreateField, CreateForm, CreateRequest, CreatedTicket, find_choice,
@@ -24,7 +28,7 @@ use crate::editor::CommentStyle;
 use crate::images::{self, ImageRef, collect_images, temp_file_name, write_temp_image};
 use crate::journal::{JournalEntry, JournalKind, quote};
 use crate::resolution::{FieldChoice, Resolution, display};
-use crate::ticket::{Related, Ticket, TicketKind, TicketSummary, normalize_number};
+use crate::ticket::{Reference, Related, Ticket, TicketKind, TicketSummary, normalize_number};
 
 /// How a flow asks the user for decisions and reports results.
 pub trait Interaction: Send {
@@ -118,51 +122,86 @@ pub async fn load_related(
     warn: &mut impl FnMut(String),
 ) -> Related {
     let mut related = Related::default();
-    if kind == TicketKind::Incident {
-        if !images::is_valid_sys_id(&ticket.sys_id) {
-            return related;
-        }
-        let (tasks, cases) = tokio::join!(
-            client.linked_to_incident(TicketKind::IncidentTask, &ticket.sys_id),
-            client.linked_to_incident(TicketKind::UniBeCase, &ticket.sys_id),
-        );
-        match tasks {
-            Ok(tasks) => related.tasks = tasks,
-            Err(error) => warn(format!("could not load incident tasks: {error:#}")),
-        }
-        match cases {
-            Ok(mut cases) => {
-                if cases.len() > 1 {
-                    warn(format!(
-                        "{} UniBe cases are linked to {}; showing the first",
-                        cases.len(),
-                        ticket.number
-                    ));
-                }
-                related.case = (!cases.is_empty()).then(|| cases.swap_remove(0));
+    let valid = images::is_valid_sys_id(&ticket.sys_id);
+    match kind {
+        TicketKind::Incident => {
+            if !valid {
+                return related;
             }
-            Err(error) => warn(format!("could not load the linked UniBe case: {error:#}")),
+            let (tasks, cases, changes) = tokio::join!(
+                client.linked_to_incident(TicketKind::IncidentTask, &ticket.sys_id),
+                client.linked_to_incident(TicketKind::UniBeCase, &ticket.sys_id),
+                client.linked_to_incident(TicketKind::Change, &ticket.sys_id),
+            );
+            match tasks {
+                Ok(tasks) => related.tasks = tasks,
+                Err(error) => warn(format!("could not load incident tasks: {error:#}")),
+            }
+            match cases {
+                Ok(mut cases) => {
+                    if cases.len() > 1 {
+                        warn(format!(
+                            "{} UniBe cases are linked to {}; showing the first",
+                            cases.len(),
+                            ticket.number
+                        ));
+                    }
+                    related.case = (!cases.is_empty()).then(|| cases.swap_remove(0));
+                }
+                Err(error) => warn(format!("could not load the linked UniBe case: {error:#}")),
+            }
+            match changes {
+                Ok(changes) => related.changes = changes,
+                Err(error) => warn(format!("could not load linked changes: {error:#}")),
+            }
         }
-        return related;
+        TicketKind::Change => {
+            let incident = ticket.change_details.u_incident_chg.as_ref();
+            related.incident =
+                load_reference(client, TicketKind::Incident, incident, &mut *warn).await;
+            if valid {
+                match client
+                    .linked_to_change(TicketKind::UniBeCase, &ticket.sys_id)
+                    .await
+                {
+                    Ok(cases) => related.cases = cases,
+                    Err(error) => warn(format!("could not load linked UniBe cases: {error:#}")),
+                }
+            }
+        }
+        TicketKind::UniBeCase | TicketKind::IncidentTask => {
+            let incident = ticket.incident.as_ref();
+            related.incident =
+                load_reference(client, TicketKind::Incident, incident, &mut *warn).await;
+            let change = ticket.change.as_ref();
+            related.change = load_reference(client, TicketKind::Change, change, &mut *warn).await;
+        }
     }
-    let Some(reference) = &ticket.incident else {
-        return related;
-    };
+    related
+}
+
+/// The list row of a referenced record; only the number if it cannot be loaded.
+async fn load_reference(
+    client: &ServiceNowClient,
+    kind: TicketKind,
+    reference: Option<&Reference>,
+    warn: &mut impl FnMut(String),
+) -> Option<TicketSummary> {
+    let reference = reference?;
     let fallback = || TicketSummary {
         number: reference.display_value.clone(),
         ..TicketSummary::default()
     };
-    related.incident = Some(match reference.sys_id() {
-        Some(sys_id) => client
-            .summary(TicketKind::Incident, sys_id)
-            .await
-            .unwrap_or_else(|error| {
-                warn(format!("could not load the linked incident: {error:#}"));
-                fallback()
-            }),
+    Some(match reference.sys_id() {
+        Some(sys_id) => client.summary(kind, sys_id).await.unwrap_or_else(|error| {
+            warn(format!(
+                "could not load the linked {}: {error:#}",
+                kind.noun()
+            ));
+            fallback()
+        }),
         None => fallback(),
-    });
-    related
+    })
 }
 
 /// Downloads image `index` (0-based) into a private temp file and opens it in the browser.
@@ -299,6 +338,9 @@ pub async fn categorize(
     work_note: Option<String>,
     ui: &mut impl Interaction,
 ) -> anyhow::Result<()> {
+    if !kind.supports_categorize() {
+        bail!("{} cannot be categorized", kind.plural());
+    }
     let number = normalize_number(kind, number)?;
     let ticket = client.ticket(kind, number).await?;
     let mut form = client.categorization_form(kind, &ticket.sys_id).await?;
@@ -436,6 +478,9 @@ pub async fn add_journal(
     message: Option<String>,
     ui: &mut impl Interaction,
 ) -> anyhow::Result<()> {
+    if journal == JournalKind::Comment && !kind.supports_reply() {
+        bail!("{} have no customer-visible comments", kind.plural());
+    }
     let number = normalize_number(kind, number)?;
     let ticket = client.ticket(kind, number).await?;
     let purpose = match journal {
@@ -474,6 +519,13 @@ pub async fn resolve(
     message: Option<String>,
     ui: &mut impl Interaction,
 ) -> anyhow::Result<()> {
+    if !kind.supports_resolve() {
+        bail!(
+            "{} are closed through their process (`spc {} transition`)",
+            kind.plural(),
+            kind.command()
+        );
+    }
     let number = normalize_number(kind, number)?;
     let ticket = client.ticket(kind, number).await?;
     let mut form = client.resolution_form(kind, &ticket.sys_id).await?;
@@ -536,6 +588,429 @@ pub async fn resolve(
     Ok(())
 }
 
+/// Moves a change to one of its next states. Closing first sets the close code and notes.
+pub async fn transition_change(
+    client: &ServiceNowClient,
+    number: &str,
+    target: Option<&str>,
+    code: Option<&str>,
+    message: Option<String>,
+    ui: &mut impl Interaction,
+) -> anyhow::Result<()> {
+    let kind = TicketKind::Change;
+    let number = normalize_number(kind, number)?;
+    let ticket = client.ticket(kind, number).await?;
+    let states = client.next_states(&ticket.sys_id).await?;
+    let title = ticket_title(&ticket);
+    let current = states.current_label().to_owned();
+    let transition = match target {
+        Some(target) => states.find(target)?.clone(),
+        None => {
+            if states.transitions.is_empty() {
+                ui.info(format!("{} cannot move on from {current}.", ticket.number));
+                return Ok(());
+            }
+            let default = states
+                .transitions
+                .iter()
+                .position(|transition| transition.available)
+                .unwrap_or(0);
+            let prompt = format!("Next state (now {current})");
+            match ui.pick(&prompt, states.lines(), default).await? {
+                Some(index) => states.transitions[index].clone(),
+                None => return cancelled(ui).map(|_: Option<()>| ()),
+            }
+        }
+    };
+    let label = transition.to.label().to_owned();
+    if !transition.available && !transition.closes() {
+        bail!(
+            "{} cannot move to {label}: {}",
+            ticket.number,
+            unmet(&transition)
+        );
+    }
+    if !transition.closes() && (code.is_some() || message.is_some()) {
+        bail!("a close code and close notes are only set when closing the change");
+    }
+
+    let mut lines = vec![format!("State: {current} → {label}")];
+    let mut close = Vec::new();
+    let mut notes = String::new();
+    if transition.closes() {
+        let codes = close_codes(client, ui).await;
+        let code = match code {
+            Some(code) => find_choice(&codes, "Close code", code)?.clone(),
+            None => {
+                let labels = codes.iter().map(|code| code.label().to_owned()).collect();
+                let default = codes
+                    .iter()
+                    .position(|code| code.label() == ticket.change_details.close_code)
+                    .unwrap_or(0);
+                match ui.pick("Close code", labels, default).await? {
+                    Some(index) => codes[index].clone(),
+                    None => return cancelled(ui).map(|_: Option<()>| ()),
+                }
+            }
+        };
+        let help = editor_help(
+            &title,
+            &format!("Close notes for close code \"{}\".", code.label()),
+            CommentStyle::Hash,
+        );
+        let initial = ticket.change_details.close_notes.clone();
+        let Some(text) = compose(ui, message, &initial, help, CommentStyle::Hash).await? else {
+            ui.info("Aborted: close notes are required.".to_owned());
+            return Ok(());
+        };
+        lines.push(format!("Close code: {}", code.label()));
+        close = vec![
+            (CLOSE_CODE_FIELD, code.value.clone()),
+            (CLOSE_NOTES_FIELD, text.clone()),
+        ];
+        notes = text;
+    }
+    let preview = if close.is_empty() {
+        let mut preview = format!("{title}:");
+        for line in &lines {
+            preview.push_str(&format!("\n  {line}"));
+        }
+        preview
+    } else {
+        format_preview(&title, &lines, "Close notes", &notes)
+    };
+    if !ui
+        .confirm(preview, &format!("Move this change to {label}?"))
+        .await?
+    {
+        return cancelled(ui).map(|_: Option<()>| ());
+    }
+    let mut transition = transition;
+    if !close.is_empty() {
+        client
+            .update_fields(kind, &ticket.sys_id, &close)
+            .await
+            .context("could not set the close code and close notes")?;
+        if !transition.available {
+            let states = client.next_states(&ticket.sys_id).await?;
+            transition = states.find(&transition.to.value)?.clone();
+            if !transition.available {
+                bail!(
+                    "the close code and notes were saved, but {} still cannot move to {label}: {}",
+                    ticket.number,
+                    unmet(&transition)
+                );
+            }
+        }
+    }
+    let state = client.transition(&ticket.sys_id, &transition).await?;
+    ui.info(format!("Moved {} to {}.", ticket.number, state.display()));
+    Ok(())
+}
+
+fn unmet(transition: &Transition) -> String {
+    if transition.unmet.is_empty() {
+        "the transition is not available".to_owned()
+    } else {
+        transition.unmet.join("; ")
+    }
+}
+
+/// Close codes offered by the change form, or the standard ones.
+async fn close_codes(client: &ServiceNowClient, ui: &mut impl Interaction) -> Vec<FieldChoice> {
+    match client.create_form(TicketKind::Change).await {
+        Ok(form) => {
+            let codes = form.choices_named(CLOSE_CODE_FIELD);
+            if !codes.is_empty() {
+                return codes;
+            }
+        }
+        Err(error) => ui.warn(format!(
+            "could not load the close codes ({error:#}); offering the standard ones"
+        )),
+    }
+    FALLBACK_CLOSE_CODES
+        .iter()
+        .map(|(value, label)| FieldChoice {
+            value: (*value).to_owned(),
+            label: (*label).to_owned(),
+        })
+        .collect()
+}
+
+/// Sets the actual start or end of a change (`at` or the time asked for, default now).
+pub async fn work_time(
+    client: &ServiceNowClient,
+    number: &str,
+    which: WorkTime,
+    at: Option<&str>,
+    ui: &mut impl Interaction,
+) -> anyhow::Result<()> {
+    let kind = TicketKind::Change;
+    let number = normalize_number(kind, number)?;
+    let ticket = client.ticket(kind, number).await?;
+    let label = which.label();
+    let time = match at {
+        Some(at) => time_choice(at, None)?,
+        None => loop {
+            let prompt = format!("{label} ({TIME_INPUT_HINT})");
+            let Some(text) = ui.input(&prompt, "now").await? else {
+                return cancelled(ui).map(|_: Option<()>| ());
+            };
+            match time_choice(&text, None) {
+                Ok(time) => break time,
+                Err(error) => ui.warn(format!("{error:#}")),
+            }
+        },
+    };
+    let title = ticket_title(&ticket);
+    let current = which.current(&ticket.change_details);
+    let line = if current.is_empty() {
+        format!("{label}: {}", time.label())
+    } else {
+        format!("{label}: {current} → {}", time.label())
+    };
+    if !ui
+        .confirm(
+            format!("{title}:\n  {line}"),
+            &format!("Set the {}?", label.to_lowercase()),
+        )
+        .await?
+    {
+        return cancelled(ui).map(|_: Option<()>| ());
+    }
+    let stored = client
+        .update_fields(kind, &ticket.sys_id, &[(which.field(), time.value.clone())])
+        .await?;
+    let stored = stored.get(which.field()).cloned().unwrap_or_default();
+    if stored.value != time.value {
+        ui.warn(format!(
+            "ServiceNow stored a different {}: {}",
+            label.to_lowercase(),
+            stored.display()
+        ));
+    }
+    ui.info(format!(
+        "Set {} of {} to {}.",
+        label.to_lowercase(),
+        ticket.number,
+        time.label()
+    ));
+    Ok(())
+}
+
+/// Edits a plan field of a change in the editor, starting from its current text.
+pub async fn edit_plan(
+    client: &ServiceNowClient,
+    number: &str,
+    field: Option<PlanField>,
+    message: Option<String>,
+    ui: &mut impl Interaction,
+) -> anyhow::Result<()> {
+    let kind = TicketKind::Change;
+    let number = normalize_number(kind, number)?;
+    let ticket = client.ticket(kind, number).await?;
+    let details = &ticket.change_details;
+    let field = match field {
+        Some(field) => field,
+        None => {
+            let labels = PlanField::ALL
+                .iter()
+                .map(|field| {
+                    if field.current(details).trim().is_empty() {
+                        format!("{} (empty)", field.label())
+                    } else {
+                        field.label().to_owned()
+                    }
+                })
+                .collect();
+            match ui.pick("Plan", labels, 0).await? {
+                Some(index) => PlanField::ALL[index],
+                None => return cancelled(ui).map(|_: Option<()>| ()),
+            }
+        }
+    };
+    let title = ticket_title(&ticket);
+    let current = field.current(details).trim().to_owned();
+    let help = editor_help(
+        &title,
+        &format!("{} of the change.", field.label()),
+        CommentStyle::Hash,
+    );
+    let Some(text) = compose(ui, message, &current, help, CommentStyle::Hash).await? else {
+        ui.info("Aborted: empty text.".to_owned());
+        return Ok(());
+    };
+    if text.trim() == current {
+        ui.info("No change.".to_owned());
+        return Ok(());
+    }
+    let preview = format_preview(&title, &[], field.label(), &text);
+    let prompt = format!("Save the {}?", field.label().to_lowercase());
+    if !ui.confirm(preview, &prompt).await? {
+        return cancelled(ui).map(|_: Option<()>| ());
+    }
+    client
+        .update_fields(kind, &ticket.sys_id, &[(field.field(), text)])
+        .await?;
+    ui.info(format!(
+        "Updated the {} of {}.",
+        field.label().to_lowercase(),
+        ticket.number
+    ));
+    Ok(())
+}
+
+/// Sets the planned start and end of a change; missing values are asked for.
+pub async fn schedule(
+    client: &ServiceNowClient,
+    number: &str,
+    start: Option<&str>,
+    end: Option<&str>,
+    ui: &mut impl Interaction,
+) -> anyhow::Result<()> {
+    let kind = TicketKind::Change;
+    let number = normalize_number(kind, number)?;
+    let ticket = client.ticket(kind, number).await?;
+    let stored = client
+        .record_values(kind, &ticket.sys_id, "start_date,end_date")
+        .await?;
+    let current = |name: &str| {
+        stored
+            .get(name)
+            .map(|value| value.value.clone())
+            .filter(|value| !value.is_empty())
+            .map(|value| local_display(&value))
+            .unwrap_or_default()
+    };
+    let (old_start, old_end) = (current("start_date"), current("end_date"));
+    let start_label = CreateField::PlannedStart.default_label();
+    let end_label = CreateField::PlannedEnd.default_label();
+    let Some(start) = ask_time(ui, start_label, start, &old_start, None).await? else {
+        return cancelled(ui).map(|_: Option<()>| ());
+    };
+    let Some(end) = ask_time(ui, end_label, end, &old_end, Some(&start.value)).await? else {
+        return cancelled(ui).map(|_: Option<()>| ());
+    };
+    let change = |old: &str, new: &FieldChoice| {
+        if old.is_empty() {
+            new.label().to_owned()
+        } else {
+            format!("{old} → {}", new.label())
+        }
+    };
+    let preview = format!(
+        "{}:\n  {start_label}: {}\n  {end_label}: {}",
+        ticket_title(&ticket),
+        change(&old_start, &start),
+        change(&old_end, &end)
+    );
+    if !ui.confirm(preview, "Save this schedule?").await? {
+        return cancelled(ui).map(|_: Option<()>| ());
+    }
+    client
+        .update_fields(
+            kind,
+            &ticket.sys_id,
+            &[
+                ("start_date", start.value.clone()),
+                ("end_date", end.value.clone()),
+            ],
+        )
+        .await?;
+    ui.info(format!(
+        "Scheduled {} from {} to {}.",
+        ticket.number,
+        start.label(),
+        end.label()
+    ));
+    Ok(())
+}
+
+/// A required date and time from `argument` or asked for (prefilled with `initial`).
+async fn ask_time(
+    ui: &mut impl Interaction,
+    label: &str,
+    argument: Option<&str>,
+    initial: &str,
+    after: Option<&str>,
+) -> anyhow::Result<Option<FieldChoice>> {
+    if let Some(argument) = argument {
+        return time_choice(argument, after).map(Some);
+    }
+    loop {
+        let prompt = format!("{label} ({TIME_INPUT_HINT})");
+        let Some(text) = ui.input(&prompt, initial).await? else {
+            return Ok(None);
+        };
+        match time_choice(&text, after) {
+            Ok(time) => return Ok(Some(time)),
+            Err(error) => ui.warn(format!("{error:#}")),
+        }
+    }
+}
+
+/// Creates a change prefilled from an incident or a UniBe case. The change is linked to the
+/// incident (the case's incident for cases) through `u_incident_chg`; an incident may have
+/// several changes. A case links to its one change afterwards through its `change` field.
+pub async fn create_change_from(
+    client: &ServiceNowClient,
+    kind: TicketKind,
+    number: &str,
+    mut input: CreateInput,
+    ui: &mut impl Interaction,
+) -> anyhow::Result<Option<CreatedTicket>> {
+    if !kind.supports_create_change() {
+        bail!("{} do not support creating a change", kind.plural());
+    }
+    let number = normalize_number(kind, number)?;
+    let source = client.ticket(kind, number).await?;
+    if let Some(change) = &source.change {
+        bail!(
+            "{} is already linked to change {}",
+            source.number,
+            change.display_value
+        );
+    }
+    if !images::is_valid_sys_id(&source.sys_id) {
+        bail!("{} sys_id is invalid", kind.noun());
+    }
+    input.prefill = Prefill::from_ticket(&source);
+    let Some(mut request) = prepare_create(client, TicketKind::Change, input, ui).await? else {
+        return Ok(None);
+    };
+    let incident = match kind {
+        TicketKind::Incident => Some((source.sys_id.as_str(), source.number.as_str())),
+        _ => source
+            .incident
+            .as_ref()
+            .and_then(|incident| Some((incident.sys_id()?, incident.display_value.as_str()))),
+    };
+    if let (Some(field), Some((sys_id, label))) = (TicketKind::Change.incident_field(), incident) {
+        request.link(field, "Incident", sys_id, label)?;
+    }
+    ui.info(format!(
+        "The new change will be linked to {}.",
+        ticket_title(&source)
+    ));
+    let Some(created) = submit_create(client, &request, ui).await? else {
+        return Ok(None);
+    };
+    if kind == TicketKind::UniBeCase {
+        match client
+            .link_change(kind, &source.sys_id, &created.sys_id)
+            .await
+        {
+            Ok(()) => ui.info(format!("Linked {} to {}.", source.number, created.number)),
+            Err(error) => ui.warn(format!(
+                "could not link {} to {} ({error:#}); link them in ServiceNow",
+                source.number, created.number
+            )),
+        }
+    }
+    Ok(Some(created))
+}
+
 fn capitalize(text: &str) -> String {
     let mut chars = text.chars();
     chars
@@ -565,10 +1040,10 @@ pub struct Prefill {
 }
 
 impl Prefill {
-    /// The prompt values of a new incident created from `case`.
-    pub fn from_case(case: &Ticket) -> Self {
+    /// The prompt values of a new record created from `case` (or an incident).
+    pub fn from_ticket(case: &Ticket) -> Self {
         let mut values = BTreeMap::new();
-        let mut reference = |field, reference: &Option<crate::ticket::Reference>| {
+        let mut reference = |field, reference: &Option<Reference>| {
             if let Some(reference) = reference
                 && let Some(sys_id) = reference.sys_id()
             {
@@ -691,7 +1166,7 @@ pub async fn create_incident_from_case(
     if !images::is_valid_sys_id(&case.sys_id) {
         bail!("{} sys_id is invalid", kind.noun());
     }
-    input.prefill = Prefill::from_case(&case);
+    input.prefill = Prefill::from_ticket(&case);
     let Some(request) = prepare_create(client, TicketKind::Incident, input, ui).await? else {
         return Ok(None);
     };
@@ -774,9 +1249,25 @@ async fn prepare_create(
                 }
                 continue;
             }
-            CreateField::AffectedUser => {
+            field if field.is_searched() => {
                 let suggested = input.prefill.values.get(&field);
-                choose_user(client, ui, &label, required, argument.as_deref(), suggested).await?
+                choose_searched(
+                    client,
+                    ui,
+                    field,
+                    &label,
+                    required,
+                    argument.as_deref(),
+                    suggested,
+                )
+                .await?
+            }
+            field if field.is_time() => {
+                let start = (field == CreateField::PlannedEnd)
+                    .then(|| draft.get(CreateField::PlannedStart))
+                    .flatten()
+                    .map(|start| start.value.clone());
+                choose_time(ui, &label, required, argument.as_deref(), start.as_deref()).await?
             }
             CreateField::Offering if draft.get(CreateField::Service).is_none() => continue,
             CreateField::AssignedTo if draft.get(CreateField::AssignmentGroup).is_none() => {
@@ -852,7 +1343,7 @@ pub async fn field_options(
 ) -> anyhow::Result<Vec<FieldChoice>> {
     let label = form.label(field).to_lowercase();
     let choices = match field {
-        CreateField::Channel => return Ok(form.channels()),
+        CreateField::Channel | CreateField::ChangeType => return Ok(form.choices(field)),
         CreateField::CompetenceCenter => client.competence_centers().await,
         CreateField::Service => {
             let center = draft.get(CreateField::CompetenceCenter);
@@ -875,7 +1366,12 @@ pub async fn field_options(
                 .assignable_users(form.user_qualifier(), &group.value)
                 .await
         }
-        CreateField::ShortDescription | CreateField::Description | CreateField::AffectedUser => {
+        CreateField::ShortDescription
+        | CreateField::Description
+        | CreateField::AffectedUser
+        | CreateField::ConfigurationItem
+        | CreateField::PlannedStart
+        | CreateField::PlannedEnd => {
             bail!("{label} is not chosen from a list")
         }
     }
@@ -943,10 +1439,39 @@ async fn choose(
         .map(|index| chosen(options, required, index)))
 }
 
-/// Searches active users by name and lets the user pick one.
-async fn choose_user(
+/// Records of a searched field (affected user, configuration item) whose name contains `text`.
+pub async fn search_options(
+    client: &ServiceNowClient,
+    field: CreateField,
+    text: &str,
+) -> anyhow::Result<Vec<FieldChoice>> {
+    let choices = match field {
+        CreateField::AffectedUser => client
+            .search_users(text)
+            .await
+            .context("could not search users")?,
+        CreateField::ConfigurationItem => client
+            .search_configuration_items(text)
+            .await
+            .context("could not search configuration items")?,
+        _ => bail!("{} is not searched by name", field.name()),
+    };
+    Ok(choices.iter().map(field_choice).collect())
+}
+
+/// What the search of `field` finds, for messages ("active user").
+pub fn searched_noun(field: CreateField) -> &'static str {
+    match field {
+        CreateField::ConfigurationItem => "operational configuration item",
+        _ => "active user",
+    }
+}
+
+/// Searches records by name and lets the user pick one.
+async fn choose_searched(
     client: &ServiceNowClient,
     ui: &mut impl Interaction,
+    field: CreateField,
     label: &str,
     required: bool,
     argument: Option<&str>,
@@ -955,7 +1480,12 @@ async fn choose_user(
     let mut search = argument.map(str::to_owned);
     let from_argument = search.is_some();
     if let Some(suggested) = suggested.filter(|_| !from_argument) {
-        let labels = vec![suggested.label().to_owned(), SEARCH_OTHER.to_owned()];
+        let other = if field == CreateField::AffectedUser {
+            SEARCH_OTHER.to_owned()
+        } else {
+            format!("Search another {}…", label.to_lowercase())
+        };
+        let labels = vec![suggested.label().to_owned(), other];
         match ui.pick(label, labels, 0).await? {
             Some(0) => return Ok(Some(Some(suggested.clone()))),
             Some(_) => {}
@@ -985,27 +1515,68 @@ async fn choose_user(
             }
             return Ok(Some(None));
         }
-        let users: Vec<FieldChoice> = client
-            .search_users(text)
-            .await
-            .context("could not search users")?
-            .iter()
-            .map(field_choice)
-            .collect();
-        match users.as_slice() {
-            [] => ui.warn(format!("no active user matches {text:?}")),
-            [user] if from_argument => return Ok(Some(Some(user.clone()))),
+        let found = search_options(client, field, text).await?;
+        match found.as_slice() {
+            [] => ui.warn(format!("no {} matches {text:?}", searched_noun(field))),
+            [record] if from_argument => return Ok(Some(Some(record.clone()))),
             _ => {
-                let mut labels: Vec<String> = users.iter().map(|u| u.label().to_owned()).collect();
+                let mut labels: Vec<String> = found.iter().map(|r| r.label().to_owned()).collect();
                 labels.push(SEARCH_AGAIN.to_owned());
                 match ui.pick(label, labels, 0).await? {
-                    Some(index) if index < users.len() => {
-                        return Ok(Some(Some(users[index].clone())));
+                    Some(index) if index < found.len() => {
+                        return Ok(Some(Some(found[index].clone())));
                     }
                     Some(_) => {}
                     None => return Ok(None),
                 }
             }
+        }
+    }
+}
+
+/// A typed local date and time as API value (label: local time); `after` is a value the
+/// time must follow (the planned start for the planned end).
+pub fn time_choice(input: &str, after: Option<&str>) -> anyhow::Result<FieldChoice> {
+    let value = parse_local_time(input)?;
+    if let Some(after) = after {
+        ensure_order(after, &value)?;
+    }
+    Ok(FieldChoice {
+        label: local_display(&value),
+        value,
+    })
+}
+
+/// Asks for a date and time until it is valid; the outer `None` means cancelled.
+async fn choose_time(
+    ui: &mut impl Interaction,
+    label: &str,
+    required: bool,
+    argument: Option<&str>,
+    after: Option<&str>,
+) -> anyhow::Result<Option<Option<FieldChoice>>> {
+    if let Some(argument) = argument {
+        return Ok(Some(Some(time_choice(argument, after)?)));
+    }
+    loop {
+        let prompt = if required {
+            format!("{label} ({TIME_INPUT_HINT})")
+        } else {
+            format!("{label} ({TIME_INPUT_HINT}, empty to skip)")
+        };
+        let Some(text) = ui.input(&prompt, "").await? else {
+            return Ok(None);
+        };
+        if text.trim().is_empty() {
+            if required {
+                ui.warn(format!("the {} is required", label.to_lowercase()));
+                continue;
+            }
+            return Ok(Some(None));
+        }
+        match time_choice(&text, after) {
+            Ok(choice) => return Ok(Some(Some(choice))),
+            Err(error) => ui.warn(format!("{error:#}")),
         }
     }
 }
@@ -1225,6 +1796,123 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn closing_a_change_sets_close_fields_rechecks_and_transitions() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use crate::creation::tests::{CHANGE_FORM, id};
+        let mut server = Server::new_async().await;
+        let sys_id = id(1);
+        let lookup = server
+            .mock("GET", "/api/now/table/change_request")
+            .match_query(Matcher::Any)
+            .with_body(format!(
+                r#"{{"result":[{{"sys_id":"{sys_id}","number":"CHG001","short_description":"Patch"}}]}}"#
+            ))
+            .create_async()
+            .await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = calls.clone();
+        let states = server
+            .mock(
+                "GET",
+                format!("/api/sn_chg_rest/change/{sys_id}/nextstates").as_str(),
+            )
+            .with_body_from_request(move |_| {
+                let passed = counter.fetch_add(1, Ordering::SeqCst) > 0;
+                format!(
+                    r#"{{"result":{{"state_label":{{"0":"Review","3":"Closed"}},
+                    "state_transitions":[[{{"from_state":"0","to_state":"3",
+                    "transition_available":{passed},"conditions":[{{"passed":{passed},
+                    "condition":{{"name":"Mandatory Close Code and Close Notes"}}}}]}}]]}}}}"#
+                )
+                .into_bytes()
+            })
+            .expect(2)
+            .create_async()
+            .await;
+        let form = server
+            .mock("GET", "/api/now/sp/page")
+            .match_query(Matcher::Any)
+            .with_body(CHANGE_FORM)
+            .create_async()
+            .await;
+        let close = server
+            .mock(
+                "PATCH",
+                format!("/api/now/table/change_request/{sys_id}").as_str(),
+            )
+            .match_query(Matcher::Any)
+            .match_body(Matcher::Json(serde_json::json!({
+                "close_code": "unsuccessful",
+                "close_notes": "Rolled back",
+            })))
+            .with_body(r#"{"result":{}}"#)
+            .create_async()
+            .await;
+        let transition = server
+            .mock(
+                "PATCH",
+                format!("/api/sn_chg_rest/change/{sys_id}").as_str(),
+            )
+            .match_body(Matcher::Json(serde_json::json!({"state": "closed"})))
+            .with_body(r#"{"result":{}}"#)
+            .create_async()
+            .await;
+        let read_back = server
+            .mock(
+                "GET",
+                format!("/api/now/table/change_request/{sys_id}").as_str(),
+            )
+            .match_query(Matcher::Any)
+            .with_body(r#"{"result":{"state":{"value":"3","display_value":"Closed"}}}"#)
+            .create_async()
+            .await;
+        let mut ui = Scripted {
+            picks: VecDeque::from([Some(1)]),
+            texts: VecDeque::from([Some("Rolled back".to_owned())]),
+            confirms: VecDeque::from([true]),
+            ..Scripted::default()
+        };
+
+        transition_change(
+            &client(&server),
+            "CHG001",
+            Some("closed"),
+            None,
+            None,
+            &mut ui,
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            ui.shown.iter().any(|s| s.contains("State: Review → Closed")
+                && s.contains("Close code: Unsuccessful")
+                && s.contains("Rolled back")),
+            "{:?}",
+            ui.shown
+        );
+        assert_eq!(ui.shown.last().unwrap(), "Moved CHG001 to Closed.");
+        for mock in [lookup, states, form, close, transition, read_back] {
+            mock.assert_async().await;
+        }
+
+        let mut ui = Scripted::default();
+        let error = transition_change(
+            &client(&server),
+            "CHG001",
+            Some("closed"),
+            Some("nope"),
+            Some("x".into()),
+            &mut ui,
+        )
+        .await
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("nope"), "{error:#}");
+    }
+
+    #[tokio::test]
     async fn journal_flow_composes_previews_and_sends_after_confirmation() {
         let mut server = Server::new_async().await;
         let lookup = mock_ticket(&mut server).await;
@@ -1347,9 +2035,9 @@ mod tests {
             "description": "Older text",
         }))
         .unwrap();
-        assert_eq!(Prefill::from_case(&case).description, "Use **this**.");
+        assert_eq!(Prefill::from_ticket(&case).description, "Use **this**.");
         case.u_description_html.clear();
-        assert_eq!(Prefill::from_case(&case).description, "Older text");
+        assert_eq!(Prefill::from_ticket(&case).description, "Older text");
     }
 
     fn table(server: &mut Server, path: &str, body: String) -> mockito::Mock {
@@ -1791,6 +2479,99 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn create_change_from_incident_links_the_incident_in_the_post_only() {
+        use crate::creation::tests::id;
+        let mut server = Server::new_async().await;
+        let incident = server
+            .mock("GET", "/api/now/table/incident")
+            .match_query(Matcher::Any)
+            .with_body(format!(
+                r#"{{"result":[{{"sys_id":"{}","number":"INC001","short_description":"VPN down",
+                "description":"Tunnel drops"}}]}}"#,
+                id(7)
+            ))
+            .create_async()
+            .await;
+        let form = server
+            .mock("GET", "/api/now/sp/page")
+            .match_query(Matcher::Any)
+            .with_body(
+                r#"{"result":{"form":{"table":"change_request","_fields":{
+                "short_description":{"label":"Short description","mandatory":true,"value":""}}}}}"#,
+            )
+            .create_async()
+            .await;
+        let created = server
+            .mock("POST", "/api/sn_chg_rest/v1/change")
+            .match_query(Matcher::Any)
+            .match_body(Matcher::Json(serde_json::json!({
+                "type": "normal",
+                "short_description": "VPN down",
+                "u_description_html": "<p>Tunnel drops</p>\n",
+                "u_incident_chg": id(7),
+            })))
+            .with_body(format!(
+                r#"{{"result":{{"sys_id":{{"value":"{}"}},"number":{{"value":"CHG0030042"}}}}}}"#,
+                id(9)
+            ))
+            .expect(1)
+            .create_async()
+            .await;
+        // Without options the competence center prompt is skipped.
+        let _centers = table(
+            &mut server,
+            "/api/now/table/u_competence_center",
+            String::new(),
+        )
+        .create_async()
+        .await;
+        let no_patch = server
+            .mock("PATCH", Matcher::Any)
+            .expect(0)
+            .create_async()
+            .await;
+        let mut ui = Scripted {
+            inputs: [Some("VPN down".to_owned())].into(),
+            texts: [Some("Tunnel drops".to_owned())].into(),
+            picks: [Some(0)].into(),
+            confirms: [true].into(),
+            ..Scripted::default()
+        };
+        let change = create_change_from(
+            &client(&server),
+            TicketKind::Incident,
+            "INC001",
+            CreateInput::default(),
+            &mut ui,
+        )
+        .await
+        .unwrap_or_else(|error| panic!("{error:#}: {:#?}", ui.shown))
+        .unwrap();
+        assert_eq!(change.number, "CHG0030042");
+        assert!(
+            ui.shown
+                .iter()
+                .any(|s| s.contains("will be linked to INC001")),
+            "{:?}",
+            ui.shown
+        );
+        for mock in [incident, form, created, no_patch] {
+            mock.assert_async().await;
+        }
+        assert!(
+            create_change_from(
+                &client(&server),
+                TicketKind::IncidentTask,
+                "TASK001",
+                CreateInput::default(),
+                &mut Scripted::default(),
+            )
+            .await
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
     async fn loads_related_tasks_case_and_parent_incident() {
         use crate::creation::tests::id;
         let mut server = Server::new_async().await;
@@ -1807,6 +2588,15 @@ mod tests {
             .with_body(r#"{"result":[{"number":"UniBe001"},{"number":"UniBe002"}]}"#)
             .create_async()
             .await;
+        let changes = server
+            .mock("GET", "/api/now/table/change_request")
+            .match_query(Matcher::UrlEncoded(
+                "sysparm_query".into(),
+                format!("u_incident_chg={}^ORDERBYnumber", id(7)),
+            ))
+            .with_body(r#"{"result":[{"number":"CHG001"}]}"#)
+            .create_async()
+            .await;
         let parent = server
             .mock("GET", "/api/now/table/incident")
             .match_query(Matcher::UrlEncoded(
@@ -1814,6 +2604,7 @@ mod tests {
                 format!("sys_id={}", id(7)),
             ))
             .with_body(r#"{"result":[{"number":"INC001","state":"New"}]}"#)
+            .expect(2)
             .create_async()
             .await;
         let client = client(&server);
@@ -1827,7 +2618,7 @@ mod tests {
         })
         .await;
         let numbers: Vec<_> = related.rows().iter().map(|(_, row)| &row.number).collect();
-        assert_eq!(numbers, ["UniBe001", "TASK001", "TASK002"]);
+        assert_eq!(numbers, ["UniBe001", "TASK001", "TASK002", "CHG001"]);
         assert_eq!(
             warnings,
             ["2 UniBe cases are linked to INC001; showing the first"]
@@ -1849,7 +2640,31 @@ mod tests {
             ("INC001", "New")
         );
         assert_eq!(warnings.len(), 1);
-        for mock in [tasks, cases, parent] {
+
+        let change_cases = server
+            .mock("GET", "/api/now/table/sn_customerservice_unibe_case")
+            .match_query(Matcher::UrlEncoded(
+                "sysparm_query".into(),
+                format!("change={}^ORDERBYnumber", id(8)),
+            ))
+            .with_body(r#"{"result":[{"number":"UniBe003"}]}"#)
+            .create_async()
+            .await;
+        let change: Ticket = serde_json::from_str(&format!(
+            r#"{{"sys_id":"{}","number":"CHG001","u_incident_chg":{{"display_value":"INC001",
+            "link":"https://x/api/now/table/incident/{}"}}}}"#,
+            id(8),
+            id(7)
+        ))
+        .unwrap();
+        let related = load_related(&client, TicketKind::Change, &change, &mut |w| {
+            warnings.push(w)
+        })
+        .await;
+        let numbers: Vec<_> = related.rows().iter().map(|(_, row)| &row.number).collect();
+        assert_eq!(numbers, ["INC001", "UniBe003"]);
+        assert_eq!(warnings.len(), 1);
+        for mock in [tasks, cases, changes, change_cases, parent] {
             mock.assert_async().await;
         }
     }
