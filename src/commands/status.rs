@@ -34,6 +34,8 @@ struct Assignments {
     group_tasks: Vec<TicketSummary>,
     changes: Vec<TicketSummary>,
     group_changes: Vec<TicketSummary>,
+    change_tasks: Vec<TicketSummary>,
+    group_change_tasks: Vec<TicketSummary>,
     /// Incidents and cases (yours or your groups') with an unanswered customer reply; loaded
     /// separately so replies beyond the list limits are not missed.
     replies: Vec<(TicketKind, TicketSummary)>,
@@ -58,6 +60,8 @@ impl Assignments {
             (TicketKind::IncidentTask, &self.group_tasks),
             (TicketKind::Change, &self.changes),
             (TicketKind::Change, &self.group_changes),
+            (TicketKind::ChangeTask, &self.change_tasks),
+            (TicketKind::ChangeTask, &self.group_change_tasks),
         ];
         let replies = self.replies.iter().map(|(kind, ticket)| (*kind, ticket));
         let others = lists
@@ -194,6 +198,8 @@ async fn load_assignments(client: &ServiceNowClient) -> anyhow::Result<Assignmen
         group_tasks,
         changes,
         group_changes,
+        change_tasks,
+        group_change_tasks,
         reply_incidents,
         reply_cases,
     ) = tokio::try_join!(
@@ -247,6 +253,18 @@ async fn load_assignments(client: &ServiceNowClient) -> anyhow::Result<Assignmen
         },
         async {
             client
+                .list(TicketKind::ChangeTask, &personal_query, request)
+                .await
+                .context("failed to load assigned change tasks")
+        },
+        async {
+            client
+                .group_assignments(TicketKind::ChangeTask, &groups, id, LIST_LIMIT)
+                .await
+                .context("failed to load group change tasks")
+        },
+        async {
+            client
                 .reply_pending(TicketKind::Incident, &groups, id, LIST_LIMIT)
                 .await
                 .context("failed to load incidents with customer replies")
@@ -277,6 +295,8 @@ async fn load_assignments(client: &ServiceNowClient) -> anyhow::Result<Assignmen
         group_tasks,
         changes,
         group_changes,
+        change_tasks,
+        group_change_tasks,
         replies,
         attention: Vec::new(),
     })
@@ -451,6 +471,18 @@ fn format_status(
             ("Assigned Changes", assignments.changes.as_slice(), false),
             ("Group Changes", assignments.group_changes.as_slice(), true),
         ),
+        (
+            (
+                "Assigned Change Tasks",
+                assignments.change_tasks.as_slice(),
+                false,
+            ),
+            (
+                "Group Change Tasks",
+                assignments.group_change_tasks.as_slice(),
+                true,
+            ),
+        ),
     ];
     // Header (2 lines), blank lines between sections, and the refresh line (2) stay on screen.
     // Part 0 is the full-width attention section, then one part per pair (two when narrow).
@@ -529,6 +561,8 @@ mod tests {
             group_tasks: Vec::new(),
             changes: Vec::new(),
             group_changes: Vec::new(),
+            change_tasks: Vec::new(),
+            group_change_tasks: Vec::new(),
             replies: Vec::new(),
             attention: Vec::new(),
         }
@@ -554,6 +588,7 @@ mod tests {
             ("sn_customerservice_unibe_case", "UniBe001"),
             ("incident_task", "TASK001"),
             ("change_request", "CHG001"),
+            ("change_task", "CTASK001"),
         ] {
             lists.push(
                 server
@@ -595,6 +630,7 @@ mod tests {
         assert_eq!(assignments.cases[0].number, "UniBe001");
         assert_eq!(assignments.tasks[0].number, "TASK001");
         assert_eq!(assignments.changes[0].number, "CHG001");
+        assert_eq!(assignments.change_tasks[0].number, "CTASK001");
         assert!(assignments.group_incidents.is_empty());
         identity.assert_async().await;
         memberships.assert_async().await;
@@ -626,6 +662,7 @@ mod tests {
             "sn_customerservice_unibe_case",
             "incident_task",
             "change_request",
+            "change_task",
         ] {
             for (query, number) in [
                 (
@@ -674,6 +711,8 @@ mod tests {
         assert_eq!(result.group_tasks[0].number, "Group");
         assert_eq!(result.changes[0].number, "Personal");
         assert_eq!(result.group_changes[0].number, "Group");
+        assert_eq!(result.change_tasks[0].number, "Personal");
+        assert_eq!(result.group_change_tasks[0].number, "Group");
         assert_eq!(result.replies.len(), 2);
         assert_eq!(result.replies[1].0, TicketKind::UniBeCase);
         assert!(result.replies[0].1.tracking.reply_pending);

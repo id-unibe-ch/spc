@@ -35,7 +35,7 @@ use crate::saved_lists::{SavedList, Source, SourceKind};
 use crate::seen::Seen;
 use crate::ticket::{ListRequest, ListedTicket, Related, Ticket, TicketKind, TicketSummary};
 
-pub const KINDS: [TicketKind; 4] = TicketKind::ALL;
+pub const KINDS: [TicketKind; 5] = TicketKind::ALL;
 pub const PAGE_SIZE: u32 = 50;
 /// Load the next page once the selection is this close to the last loaded row.
 pub const PREFETCH_ROWS: usize = 5;
@@ -1062,7 +1062,7 @@ impl App {
         let unsupported = match action {
             Action::Reply => (!kind.supports_reply()).then_some("replies"),
             Action::Categorize => (!kind.supports_categorize()).then_some("categorization"),
-            Action::CreateTask => (kind != TicketKind::Incident).then_some("creating tasks"),
+            Action::CreateTask => kind.task_kind().is_none().then_some("creating tasks"),
             Action::CreateIncident => {
                 (kind != TicketKind::UniBeCase).then_some("creating an incident")
             }
@@ -1136,7 +1136,7 @@ impl App {
                     actions::assignment_group(client, kind, &number, None, &mut ui).await
                 }
                 Action::CreateTask => {
-                    actions::create_task(client, &number, CreateInput::default(), &mut ui)
+                    actions::create_task(client, kind, &number, CreateInput::default(), &mut ui)
                         .await
                         .map(drop)
                 }
@@ -1226,10 +1226,11 @@ impl App {
             SourceKind::Single(kind) => kind,
             _ => self.list().selected().map_or(KINDS[0], |row| row.kind),
         };
-        if !kind.supports_create() {
+        if let Some((parent, _)) = kind.parent() {
             self.warn(format!(
-                "{} are created from their incident: select it and press T",
-                kind.plural()
+                "{} are created from their {}: select it and press T",
+                kind.plural(),
+                parent.noun()
             ));
             return;
         }
@@ -2175,7 +2176,7 @@ mod tests {
             .mock("GET", "/api/now/table/task")
             .match_query(Matcher::UrlEncoded(
                 "sysparm_query".into(),
-                "active=true^sys_class_nameINincident,sn_customerservice_unibe_case,incident_task,change_request^ORDERBYDESCnumber".into(),
+                "active=true^sys_class_nameINincident,sn_customerservice_unibe_case,incident_task,change_request,change_task^ORDERBYDESCnumber".into(),
             ))
             .with_body(r#"{"result":[{"sys_class_name":{"value":"incident","display_value":"Incident"},"number":{"value":"INC0000000","display_value":"INC0000000"}},{"sys_class_name":{"value":"sn_customerservice_unibe_case","display_value":"UniBe0001"},"number":{"value":"UniBe0001","display_value":"UniBe0001"}}]}"#)
             .create_async()
@@ -2310,10 +2311,9 @@ mod tests {
         } else {
             panic!("expected filter dialog");
         }
-        app.handle(key(KeyCode::Enter));
-        app.handle(key(KeyCode::Enter));
-        app.handle(key(KeyCode::Enter));
-        app.handle(key(KeyCode::Enter));
+        for _ in 0..5 {
+            app.handle(key(KeyCode::Enter));
+        }
         app.handle(key(KeyCode::Char('a')));
         assert_eq!(app.list().query.ticket_type, None);
         assert!(!app.list().query.filters.contains_key(&Column::State));
@@ -2339,29 +2339,36 @@ mod tests {
     async fn task_rows_refuse_unsupported_actions() {
         let server = Server::new_async().await;
         let (mut app, _rx) = app(&server);
-        app.kind = kind_index(TicketKind::IncidentTask);
-        app.lists[app.kind].rows.push(ListedTicket::from_summary(
-            TicketKind::IncidentTask,
-            TicketSummary {
-                number: "TASK001".into(),
-                ..TicketSummary::default()
-            },
-        ));
-        app.lists[app.kind].table.select(Some(0));
-        for (code, warning) in [
-            ('R', "incident tasks do not support replies"),
-            ('c', "incident tasks do not support categorization"),
-            ('I', "incident tasks do not support creating an incident"),
-            ('T', "incident tasks do not support creating tasks"),
-            ('C', "incident tasks do not support creating a change"),
-            (
-                'n',
-                "incident tasks are created from their incident: select it and press T",
-            ),
+        for (kind, number, parent) in [
+            (TicketKind::IncidentTask, "TASK001", "incident"),
+            (TicketKind::ChangeTask, "CTASK001", "change"),
         ] {
-            app.handle(key(KeyCode::Char(code)));
-            assert_eq!(app.status, Some(Note::Warning(warning.into())));
-            assert!(app.action.is_none() && app.modal.is_none());
+            app.kind = kind_index(kind);
+            app.lists[app.kind].rows.push(ListedTicket::from_summary(
+                kind,
+                TicketSummary {
+                    number: number.into(),
+                    ..TicketSummary::default()
+                },
+            ));
+            app.lists[app.kind].table.select(Some(0));
+            let plural = kind.plural();
+            for (code, warning) in [
+                ('R', format!("{plural} do not support replies")),
+                ('c', format!("{plural} do not support categorization")),
+                ('I', format!("{plural} do not support creating an incident")),
+                ('T', format!("{plural} do not support creating tasks")),
+                ('C', format!("{plural} do not support creating a change")),
+                ('t', format!("{plural} do not support state transitions")),
+                (
+                    'n',
+                    format!("{plural} are created from their {parent}: select it and press T"),
+                ),
+            ] {
+                app.handle(key(KeyCode::Char(code)));
+                assert_eq!(app.status, Some(Note::Warning(warning)));
+                assert!(app.action.is_none() && app.modal.is_none());
+            }
         }
     }
 

@@ -1090,6 +1090,19 @@ impl ServiceNowClient {
             .await
     }
 
+    /// Tasks of `task_kind` (incident or change tasks) of the parent record `parent_sys_id`.
+    pub async fn tasks_of(
+        &self,
+        task_kind: TicketKind,
+        parent_sys_id: &str,
+    ) -> anyhow::Result<Vec<TicketSummary>> {
+        let (parent, field) = task_kind
+            .parent()
+            .with_context(|| format!("{} have no parent record", task_kind.plural()))?;
+        self.linked_to(task_kind, field, parent, parent_sys_id)
+            .await
+    }
+
     /// Records of `kind` whose reference `field` points to the `target` record `target_sys_id`.
     async fn linked_to(
         &self,
@@ -1620,7 +1633,7 @@ mod tests {
             .match_query(Matcher::AllOf(vec![
                 Matcher::UrlEncoded(
                     "sysparm_query".into(),
-                    "active=true^assigned_toDYNAMICabc^sys_class_nameINincident,sn_customerservice_unibe_case,incident_task,change_request^ORDERBYDESCnumber"
+                    "active=true^assigned_toDYNAMICabc^sys_class_nameINincident,sn_customerservice_unibe_case,incident_task,change_request,change_task^ORDERBYDESCnumber"
                         .into(),
                 ),
                 Matcher::UrlEncoded("sysparm_offset".into(), "50".into()),

@@ -81,7 +81,9 @@ impl IncidentCommand {
     pub async fn run(self) -> anyhow::Result<()> {
         match self.action {
             IncidentAction::Ticket(action) => action.run(TicketKind::Incident).await,
-            IncidentAction::CreateTask(args) => args.run().await,
+            IncidentAction::CreateTask(args) => {
+                args.task.run(TicketKind::Incident, &args.number).await
+            }
             IncidentAction::CreateChange(args) => args.run(TicketKind::Incident).await,
         }
     }
@@ -145,6 +147,8 @@ pub enum ChangeAction {
     Plan(PlanArgs),
     /// Set the planned start and end
     Schedule(ScheduleArgs),
+    /// Create a task of a change for another group (always shows a preview)
+    CreateTask(CreateChangeTaskArgs),
 }
 
 impl ChangeCommand {
@@ -162,12 +166,13 @@ impl ChangeCommand {
             ChangeAction::Finish(args) => return args.run(WorkTime::Finish).await,
             ChangeAction::Plan(args) => return args.run().await,
             ChangeAction::Schedule(args) => return args.run().await,
+            ChangeAction::CreateTask(args) => return args.run().await,
         };
         action.run(kind).await
     }
 }
 
-/// `spc task`: the actions incident tasks support.
+/// `spc task` and `spc change-task`: the actions incident and change tasks support.
 #[derive(Debug, Args)]
 pub struct TaskCommand {
     #[command(subcommand)]
@@ -176,9 +181,9 @@ pub struct TaskCommand {
 
 #[derive(Debug, Subcommand)]
 pub enum TaskAction {
-    /// List active incident tasks, newest first; filter, search, and sort with options
+    /// List active tasks, newest first; filter, search, and sort with options
     List(ListArgs),
-    /// Show a single incident task and its incident
+    /// Show a single task and the record it belongs to
     Show(ShowArgs),
     /// Change the assignment group of a task
     AssignmentGroup(AssignmentGroupArgs),
@@ -186,12 +191,12 @@ pub enum TaskAction {
     AssignedTo(AssignedToArgs),
     /// Add an internal work note (opens $VISUAL/$EDITOR)
     WorkNote(WorkNoteArgs),
-    /// Close a task with a closing state and notes
+    /// Close a task with a closing state or close code and notes
     Resolve(ResolveArgs),
 }
 
 impl TaskCommand {
-    pub async fn run(self) -> anyhow::Result<()> {
+    pub async fn run(self, kind: TicketKind) -> anyhow::Result<()> {
         let action = match self.action {
             TaskAction::List(args) => TicketAction::List(args),
             TaskAction::Show(args) => TicketAction::Show(args),
@@ -200,7 +205,7 @@ impl TaskCommand {
             TaskAction::WorkNote(args) => TicketAction::WorkNote(args),
             TaskAction::Resolve(args) => TicketAction::Resolve(args),
         };
-        action.run(TicketKind::IncidentTask).await
+        action.run(kind).await
     }
 }
 
@@ -562,7 +567,7 @@ impl ShowArgs {
                 }
                 println!();
                 print!("{}", format_description(&ticket, &images, styled));
-                if kind.supports_change_process() {
+                if kind.shows_close_sections() {
                     print!("{}", render_markdown(&change_sections(&ticket), styled));
                     if let Some(states) = &next_states {
                         print!("{}", render_markdown(&next_states_section(states), styled));
@@ -796,7 +801,7 @@ async fn add_journal(
 pub struct ResolveArgs {
     /// Ticket number (e.g. INC0012345 or UniBe0003963)
     pub number: String,
-    /// Resolution code (closing state for tasks), value or label (skips the picker)
+    /// Resolution code (closing state for incident tasks), value or label (skips the picker)
     #[arg(long, value_name = "CODE")]
     pub code: Option<String>,
     /// Resolution notes (skips the editor; a preview is still shown)
@@ -1074,6 +1079,35 @@ impl ScheduleArgs {
 pub struct CreateTaskArgs {
     /// Incident number (e.g. INC0012345)
     pub number: String,
+    #[command(flatten)]
+    pub task: TaskFieldArgs,
+}
+
+#[derive(Debug, Args)]
+pub struct CreateChangeTaskArgs {
+    /// Change number (e.g. CHG0012345)
+    pub number: String,
+    /// Type of the task: planning, implementation, testing, or review (value or label)
+    #[arg(long = "type", value_name = "TYPE")]
+    pub task_type: Option<String>,
+    #[command(flatten)]
+    pub task: TaskFieldArgs,
+}
+
+impl CreateChangeTaskArgs {
+    pub async fn run(mut self) -> anyhow::Result<()> {
+        if let Some(task_type) = self.task_type {
+            self.task
+                .values
+                .push((CreateField::ChangeTaskType, task_type));
+        }
+        self.task.run(TicketKind::Change, &self.number).await
+    }
+}
+
+/// Values of a new task given on the command line.
+#[derive(Debug, Args)]
+pub struct TaskFieldArgs {
     /// Short description (single line)
     #[arg(long, short = 's', value_name = "TEXT")]
     pub short_description: Option<String>,
@@ -1086,25 +1120,31 @@ pub struct CreateTaskArgs {
     /// Assignee, a member of the group (name or sys_id)
     #[arg(long, value_name = "NAME")]
     pub assigned_to: Option<String>,
+    /// Further values set by the parent's command (e.g. the change task type).
+    #[arg(skip)]
+    pub values: Vec<(CreateField, String)>,
 }
 
-impl CreateTaskArgs {
-    pub async fn run(self) -> anyhow::Result<()> {
-        require_terminal(interactive_terminal(), "create the incident task")?;
-        let values = [
+impl TaskFieldArgs {
+    /// Creates a task of the `parent` record `number`.
+    async fn run(self, parent: TicketKind, number: &str) -> anyhow::Result<()> {
+        let noun = parent.task_kind().map_or("task", TicketKind::noun);
+        require_terminal(interactive_terminal(), &format!("create the {noun}"))?;
+        let mut values: Vec<_> = [
             (CreateField::AssignmentGroup, self.group),
             (CreateField::AssignedTo, self.assigned_to),
         ]
         .into_iter()
         .filter_map(|(field, value)| value.map(|value| (field, value)))
         .collect();
+        values.extend(self.values);
         let input = actions::CreateInput {
             short_description: self.short_description,
             description: self.description,
-            values,
+            values: values.into_iter().collect(),
             ..actions::CreateInput::default()
         };
-        actions::create_task(&client()?, &self.number, input, &mut Terminal).await?;
+        actions::create_task(&client()?, parent, number, input, &mut Terminal).await?;
         Ok(())
     }
 }
@@ -1266,8 +1306,11 @@ fn metadata_rows(
         if !kind.has_caller() {
             rows.retain(|(label, _)| *label != "Caller");
         }
-        if kind == TicketKind::IncidentTask {
+        if kind.parent().is_some() {
             rows.retain(|(label, _)| TASK_ROWS.contains(label));
+        }
+        if kind == TicketKind::ChangeTask {
+            rows.extend(change_task_rows(ticket));
         }
     }
     if let Some(attention) = attention {
@@ -1319,7 +1362,26 @@ fn change_rows(ticket: &Ticket) -> Vec<(&'static str, String)> {
     rows
 }
 
-/// The plans and close notes of a change as Markdown sections (empty ones are left out).
+/// Detail fields only change tasks have, appended to the task rows.
+fn change_task_rows(ticket: &Ticket) -> Vec<(&'static str, String)> {
+    let task = &ticket.change_task;
+    let mut rows = vec![
+        ("Type", text_or(&task.change_task_type, "-")),
+        ("Planned start", text_or(&task.planned_start_date, "-")),
+        ("Planned end", text_or(&task.planned_end_date, "-")),
+    ];
+    if task.on_hold {
+        rows.push(("On hold", text_or(&task.on_hold_reason, "Yes")));
+    }
+    let close_code = &ticket.change_details.close_code;
+    if !close_code.is_empty() {
+        rows.push(("Close code", close_code.clone()));
+    }
+    rows
+}
+
+/// The plans and close notes of a change (or change task) as Markdown sections (empty ones
+/// are left out).
 pub fn change_sections(ticket: &Ticket) -> String {
     let change = &ticket.change_details;
     let mut markdown = String::new();
@@ -1347,7 +1409,7 @@ pub fn next_states_section(states: &[String]) -> String {
     markdown
 }
 
-/// Detail fields an incident task has; the incident is listed under "Related".
+/// Detail fields incident and change tasks have; the parent is listed under "Related".
 const TASK_ROWS: [&str; 7] = [
     "Number",
     "Short description",
@@ -1476,6 +1538,7 @@ mod tests {
             (TicketKind::Incident, "incident"),
             (TicketKind::UniBeCase, "sn_customerservice_unibe_case"),
             (TicketKind::IncidentTask, "incident_task"),
+            (TicketKind::ChangeTask, "change_task"),
         ] {
             let url = ticket_browser_url(&base, kind, &ticket).unwrap();
             assert_eq!(url.path(), "/sp");
@@ -1604,6 +1667,44 @@ mod tests {
         assert!(sections.contains("## Close notes\n\nDone"), "{sections}");
         assert!(!sections.contains("Test plan"), "{sections}");
         assert!(!sections.contains("Justification"), "{sections}");
+    }
+
+    #[test]
+    fn change_task_shows_task_rows_type_hold_and_close_fields() {
+        let ticket: Ticket = serde_json::from_str(
+            r#"{"number":"CTASK001","short_description":"Swap","state":"Closed",
+                "priority":"4 - Low","impact":"3 - Low","change_task_type":"Implementation",
+                "planned_start_date":"23.12.2026 09:00:00","on_hold":"true",
+                "on_hold_reason":"Awaiting vendor","close_code":"Successful",
+                "close_notes":"Swapped","change_request":{"display_value":"CHG001",
+                "link":"https://x/api/now/table/change_request/0123456789abcdef0123456789abcdef"}}"#,
+        )
+        .unwrap();
+        let rows = metadata_rows(TicketKind::ChangeTask, &ticket, None);
+        let labels: Vec<_> = rows.iter().map(|(label, _)| *label).collect();
+        assert_eq!(
+            labels,
+            [
+                "Number",
+                "Short description",
+                "State",
+                "Priority",
+                "Opened by",
+                "Assigned to",
+                "Assignment group",
+                "Type",
+                "Planned start",
+                "Planned end",
+                "On hold",
+                "Close code",
+            ]
+        );
+        assert_eq!(rows[10].1, "Awaiting vendor");
+        assert_eq!(
+            ticket.change_request.as_ref().unwrap().display_value,
+            "CHG001"
+        );
+        assert!(change_sections(&ticket).contains("## Close notes\n\nSwapped"));
     }
 
     #[test]
