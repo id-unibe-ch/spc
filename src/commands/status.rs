@@ -30,6 +30,8 @@ struct Assignments {
     group_cases: Vec<TicketSummary>,
     tasks: Vec<TicketSummary>,
     group_tasks: Vec<TicketSummary>,
+    changes: Vec<TicketSummary>,
+    group_changes: Vec<TicketSummary>,
 }
 
 #[derive(Debug, Args)]
@@ -134,7 +136,16 @@ async fn load_assignments(client: &ServiceNowClient) -> anyhow::Result<Assignmen
         }),
     );
     let request = ListRequest::new(LIST_LIMIT, 0)?;
-    let (incidents, cases, group_incidents, group_cases, tasks, group_tasks) = tokio::try_join!(
+    let (
+        incidents,
+        cases,
+        group_incidents,
+        group_cases,
+        tasks,
+        group_tasks,
+        changes,
+        group_changes,
+    ) = tokio::try_join!(
         async {
             client
                 .list(TicketKind::Incident, &personal_query, request)
@@ -170,6 +181,18 @@ async fn load_assignments(client: &ServiceNowClient) -> anyhow::Result<Assignmen
                 .group_assignments(TicketKind::IncidentTask, &groups, id, LIST_LIMIT)
                 .await
                 .context("failed to load group incident tasks")
+        },
+        async {
+            client
+                .list(TicketKind::Change, &personal_query, request)
+                .await
+                .context("failed to load assigned changes")
+        },
+        async {
+            client
+                .group_assignments(TicketKind::Change, &groups, id, LIST_LIMIT)
+                .await
+                .context("failed to load group changes")
         }
     )?;
     Ok(Assignments {
@@ -180,6 +203,8 @@ async fn load_assignments(client: &ServiceNowClient) -> anyhow::Result<Assignmen
         group_cases,
         tasks,
         group_tasks,
+        changes,
+        group_changes,
     })
 }
 
@@ -348,6 +373,10 @@ fn format_status(
                 true,
             ),
         ),
+        (
+            ("Assigned Changes", assignments.changes.as_slice(), false),
+            ("Group Changes", assignments.group_changes.as_slice(), true),
+        ),
     ];
     // Header (2 lines), blank lines between pairs, and the refresh line (2) stay on screen.
     let rows = |index: usize| match terminal_height {
@@ -417,6 +446,8 @@ mod tests {
             group_cases: Vec::new(),
             tasks: Vec::new(),
             group_tasks: Vec::new(),
+            changes: Vec::new(),
+            group_changes: Vec::new(),
         }
     }
 
@@ -439,6 +470,7 @@ mod tests {
             ("incident", "INC001"),
             ("sn_customerservice_unibe_case", "UniBe001"),
             ("incident_task", "TASK001"),
+            ("change_request", "CHG001"),
         ] {
             lists.push(
                 server
@@ -464,6 +496,7 @@ mod tests {
         assert_eq!(assignments.incidents[0].number, "INC001");
         assert_eq!(assignments.cases[0].number, "UniBe001");
         assert_eq!(assignments.tasks[0].number, "TASK001");
+        assert_eq!(assignments.changes[0].number, "CHG001");
         assert!(assignments.group_incidents.is_empty());
         identity.assert_async().await;
         memberships.assert_async().await;
@@ -490,7 +523,12 @@ mod tests {
             .create_async()
             .await;
         let mut requests = Vec::new();
-        for table in ["incident", "sn_customerservice_unibe_case", "incident_task"] {
+        for table in [
+            "incident",
+            "sn_customerservice_unibe_case",
+            "incident_task",
+            "change_request",
+        ] {
             for (query, number) in [
                 (
                     "active=true^assigned_toINuser1^ORDERBYDESCnumber",
@@ -521,6 +559,8 @@ mod tests {
         assert_eq!(result.group_cases[0].number, "Group");
         assert_eq!(result.tasks[0].number, "Personal");
         assert_eq!(result.group_tasks[0].number, "Group");
+        assert_eq!(result.changes[0].number, "Personal");
+        assert_eq!(result.group_changes[0].number, "Group");
         identity.assert_async().await;
         membership.assert_async().await;
         for request in requests {
@@ -639,7 +679,8 @@ mod tests {
         assert!(output.contains("Assigned Incidents"));
         assert!(output.contains("Group Incidents"));
         assert!(output.contains("Group Incident Tasks"));
-        assert!(output.contains("+16 more"));
+        assert!(output.contains("Group Changes"));
+        assert!(output.contains("+17 more"), "{output}");
         let narrow = format_status(&assignments, "https://portal.example", 60, Some(40), None);
         assert!(narrow.lines().count() <= 40);
         assert!(narrow.contains("Group Incident Tasks"));

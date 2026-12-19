@@ -22,6 +22,7 @@ use super::picker::{Item, Picker, PickerOutcome, TextInput};
 use crate::actions::{self, CreateInput, load_activity, load_images, load_related};
 use crate::activity::ActivityEntry;
 use crate::assignment::Choice;
+use crate::change::WorkTime;
 use crate::client::{CurrentUser, ServiceNowClient};
 use crate::creation::{CreateField, CreateForm, CreatedTicket};
 use crate::editor::CommentStyle;
@@ -32,7 +33,7 @@ use crate::resolution::{FieldChoice, fallback_states};
 use crate::saved_lists::{SavedList, Source, SourceKind};
 use crate::ticket::{ListRequest, ListedTicket, Related, Ticket, TicketKind, TicketSummary};
 
-pub const KINDS: [TicketKind; 3] = TicketKind::ALL;
+pub const KINDS: [TicketKind; 4] = TicketKind::ALL;
 pub const PAGE_SIZE: u32 = 50;
 /// Load the next page once the selection is this close to the last loaded row.
 pub const PREFETCH_ROWS: usize = 5;
@@ -89,8 +90,9 @@ pub enum Message {
         field: CreateField,
         result: anyhow::Result<Vec<FieldChoice>>,
     },
-    CreateUserSearchDue {
+    CreateSearchDue {
         generation: u64,
+        field: CreateField,
         text: String,
     },
     CreateDescription(anyhow::Result<Option<String>>),
@@ -176,6 +178,8 @@ pub struct Detail {
     pub activity: Vec<ActivityEntry>,
     pub images: Vec<ImageRef>,
     pub related: Related,
+    /// The possible next states of a change.
+    pub next_states: Option<Vec<String>>,
     pub warnings: Vec<String>,
 }
 
@@ -244,6 +248,12 @@ enum Action {
     AssignmentGroup,
     CreateTask,
     CreateIncident,
+    CreateChange,
+    Transition,
+    Plan,
+    Schedule,
+    WorkStart,
+    WorkFinish,
 }
 
 pub struct Compose {
@@ -1004,6 +1014,14 @@ impl App {
             Action::CreateIncident => {
                 (kind != TicketKind::UniBeCase).then_some("creating an incident")
             }
+            Action::CreateChange => (!kind.supports_create_change()).then_some("creating a change"),
+            Action::Resolve => (!kind.supports_resolve()).then_some("resolving (press t)"),
+            Action::Transition => (!kind.supports_change_process()).then_some("state transitions"),
+            Action::Plan => (!kind.supports_change_process()).then_some("plans"),
+            Action::Schedule => (!kind.supports_change_process()).then_some("schedules"),
+            Action::WorkStart | Action::WorkFinish => {
+                (!kind.supports_change_process()).then_some("actual start and end times")
+            }
             _ => None,
         };
         if let Some(what) = unsupported {
@@ -1020,6 +1038,12 @@ impl App {
             Action::AssignmentGroup => "assignment group",
             Action::CreateTask => "create task for",
             Action::CreateIncident => "create incident for",
+            Action::CreateChange => "create change for",
+            Action::Transition => "transition",
+            Action::Plan => "plan",
+            Action::Schedule => "schedule",
+            Action::WorkStart => "start",
+            Action::WorkFinish => "finish",
         };
         self.action = Some(format!("{label} {number}"));
         self.status = None;
@@ -1072,6 +1096,26 @@ impl App {
                 )
                 .await
                 .map(drop),
+                Action::CreateChange => actions::create_change_from(
+                    client,
+                    kind,
+                    &number,
+                    CreateInput::default(),
+                    &mut ui,
+                )
+                .await
+                .map(drop),
+                Action::Transition => {
+                    actions::transition_change(client, &number, None, None, None, &mut ui).await
+                }
+                Action::Plan => actions::edit_plan(client, &number, None, None, &mut ui).await,
+                Action::Schedule => actions::schedule(client, &number, None, None, &mut ui).await,
+                Action::WorkStart => {
+                    actions::work_time(client, &number, WorkTime::Start, None, &mut ui).await
+                }
+                Action::WorkFinish => {
+                    actions::work_time(client, &number, WorkTime::Finish, None, &mut ui).await
+                }
             };
             Self::send(
                 &tx,
@@ -1183,7 +1227,7 @@ impl App {
         });
     }
 
-    fn create_user_query(&self, dialog: &mut CreateDialog, text: String) {
+    fn create_query(&self, dialog: &mut CreateDialog, field: CreateField, text: String) {
         dialog.generation += 1;
         let generation = dialog.generation;
         let Some(open) = dialog.picker.as_mut() else {
@@ -1191,7 +1235,7 @@ impl App {
         };
         if text.chars().count() < MIN_USER_SEARCH {
             open.picker.set_items(Vec::new());
-            open.picker.hint = Some(super::create::USER_SEARCH_HINT.to_owned());
+            open.picker.hint = Some(super::create::SEARCH_HINT.to_owned());
             return;
         }
         open.picker.loading = true;
@@ -1199,26 +1243,30 @@ impl App {
         let tx = self.tx.clone();
         tokio::spawn(async move {
             tokio::time::sleep(USER_SEARCH_DELAY).await;
-            Self::send(&tx, Message::CreateUserSearchDue { generation, text });
+            Self::send(
+                &tx,
+                Message::CreateSearchDue {
+                    generation,
+                    field,
+                    text,
+                },
+            );
         });
     }
 
-    fn create_search_users(&mut self, generation: u64, text: String) {
+    fn create_search(&mut self, generation: u64, field: CreateField, text: String) {
         if self.create_dialog().map(|dialog| dialog.generation) != Some(generation) {
             return;
         }
         let client = self.client.clone();
         let tx = self.tx.clone();
         tokio::spawn(async move {
-            let result = client
-                .search_users(&text)
-                .await
-                .map(|users| users.iter().map(actions::field_choice).collect());
+            let result = actions::search_options(&client, field, &text).await;
             Self::send(
                 &tx,
                 Message::CreateOptionsLoaded {
                     generation,
-                    field: CreateField::AffectedUser,
+                    field,
                     result,
                 },
             );
@@ -1231,7 +1279,7 @@ impl App {
             CreateOutcome::None => {}
             CreateOutcome::LoadForm => self.load_create_form(&mut dialog),
             CreateOutcome::LoadOptions(field) => self.load_create_options(&mut dialog, field),
-            CreateOutcome::SearchUsers(text) => self.create_user_query(&mut dialog, text),
+            CreateOutcome::Search(field, text) => self.create_query(&mut dialog, field, text),
             CreateOutcome::EditDescription => {
                 let (reply, answer) = oneshot::channel();
                 let help = actions::editor_help(
@@ -1482,9 +1530,11 @@ impl App {
                     }
                 }
             }
-            Message::CreateUserSearchDue { generation, text } => {
-                self.create_search_users(generation, text);
-            }
+            Message::CreateSearchDue {
+                generation,
+                field,
+                text,
+            } => self.create_search(generation, field, text),
             Message::CreateDescription(result) => {
                 if let Some(dialog) = self.create_dialog() {
                     match result {
@@ -1559,6 +1609,12 @@ impl App {
             KeyCode::Char('n') => self.open_create(),
             KeyCode::Char('T') => self.start_action(Action::CreateTask),
             KeyCode::Char('I') => self.start_action(Action::CreateIncident),
+            KeyCode::Char('C') => self.start_action(Action::CreateChange),
+            KeyCode::Char('t') => self.start_action(Action::Transition),
+            KeyCode::Char('p') => self.start_action(Action::Plan),
+            KeyCode::Char('d') => self.start_action(Action::Schedule),
+            KeyCode::Char('S') => self.start_action(Action::WorkStart),
+            KeyCode::Char('F') => self.start_action(Action::WorkFinish),
             _ => {}
         }
     }
@@ -1857,10 +1913,11 @@ async fn fetch_detail(
     let mut activity_warnings = Vec::new();
     let mut image_warnings = Vec::new();
     let mut related_warnings = Vec::new();
+    let mut state_warnings = Vec::new();
     let mut warn_activity = |text| activity_warnings.push(text);
     let mut warn_images = |text| image_warnings.push(text);
     let mut warn_related = |text| related_warnings.push(text);
-    let (activity, images, related) = tokio::join!(
+    let (activity, images, related, next_states) = tokio::join!(
         load_activity(client, kind, &ticket, &mut warn_activity),
         async {
             if kind.supports_images() {
@@ -1870,15 +1927,29 @@ async fn fetch_detail(
             }
         },
         load_related(client, kind, &ticket, &mut warn_related),
+        async {
+            if !kind.supports_change_process() {
+                return None;
+            }
+            match client.next_states(&ticket.sys_id).await {
+                Ok(states) => Some(states.lines()),
+                Err(error) => {
+                    state_warnings.push(format!("could not load the next states: {error:#}"));
+                    None
+                }
+            }
+        },
     );
     activity_warnings.extend(image_warnings);
     activity_warnings.extend(related_warnings);
+    activity_warnings.extend(state_warnings);
     Ok(Detail {
         kind,
         ticket,
         activity,
         images,
         related,
+        next_states,
         warnings: activity_warnings,
     })
 }
@@ -2050,7 +2121,7 @@ mod tests {
             .mock("GET", "/api/now/table/task")
             .match_query(Matcher::UrlEncoded(
                 "sysparm_query".into(),
-                "active=true^sys_class_nameINincident,sn_customerservice_unibe_case,incident_task^ORDERBYDESCnumber".into(),
+                "active=true^sys_class_nameINincident,sn_customerservice_unibe_case,incident_task,change_request^ORDERBYDESCnumber".into(),
             ))
             .with_body(r#"{"result":[{"sys_class_name":{"value":"incident","display_value":"Incident"},"number":{"value":"INC0000000","display_value":"INC0000000"}},{"sys_class_name":{"value":"sn_customerservice_unibe_case","display_value":"UniBe0001"},"number":{"value":"UniBe0001","display_value":"UniBe0001"}}]}"#)
             .create_async()
@@ -2186,6 +2257,7 @@ mod tests {
         app.handle(key(KeyCode::Enter));
         app.handle(key(KeyCode::Enter));
         app.handle(key(KeyCode::Enter));
+        app.handle(key(KeyCode::Enter));
         app.handle(key(KeyCode::Char('a')));
         assert_eq!(app.list().query.ticket_type, None);
         assert!(!app.list().query.filters.contains_key(&Column::State));
@@ -2225,10 +2297,57 @@ mod tests {
             ('c', "incident tasks do not support categorization"),
             ('I', "incident tasks do not support creating an incident"),
             ('T', "incident tasks do not support creating tasks"),
+            ('C', "incident tasks do not support creating a change"),
             (
                 'n',
                 "incident tasks are created from their incident: select it and press T",
             ),
+        ] {
+            app.handle(key(KeyCode::Char(code)));
+            assert_eq!(app.status, Some(Note::Warning(warning.into())));
+            assert!(app.action.is_none() && app.modal.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn change_rows_refuse_unsupported_actions_and_others_refuse_change_actions() {
+        let server = Server::new_async().await;
+        let (mut app, _rx) = app(&server);
+        app.kind = kind_index(TicketKind::Change);
+        app.lists[app.kind].rows.push(ListedTicket::from_summary(
+            TicketKind::Change,
+            TicketSummary {
+                number: "CHG001".into(),
+                ..TicketSummary::default()
+            },
+        ));
+        app.lists[app.kind].table.select(Some(0));
+        for (code, warning) in [
+            ('R', "changes do not support replies"),
+            ('c', "changes do not support categorization"),
+            ('x', "changes do not support resolving (press t)"),
+            ('C', "changes do not support creating a change"),
+        ] {
+            app.handle(key(KeyCode::Char(code)));
+            assert_eq!(app.status, Some(Note::Warning(warning.into())));
+            assert!(app.action.is_none() && app.modal.is_none());
+        }
+
+        app.kind = kind_index(TicketKind::Incident);
+        app.lists[app.kind].rows.push(ListedTicket::from_summary(
+            TicketKind::Incident,
+            TicketSummary {
+                number: "INC001".into(),
+                ..TicketSummary::default()
+            },
+        ));
+        app.lists[app.kind].table.select(Some(0));
+        for (code, warning) in [
+            ('t', "incidents do not support state transitions"),
+            ('p', "incidents do not support plans"),
+            ('d', "incidents do not support schedules"),
+            ('S', "incidents do not support actual start and end times"),
+            ('F', "incidents do not support actual start and end times"),
         ] {
             app.handle(key(KeyCode::Char(code)));
             assert_eq!(app.status, Some(Note::Warning(warning.into())));

@@ -9,6 +9,7 @@ use url::Url;
 
 use crate::actions::{self, Interaction, load_activity, load_images, load_related};
 use crate::activity::{ActivityEntry, activity_markdown};
+use crate::change::{PlanField, WorkTime};
 use crate::client::ServiceNowClient;
 use crate::creation::CreateField;
 use crate::credentials::KeyringCredentialStore;
@@ -68,6 +69,8 @@ pub enum IncidentAction {
     Ticket(TicketAction),
     /// Create a task of an incident for another group (always shows a preview)
     CreateTask(CreateTaskArgs),
+    /// Create a change prefilled from an incident and linked to it
+    CreateChange(CreateChangeFromArgs),
 }
 
 impl IncidentCommand {
@@ -75,6 +78,7 @@ impl IncidentCommand {
         match self.action {
             IncidentAction::Ticket(action) => action.run(TicketKind::Incident).await,
             IncidentAction::CreateTask(args) => args.run().await,
+            IncidentAction::CreateChange(args) => args.run(TicketKind::Incident).await,
         }
     }
 }
@@ -92,6 +96,8 @@ pub enum CaseAction {
     Ticket(TicketAction),
     /// Create an incident prefilled from a case and link the case to it
     CreateIncident(CreateIncidentArgs),
+    /// Create a change prefilled from a case and link the case to it
+    CreateChange(CreateChangeFromArgs),
 }
 
 impl CaseCommand {
@@ -99,7 +105,61 @@ impl CaseCommand {
         match self.action {
             CaseAction::Ticket(action) => action.run(TicketKind::UniBeCase).await,
             CaseAction::CreateIncident(args) => args.run().await,
+            CaseAction::CreateChange(args) => args.run(TicketKind::UniBeCase).await,
         }
+    }
+}
+
+/// `spc change`: the change process actions.
+#[derive(Debug, Args)]
+pub struct ChangeCommand {
+    #[command(subcommand)]
+    pub action: ChangeAction,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ChangeAction {
+    /// List active changes, newest first; filter, search, and sort with options
+    List(ListArgs),
+    /// Show a single change, its plans, and its next possible states
+    Show(ShowArgs),
+    /// Create a change (asks for missing values; always shows a preview)
+    Create(CreateChangeArgs),
+    /// Move a change to its next state (closing asks for a close code and notes)
+    Transition(TransitionArgs),
+    /// Add an internal work note (opens $VISUAL/$EDITOR)
+    WorkNote(WorkNoteArgs),
+    /// Change the assignment group of a change
+    AssignmentGroup(AssignmentGroupArgs),
+    /// Change the person a change is assigned to
+    AssignedTo(AssignedToArgs),
+    /// Record the actual start of the work (default now)
+    Start(WorkTimeArgs),
+    /// Record the actual end of the work (default now)
+    Finish(WorkTimeArgs),
+    /// Edit a plan (justification, implementation, risk, backout, test) in $VISUAL/$EDITOR
+    Plan(PlanArgs),
+    /// Set the planned start and end
+    Schedule(ScheduleArgs),
+}
+
+impl ChangeCommand {
+    pub async fn run(self) -> anyhow::Result<()> {
+        let kind = TicketKind::Change;
+        let action = match self.action {
+            ChangeAction::List(args) => TicketAction::List(args),
+            ChangeAction::Show(args) => TicketAction::Show(args),
+            ChangeAction::WorkNote(args) => TicketAction::WorkNote(args),
+            ChangeAction::AssignmentGroup(args) => TicketAction::AssignmentGroup(args),
+            ChangeAction::AssignedTo(args) => TicketAction::AssignedTo(args),
+            ChangeAction::Create(args) => return args.run().await,
+            ChangeAction::Transition(args) => return args.run().await,
+            ChangeAction::Start(args) => return args.run(WorkTime::Start).await,
+            ChangeAction::Finish(args) => return args.run(WorkTime::Finish).await,
+            ChangeAction::Plan(args) => return args.run().await,
+            ChangeAction::Schedule(args) => return args.run().await,
+        };
+        action.run(kind).await
     }
 }
 
@@ -227,6 +287,8 @@ struct TicketDetail<'a> {
     related: Option<&'a Related>,
     #[serde(skip_serializing_if = "Option::is_none")]
     activity: Option<&'a [ActivityEntry]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next_states: Option<Vec<String>>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
@@ -386,12 +448,24 @@ impl ShowArgs {
         } else {
             None
         };
+        let next_states = if kind.supports_change_process() {
+            match client.next_states(&ticket.sys_id).await {
+                Ok(states) => Some(states.lines()),
+                Err(error) => {
+                    print_warning(format!("could not load the next states: {error:#}"));
+                    None
+                }
+            }
+        } else {
+            None
+        };
         match self.format {
             OutputFormat::Json => {
                 let detail = TicketDetail {
                     ticket: &ticket,
                     related: (!related.is_empty()).then_some(&related),
                     activity: activity.as_deref(),
+                    next_states,
                 };
                 println!("{}", serde_json::to_string_pretty(&detail)?);
             }
@@ -410,6 +484,13 @@ impl ShowArgs {
                 }
                 println!();
                 print!("{}", format_description(&ticket, &images, styled));
+                if kind.supports_change_process() {
+                    print!("{}", render_markdown(&change_sections(&ticket), styled));
+                    if let Some(states) = &next_states {
+                        print!("{}", render_markdown(&next_states_section(states), styled));
+                        println!("Move on: spc change transition {} [STATE]", ticket.number);
+                    }
+                }
                 if let Some(activity) = &activity {
                     println!();
                     print!("{}", format_activity(activity, styled));
@@ -720,6 +801,198 @@ impl CreateArgs {
 }
 
 #[derive(Debug, Args)]
+pub struct ChangeCreateArgs {
+    /// Change type: normal, emergency, or standard
+    #[arg(long = "type", value_name = "TYPE")]
+    pub change_type: Option<String>,
+    /// Short description (single line)
+    #[arg(long, short = 's', value_name = "TEXT")]
+    pub short_description: Option<String>,
+    /// Description (skips the editor; a preview is still shown)
+    #[arg(long, short = 'm', value_name = "TEXT")]
+    pub description: Option<String>,
+    /// Competence center (name or sys_id)
+    #[arg(long, value_name = "NAME")]
+    pub competence_center: Option<String>,
+    /// Configuration item: name to search for (picker if several match)
+    #[arg(long, value_name = "NAME")]
+    pub ci: Option<String>,
+    /// Assignment group (name or sys_id)
+    #[arg(long, value_name = "NAME")]
+    pub group: Option<String>,
+    /// Planned start (YYYY-MM-DD HH:MM local time, or "now")
+    #[arg(long, value_name = "TIME")]
+    pub start: Option<String>,
+    /// Planned end (YYYY-MM-DD HH:MM local time)
+    #[arg(long, value_name = "TIME")]
+    pub end: Option<String>,
+}
+
+impl ChangeCreateArgs {
+    fn input(self) -> actions::CreateInput {
+        let values = [
+            (CreateField::ChangeType, self.change_type),
+            (CreateField::CompetenceCenter, self.competence_center),
+            (CreateField::ConfigurationItem, self.ci),
+            (CreateField::AssignmentGroup, self.group),
+            (CreateField::PlannedStart, self.start),
+            (CreateField::PlannedEnd, self.end),
+        ]
+        .into_iter()
+        .filter_map(|(field, value)| value.map(|value| (field, value)))
+        .collect();
+        actions::CreateInput {
+            short_description: self.short_description,
+            description: self.description,
+            values,
+            ..actions::CreateInput::default()
+        }
+    }
+}
+
+#[derive(Debug, Args)]
+pub struct CreateChangeArgs {
+    #[command(flatten)]
+    pub create: ChangeCreateArgs,
+}
+
+impl CreateChangeArgs {
+    pub async fn run(self) -> anyhow::Result<()> {
+        require_terminal(interactive_terminal(), "create the change")?;
+        let input = self.create.input();
+        actions::create(&client()?, TicketKind::Change, input, &mut Terminal).await?;
+        Ok(())
+    }
+}
+
+#[derive(Debug, Args)]
+pub struct CreateChangeFromArgs {
+    /// Incident or UniBe case number (e.g. INC0012345 or UniBe0003963)
+    pub number: String,
+    #[command(flatten)]
+    pub create: ChangeCreateArgs,
+}
+
+impl CreateChangeFromArgs {
+    pub async fn run(self, kind: TicketKind) -> anyhow::Result<()> {
+        require_terminal(interactive_terminal(), "create the change")?;
+        actions::create_change_from(
+            &client()?,
+            kind,
+            &self.number,
+            self.create.input(),
+            &mut Terminal,
+        )
+        .await?;
+        Ok(())
+    }
+}
+
+#[derive(Debug, Args)]
+pub struct TransitionArgs {
+    /// Change number (e.g. CHG0012345)
+    pub number: String,
+    /// Target state, value or label (skips the picker)
+    pub state: Option<String>,
+    /// Close code when closing, value or label (skips the picker)
+    #[arg(long, value_name = "CODE")]
+    pub close_code: Option<String>,
+    /// Close notes when closing (skips the editor; a preview is still shown)
+    #[arg(long, short = 'm', value_name = "TEXT")]
+    pub message: Option<String>,
+}
+
+impl TransitionArgs {
+    pub async fn run(self) -> anyhow::Result<()> {
+        require_terminal(interactive_terminal(), "confirm the transition")?;
+        actions::transition_change(
+            &client()?,
+            &self.number,
+            self.state.as_deref(),
+            self.close_code.as_deref(),
+            self.message,
+            &mut Terminal,
+        )
+        .await
+    }
+}
+
+#[derive(Debug, Args)]
+pub struct WorkTimeArgs {
+    /// Change number (e.g. CHG0012345)
+    pub number: String,
+    /// Time (YYYY-MM-DD HH:MM local time, or "now"; default: asked, prefilled with now)
+    #[arg(long, value_name = "TIME")]
+    pub at: Option<String>,
+}
+
+impl WorkTimeArgs {
+    pub async fn run(self, which: WorkTime) -> anyhow::Result<()> {
+        require_terminal(interactive_terminal(), "confirm the time")?;
+        actions::work_time(
+            &client()?,
+            &self.number,
+            which,
+            self.at.as_deref(),
+            &mut Terminal,
+        )
+        .await
+    }
+}
+
+#[derive(Debug, Args)]
+pub struct PlanArgs {
+    /// Change number (e.g. CHG0012345)
+    pub number: String,
+    /// Plan to edit (default: picker)
+    #[arg(value_enum)]
+    pub field: Option<PlanField>,
+    /// New text (skips the editor; a preview is still shown)
+    #[arg(long, short = 'm', value_name = "TEXT")]
+    pub message: Option<String>,
+}
+
+impl PlanArgs {
+    pub async fn run(self) -> anyhow::Result<()> {
+        require_terminal(interactive_terminal(), "confirm the plan")?;
+        actions::edit_plan(
+            &client()?,
+            &self.number,
+            self.field,
+            self.message,
+            &mut Terminal,
+        )
+        .await
+    }
+}
+
+#[derive(Debug, Args)]
+pub struct ScheduleArgs {
+    /// Change number (e.g. CHG0012345)
+    pub number: String,
+    /// Planned start (YYYY-MM-DD HH:MM local time, or "now")
+    #[arg(long, value_name = "TIME")]
+    pub start: Option<String>,
+    /// Planned end (YYYY-MM-DD HH:MM local time)
+    #[arg(long, value_name = "TIME")]
+    pub end: Option<String>,
+}
+
+impl ScheduleArgs {
+    pub async fn run(self) -> anyhow::Result<()> {
+        require_terminal(interactive_terminal(), "confirm the schedule")?;
+        actions::schedule(
+            &client()?,
+            &self.number,
+            self.start.as_deref(),
+            self.end.as_deref(),
+            &mut Terminal,
+        )
+        .await
+    }
+}
+
+#[derive(Debug, Args)]
 pub struct CreateTaskArgs {
     /// Incident number (e.g. INC0012345)
     pub number: String,
@@ -859,6 +1132,9 @@ pub fn format_list(kind: TicketKind, tickets: &[TicketSummary]) -> String {
 
 /// Labelled detail fields in display order (the caller is omitted for tables without one).
 fn metadata_rows(kind: TicketKind, ticket: &Ticket) -> Vec<(&'static str, String)> {
+    if kind == TicketKind::Change {
+        return change_rows(ticket);
+    }
     let mut rows = vec![
         ("Number", ticket.number.clone()),
         ("Short description", ticket.short_description.clone()),
@@ -894,6 +1170,73 @@ fn metadata_rows(kind: TicketKind, ticket: &Ticket) -> Vec<(&'static str, String
         rows.retain(|(label, _)| TASK_ROWS.contains(label));
     }
     rows
+}
+
+/// Detail fields of a change; the plans follow the description as sections.
+fn change_rows(ticket: &Ticket) -> Vec<(&'static str, String)> {
+    let change = &ticket.change_details;
+    let mut rows = vec![
+        ("Number", ticket.number.clone()),
+        ("Short description", ticket.short_description.clone()),
+        ("Type", text_or(&change.change_type, "-")),
+        ("State", ticket.state.clone()),
+        ("Phase", text_or(&change.phase, "-")),
+        ("Approval", text_or(&change.approval, "-")),
+        ("Risk", text_or(&change.risk, "-")),
+        ("Priority", ticket.priority.clone()),
+        ("Impact", text_or(&ticket.impact, "-")),
+        ("Urgency", text_or(&ticket.urgency, "-")),
+        ("Requested by", reference(&change.requested_by, "-")),
+        ("Change manager", reference(&change.u_change_manager, "-")),
+        ("Opened by", reference(&ticket.opened_by, "-")),
+        ("Assigned to", reference(&ticket.assigned_to, "Unassigned")),
+        (
+            "Assignment group",
+            reference(&ticket.assignment_group, "Unassigned"),
+        ),
+        ("Configuration item", reference(&change.cmdb_ci, "-")),
+        (
+            "Competence center",
+            reference(&ticket.u_competence_center, "-"),
+        ),
+        ("Planned start", text_or(&change.start_date, "-")),
+        ("Planned end", text_or(&change.end_date, "-")),
+        ("Actual start", text_or(&change.work_start, "-")),
+        ("Actual end", text_or(&change.work_end, "-")),
+        ("Conflict status", text_or(&change.conflict_status, "-")),
+    ];
+    if !change.close_code.is_empty() {
+        rows.push(("Close code", change.close_code.clone()));
+    }
+    rows
+}
+
+/// The plans and close notes of a change as Markdown sections (empty ones are left out).
+pub fn change_sections(ticket: &Ticket) -> String {
+    let change = &ticket.change_details;
+    let mut markdown = String::new();
+    let plans = PlanField::ALL.map(|field| (field.label(), field.current(change)));
+    for (label, text) in plans
+        .into_iter()
+        .chain([("Close notes", change.close_notes.as_str())])
+    {
+        if !text.trim().is_empty() {
+            markdown.push_str(&format!("\n## {label}\n\n{}\n", text.trim()));
+        }
+    }
+    markdown
+}
+
+/// The possible next states of a change as a Markdown section.
+pub fn next_states_section(states: &[String]) -> String {
+    let mut markdown = "\n## Next states\n\n".to_owned();
+    if states.is_empty() {
+        markdown.push_str("*None.*\n");
+    }
+    for state in states {
+        markdown.push_str(&format!("* {state}\n"));
+    }
+    markdown
 }
 
 /// Detail fields an incident task has; the incident is listed under "Related".
@@ -1102,6 +1445,39 @@ mod tests {
     }
 
     #[test]
+    fn change_shows_change_metadata_and_plans() {
+        let ticket: Ticket = serde_json::from_str(
+            r#"{"number":"CHG001","short_description":"Patch","state":"Assess",
+                "type":"Normal","phase":"Requested","risk":"Moderate",
+                "cmdb_ci":{"display_value":"web01","link":"https://x/api/now/table/cmdb_ci/0123456789abcdef0123456789abcdef"},
+                "start_date":"23.12.2026 09:00:00","backout_plan":"Roll back",
+                "test_plan":"  ","close_notes":"Done"}"#,
+        )
+        .unwrap();
+        let rows = metadata_rows(TicketKind::Change, &ticket);
+        let row = |label| {
+            rows.iter()
+                .find(|(l, _)| *l == label)
+                .map(|(_, v)| v.as_str())
+        };
+        assert_eq!(row("Type"), Some("Normal"));
+        assert_eq!(row("Configuration item"), Some("web01"));
+        assert_eq!(row("Planned start"), Some("23.12.2026 09:00:00"));
+        assert_eq!(row("Actual end"), Some("-"));
+        assert_eq!(row("Caller"), None);
+        assert_eq!(row("Close code"), None);
+
+        let sections = change_sections(&ticket);
+        assert!(
+            sections.contains("## Backout plan\n\nRoll back"),
+            "{sections}"
+        );
+        assert!(sections.contains("## Close notes\n\nDone"), "{sections}");
+        assert!(!sections.contains("Test plan"), "{sections}");
+        assert!(!sections.contains("Justification"), "{sections}");
+    }
+
+    #[test]
     fn json_detail_includes_activity_only_when_requested() {
         let ticket = ticket();
         let activity =
@@ -1110,18 +1486,23 @@ mod tests {
             ticket: &ticket,
             related: None,
             activity: Some(&activity),
+            next_states: None,
         })
         .unwrap();
         let without = serde_json::to_value(TicketDetail {
             ticket: &ticket,
             related: None,
             activity: None,
+            next_states: None,
         })
         .unwrap();
 
         assert!(without.get("activity").is_none());
         assert!(without.get("related").is_none());
         assert!(without.get("incident").is_none());
+        assert!(without.get("next_states").is_none());
+        assert!(without.get("type").is_none());
+        assert!(without.get("change").is_none());
 
         assert_eq!(json["number"], "INC001");
         assert_eq!(json["caller_id"]["display_value"], "Grace Hopper");

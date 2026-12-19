@@ -46,6 +46,11 @@ const KEY_HELP: &[(&str, &str)] = &[
     ("n", "create a ticket"),
     ("T", "create a task for the incident"),
     ("I", "create an incident from the case"),
+    ("C", "create a change from the incident or case"),
+    ("t", "move a change to its next state"),
+    ("p", "edit a plan of a change"),
+    ("d", "set the planned start and end of a change"),
+    ("S / F", "set the actual start / end of a change"),
     ("i", "view images"),
     ("o", "open an image in the browser"),
     ("?", "this help"),
@@ -597,6 +602,9 @@ fn create_line(dialog: &CreateDialog, field: CreateField, selected: bool) -> Lin
         (Some(input), CreateField::ShortDescription) if selected => {
             return Line::from(format!("{label}{}█", input.text));
         }
+        (Some(input), field) if selected && field.is_time() => {
+            return Line::from(format!("{label}{}█", input.text));
+        }
         (_, CreateField::Description) => {
             let text = &dialog.draft.description;
             match text.lines().next() {
@@ -612,6 +620,8 @@ fn create_line(dialog: &CreateDialog, field: CreateField, selected: bool) -> Lin
     if value.is_empty() {
         let hint = match field {
             CreateField::Description => "- (Enter opens $EDITOR)",
+            field if field.is_time() => "- (Enter: YYYY-MM-DD HH:MM local time)",
+            field if field.is_searched() => "- (Enter, then type to search)",
             _ => "-",
         };
         Line::from(vec![Span::raw(label), Span::raw(hint).dim()])

@@ -1,4 +1,8 @@
-use std::{collections::BTreeSet, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+    time::Duration,
+};
 
 use anyhow::{Context, bail};
 use reqwest::{
@@ -11,14 +15,15 @@ use serde::Deserialize;
 
 use crate::activity::{ActivityEntry, parse_portal_stream};
 use crate::assignment::{
-    AssignmentForm, AssignmentUpdate, Choice, UpdatedAssignment, encoded_query, field_value,
-    parse_assignment_form, parse_choices, parse_member_ids, parse_reference_ids,
+    AssignmentForm, AssignmentUpdate, Choice, FieldValue, UpdatedAssignment, encoded_query,
+    field_value, parse_assignment_form, parse_choices, parse_member_ids, parse_reference_ids,
     parse_update_response, split_user_qualifier,
 };
 use crate::categorization::{
     CategorizationForm, CategorizationUpdate, UpdatedCategorization, parse_categorization_form,
     parse_categorization_response,
 };
+use crate::change::{NextStates, Transition, parse_next_states};
 use crate::creation::{
     CreateForm, CreateRequest, CreatedTicket, parse_create_form, parse_create_response,
 };
@@ -44,6 +49,12 @@ const TABLE_PATH: &str = "/api/now/table";
 const ATTACHMENT_PATH: &str = "/api/now/attachment";
 const MAX_DOWNLOAD_BYTES: usize = 25 * 1024 * 1024;
 const TICKET_FIELDS: &str = "sys_id,number,short_description,state,priority,impact,urgency,caller_id,u_affected_user,opened_by,company,assigned_to,assignment_group,u_description_html,description,u_technical_service,service_offering,business_service,contact_type,u_competence_center,incident,comments_and_work_notes";
+/// The Change Management API (`sn_chg_rest`): process states, transitions, and creation.
+const CHANGE_API_PATH: &str = "/api/sn_chg_rest/change";
+const CHANGE_CREATE_PATH: &str = "/api/sn_chg_rest/v1/change";
+const CI_PATH: &str = "/api/now/table/cmdb_ci";
+/// Upper bound of configuration items returned by the search.
+const CI_SEARCH_LIMIT: &str = "50";
 const PORTAL_PAGE_PATH: &str = "/api/now/sp/page";
 const TICKET_PAGE_ID: &str = "ticket";
 const TICKET_LIST_FIELDS: &str =
@@ -356,13 +367,17 @@ impl ServiceNowClient {
     }
 
     pub async fn ticket(&self, kind: TicketKind, number: &str) -> anyhow::Result<Ticket> {
+        let fields = match kind.detail_fields() {
+            "" => TICKET_FIELDS.to_owned(),
+            extra => format!("{TICKET_FIELDS},{extra}"),
+        };
         let body = self
             .get(
                 &table_path(kind),
                 &[
                     ("sysparm_query", format!("number={number}")),
                     ("sysparm_limit", "2".to_owned()),
-                    ("sysparm_fields", TICKET_FIELDS.to_owned()),
+                    ("sysparm_fields", fields),
                     ("sysparm_display_value", "true".to_owned()),
                 ],
             )
@@ -497,10 +512,16 @@ impl ServiceNowClient {
         parse_domain(&body)
     }
 
-    /// Creates a record and returns its number and the stored reference values.
+    /// Creates a record and returns its number and the stored reference values. Changes are
+    /// created through the Change Management API, which applies the change model.
     pub async fn create(&self, request: &CreateRequest) -> anyhow::Result<CreatedTicket> {
+        let path = if request.kind == TicketKind::Change {
+            CHANGE_CREATE_PATH.to_owned()
+        } else {
+            table_path(request.kind)
+        };
         let url = self.endpoint(
-            &table_path(request.kind),
+            &path,
             &[
                 ("sysparm_fields", request.response_fields()),
                 ("sysparm_display_value", "all".to_owned()),
@@ -542,6 +563,114 @@ impl ServiceNowClient {
             )
             .await?;
         parse_choices(&body)
+    }
+
+    /// Finds operational configuration items whose name contains `text`.
+    pub async fn search_configuration_items(&self, text: &str) -> anyhow::Result<Vec<Choice>> {
+        let text = text.trim();
+        if text.is_empty() || text.contains('^') || text.chars().any(char::is_control) {
+            bail!("invalid configuration item search {text:?}");
+        }
+        let body = self
+            .get(
+                CI_PATH,
+                &[
+                    (
+                        "sysparm_query",
+                        format!("nameLIKE{text}^operational_status=1^ORDERBYname"),
+                    ),
+                    ("sysparm_fields", "sys_id,name".to_owned()),
+                    ("sysparm_limit", CI_SEARCH_LIMIT.to_owned()),
+                ],
+            )
+            .await?;
+        parse_choices(&body)
+    }
+
+    /// The states a change can move to next, with the conditions of each transition.
+    pub async fn next_states(&self, sys_id: &str) -> anyhow::Result<NextStates> {
+        ensure_sys_id(TicketKind::Change, sys_id)?;
+        let body = self
+            .get(&format!("{CHANGE_API_PATH}/{sys_id}/nextstates"), &[])
+            .await?;
+        parse_next_states(&body)
+    }
+
+    /// Moves a change into the transition's target state and checks the stored state.
+    pub async fn transition(
+        &self,
+        sys_id: &str,
+        transition: &Transition,
+    ) -> anyhow::Result<FieldValue> {
+        ensure_sys_id(TicketKind::Change, sys_id)?;
+        let url = self.endpoint(&format!("{CHANGE_API_PATH}/{sys_id}"), &[]);
+        self.request(
+            Method::PATCH,
+            url,
+            "application/json",
+            Some(transition.body()),
+        )
+        .await?;
+        let mut stored = self
+            .record_values(TicketKind::Change, sys_id, "state")
+            .await?;
+        let state = stored.remove("state").unwrap_or_default();
+        if state.value != transition.to.value {
+            bail!(
+                "ServiceNow did not move the change to {} (state is {})",
+                transition.to.label(),
+                state.display()
+            );
+        }
+        Ok(state)
+    }
+
+    /// Sets plain fields (times, plans, close code and notes) in one minimal PATCH and returns
+    /// the stored values of these fields.
+    pub async fn update_fields(
+        &self,
+        kind: TicketKind,
+        sys_id: &str,
+        values: &[(&str, String)],
+    ) -> anyhow::Result<BTreeMap<String, FieldValue>> {
+        ensure_sys_id(kind, sys_id)?;
+        if values.is_empty() {
+            bail!("nothing to update");
+        }
+        let names: Vec<&str> = values.iter().map(|(name, _)| *name).collect();
+        let body: serde_json::Map<String, serde_json::Value> = values
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), value.clone().into()))
+            .collect();
+        let body = self
+            .patch_record(
+                kind,
+                sys_id,
+                &format!("number,{}", names.join(",")),
+                serde_json::Value::Object(body),
+            )
+            .await?;
+        parse_field_values(&body)
+    }
+
+    /// Values (`value` and `display_value`) of `fields` of the record `sys_id`.
+    pub async fn record_values(
+        &self,
+        kind: TicketKind,
+        sys_id: &str,
+        fields: &str,
+    ) -> anyhow::Result<BTreeMap<String, FieldValue>> {
+        ensure_sys_id(kind, sys_id)?;
+        let body = self
+            .get(
+                &format!("{}/{sys_id}", table_path(kind)),
+                &[
+                    ("sysparm_fields", fields.to_owned()),
+                    ("sysparm_display_value", "all".to_owned()),
+                ],
+            )
+            .await?;
+        parse_field_values(&body)
     }
 
     /// Lists the sys_ids of the groups `user_sys_id` belongs to, sorted.
@@ -828,17 +957,44 @@ impl ServiceNowClient {
         sys_id: &str,
         incident_sys_id: &str,
     ) -> anyhow::Result<()> {
-        ensure_sys_id(kind, sys_id)?;
-        ensure_sys_id(TicketKind::Incident, incident_sys_id)?;
         let field = kind
             .incident_field()
             .with_context(|| format!("{} records cannot be linked to an incident", kind.noun()))?;
+        self.link(kind, sys_id, field, TicketKind::Incident, incident_sys_id)
+            .await
+    }
+
+    /// Links a UniBe case to a change (`TicketKind::change_field`) and checks the stored value.
+    pub async fn link_change(
+        &self,
+        kind: TicketKind,
+        sys_id: &str,
+        change_sys_id: &str,
+    ) -> anyhow::Result<()> {
+        let field = kind
+            .change_field()
+            .with_context(|| format!("{} records cannot be linked to a change", kind.noun()))?;
+        self.link(kind, sys_id, field, TicketKind::Change, change_sys_id)
+            .await
+    }
+
+    /// Sets the reference `field` of a record to `target_sys_id` and checks the stored value.
+    async fn link(
+        &self,
+        kind: TicketKind,
+        sys_id: &str,
+        field: &str,
+        target: TicketKind,
+        target_sys_id: &str,
+    ) -> anyhow::Result<()> {
+        ensure_sys_id(kind, sys_id)?;
+        ensure_sys_id(target, target_sys_id)?;
         let body = self
             .patch_record(
                 kind,
                 sys_id,
                 &format!("number,{field}"),
-                serde_json::json!({ field: incident_sys_id }),
+                serde_json::json!({ field: target_sys_id }),
             )
             .await?;
         let mut result = serde_json::from_slice::<
@@ -852,29 +1008,54 @@ impl ServiceNowClient {
             }
             None => Default::default(),
         };
-        if stored.value != incident_sys_id {
-            bail!("ServiceNow did not store the incident link");
+        if stored.value != target_sys_id {
+            bail!("ServiceNow did not store the {} link", target.noun());
         }
         Ok(())
     }
 
-    /// Records of `kind` linked to the incident `incident_sys_id` (tasks, the case).
+    /// Records of `kind` linked to the incident `incident_sys_id` (tasks, the case, changes).
     pub async fn linked_to_incident(
         &self,
         kind: TicketKind,
         incident_sys_id: &str,
     ) -> anyhow::Result<Vec<TicketSummary>> {
-        ensure_sys_id(TicketKind::Incident, incident_sys_id)?;
         let field = kind
             .incident_field()
             .with_context(|| format!("{} records are not linked to incidents", kind.noun()))?;
+        self.linked_to(kind, field, TicketKind::Incident, incident_sys_id)
+            .await
+    }
+
+    /// UniBe cases linked to the change `change_sys_id`.
+    pub async fn linked_to_change(
+        &self,
+        kind: TicketKind,
+        change_sys_id: &str,
+    ) -> anyhow::Result<Vec<TicketSummary>> {
+        let field = kind
+            .change_field()
+            .with_context(|| format!("{} records are not linked to changes", kind.noun()))?;
+        self.linked_to(kind, field, TicketKind::Change, change_sys_id)
+            .await
+    }
+
+    /// Records of `kind` whose reference `field` points to the `target` record `target_sys_id`.
+    async fn linked_to(
+        &self,
+        kind: TicketKind,
+        field: &str,
+        target: TicketKind,
+        target_sys_id: &str,
+    ) -> anyhow::Result<Vec<TicketSummary>> {
+        ensure_sys_id(target, target_sys_id)?;
         let body = self
             .get(
                 &table_path(kind),
                 &[
                     (
                         "sysparm_query",
-                        format!("{field}={incident_sys_id}^ORDERBYnumber"),
+                        format!("{field}={target_sys_id}^ORDERBYnumber"),
                     ),
                     ("sysparm_fields", TICKET_LIST_FIELDS.to_owned()),
                     ("sysparm_limit", RELATED_LIMIT.to_owned()),
@@ -1104,6 +1285,19 @@ fn parse_user_groups(body: &[u8]) -> anyhow::Result<Vec<String>> {
         .collect()
 }
 
+/// Reads `result` as field values (`sysparm_display_value=all` objects or plain strings).
+fn parse_field_values(body: &[u8]) -> anyhow::Result<BTreeMap<String, FieldValue>> {
+    let result =
+        serde_json::from_slice::<ResultEnvelope<serde_json::Map<String, serde_json::Value>>>(body)
+            .context("service portal returned a malformed record")?
+            .result;
+    result
+        .into_iter()
+        .map(|(name, value)| Ok((name, field_value(value)?)))
+        .collect::<Result<_, serde_json::Error>>()
+        .context("service portal returned malformed field values")
+}
+
 fn ensure_sys_id(kind: TicketKind, sys_id: &str) -> anyhow::Result<()> {
     if !is_valid_sys_id(sys_id) {
         bail!("{} sys_id is invalid", kind.noun());
@@ -1186,7 +1380,7 @@ mod tests {
     use crate::assignment::{AssignmentUpdate, Target};
     use crate::categorization::CategorizationUpdate;
     use crate::creation::parse_create_form;
-    use crate::creation::tests::{INCIDENT_FORM, id, incident_draft};
+    use crate::creation::tests::{CHANGE_FORM, INCIDENT_FORM, change_draft, id, incident_draft};
     use crate::credentials::LoginProfile;
     use crate::journal::{JournalEntry, JournalKind};
     use crate::query::ListQuery;
@@ -1364,7 +1558,7 @@ mod tests {
             .match_query(Matcher::AllOf(vec![
                 Matcher::UrlEncoded(
                     "sysparm_query".into(),
-                    "active=true^assigned_toDYNAMICabc^sys_class_nameINincident,sn_customerservice_unibe_case,incident_task^ORDERBYDESCnumber"
+                    "active=true^assigned_toDYNAMICabc^sys_class_nameINincident,sn_customerservice_unibe_case,incident_task,change_request^ORDERBYDESCnumber"
                         .into(),
                 ),
                 Matcher::UrlEncoded("sysparm_offset".into(), "50".into()),
@@ -2239,6 +2433,196 @@ mod tests {
         center.assert_async().await;
         filtered.assert_async().await;
         all.assert_async().await;
+    }
+
+    const NEXT_STATES: &str = r#"{"result":{"available_states":["0","3"],
+        "state_label":{"0":"Review","3":"Closed","4":"Canceled"},
+        "state_transitions":[[{"from_state":"0","to_state":"3","transition_available":false,
+            "conditions":[{"passed":false,"condition":{"name":"Mandatory Close Code and Close Notes"}}]}],
+            [{"from_state":"0","to_state":"4","transition_available":true,"conditions":[]}]]}}"#;
+
+    #[tokio::test]
+    async fn loads_next_states_and_transitions_with_read_back() {
+        let mut server = Server::new_async().await;
+        let sys_id = id(1);
+        let states = server
+            .mock(
+                "GET",
+                format!("/api/sn_chg_rest/change/{sys_id}/nextstates").as_str(),
+            )
+            .match_header("x-usertoken", "token")
+            .with_body(NEXT_STATES)
+            .create_async()
+            .await;
+        let client = client(&server);
+        let next = client.next_states(&sys_id).await.unwrap();
+        states.assert_async().await;
+        assert_eq!(next.current_label(), "Review");
+        let cancel = next.find("canceled").unwrap().clone();
+        assert!(cancel.available);
+        assert!(!next.find("3").unwrap().available);
+
+        let patch = server
+            .mock(
+                "PATCH",
+                format!("/api/sn_chg_rest/change/{sys_id}").as_str(),
+            )
+            .match_body(Matcher::Json(serde_json::json!({"state": "canceled"})))
+            .with_body(r#"{"result":{}}"#)
+            .create_async()
+            .await;
+        let read_back = server
+            .mock(
+                "GET",
+                format!("/api/now/table/change_request/{sys_id}").as_str(),
+            )
+            .match_query(Matcher::UrlEncoded("sysparm_fields".into(), "state".into()))
+            .with_body(r#"{"result":{"state":{"value":"4","display_value":"Canceled"}}}"#)
+            .create_async()
+            .await;
+        let state = client.transition(&sys_id, &cancel).await.unwrap();
+        patch.assert_async().await;
+        read_back.assert_async().await;
+        assert_eq!(state.display(), "Canceled");
+
+        server.reset();
+        let _patch = server
+            .mock(
+                "PATCH",
+                format!("/api/sn_chg_rest/change/{sys_id}").as_str(),
+            )
+            .with_body(r#"{"result":{}}"#)
+            .create_async()
+            .await;
+        let _read_back = server
+            .mock(
+                "GET",
+                format!("/api/now/table/change_request/{sys_id}").as_str(),
+            )
+            .match_query(Matcher::Any)
+            .with_body(r#"{"result":{"state":{"value":"0","display_value":"Review"}}}"#)
+            .create_async()
+            .await;
+        let error = client.transition(&sys_id, &cancel).await.unwrap_err();
+        assert!(
+            format!("{error:#}").contains("state is Review"),
+            "{error:#}"
+        );
+        assert!(client.next_states("not-an-id").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn updates_only_the_given_change_fields() {
+        let mut server = Server::new_async().await;
+        let sys_id = id(1);
+        let patch = server
+            .mock("PATCH", format!("/api/now/table/change_request/{sys_id}").as_str())
+            .match_query(Matcher::AllOf(vec![
+                Matcher::UrlEncoded("sysparm_fields".into(), "number,work_start".into()),
+                Matcher::UrlEncoded("sysparm_display_value".into(), "all".into()),
+            ]))
+            .match_body(Matcher::Json(
+                serde_json::json!({"work_start": "2026-12-23 08:00:00"}),
+            ))
+            .with_body(
+                r#"{"result":{"number":{"value":"CHG1","display_value":"CHG1"},
+                "work_start":{"value":"2026-12-23 08:00:00","display_value":"23.12.2026 09:00:00"}}}"#,
+            )
+            .create_async()
+            .await;
+        let stored = client(&server)
+            .update_fields(
+                TicketKind::Change,
+                &sys_id,
+                &[("work_start", "2026-12-23 08:00:00".to_owned())],
+            )
+            .await
+            .unwrap();
+        patch.assert_async().await;
+        assert_eq!(stored["work_start"].value, "2026-12-23 08:00:00");
+        assert_eq!(stored["work_start"].display(), "23.12.2026 09:00:00");
+    }
+
+    #[tokio::test]
+    async fn searches_operational_configuration_items() {
+        let mut server = Server::new_async().await;
+        let search = server
+            .mock("GET", "/api/now/table/cmdb_ci")
+            .match_query(Matcher::UrlEncoded(
+                "sysparm_query".into(),
+                "nameLIKEweb^operational_status=1^ORDERBYname".into(),
+            ))
+            .with_body(format!(
+                r#"{{"result":[{{"sys_id":"{}","name":"web01"}}]}}"#,
+                id(3)
+            ))
+            .create_async()
+            .await;
+        let client = client(&server);
+        let items = client.search_configuration_items(" web ").await.unwrap();
+        search.assert_async().await;
+        assert_eq!(items.len(), 1);
+        assert!(client.search_configuration_items("a^b").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn creates_changes_through_the_change_api_and_links_cases() {
+        let mut server = Server::new_async().await;
+        let form = parse_create_form(CHANGE_FORM.as_bytes(), TicketKind::Change).unwrap();
+        let request = change_draft().request(&form).unwrap();
+        let created = server
+            .mock("POST", "/api/sn_chg_rest/v1/change")
+            .match_query(Matcher::UrlEncoded(
+                "sysparm_display_value".into(),
+                "all".into(),
+            ))
+            .match_body(Matcher::PartialJson(serde_json::json!({
+                "type": "emergency",
+                "cmdb_ci": id(3),
+            })))
+            .with_body(format!(
+                r#"{{"result":{{"sys_id":{{"value":"{}","display_value":"{}"}},
+                "number":{{"value":"CHG0030042","display_value":"CHG0030042"}},
+                "type":{{"value":"emergency","display_value":"Emergency"}}}}}}"#,
+                id(9),
+                id(9)
+            ))
+            .create_async()
+            .await;
+        let client = client(&server);
+        let ticket = client.create(&request).await.unwrap();
+        created.assert_async().await;
+        assert_eq!(ticket.number, "CHG0030042");
+        assert_eq!(ticket.sys_id, id(9));
+
+        let case = id(2);
+        let link = server
+            .mock(
+                "PATCH",
+                format!("/api/now/table/sn_customerservice_unibe_case/{case}").as_str(),
+            )
+            .match_query(Matcher::UrlEncoded(
+                "sysparm_fields".into(),
+                "number,change".into(),
+            ))
+            .match_body(Matcher::Json(serde_json::json!({"change": id(9)})))
+            .with_body(format!(
+                r#"{{"result":{{"change":{{"value":"{}","display_value":"CHG0030042"}}}}}}"#,
+                id(9)
+            ))
+            .create_async()
+            .await;
+        client
+            .link_change(TicketKind::UniBeCase, &case, &id(9))
+            .await
+            .unwrap();
+        link.assert_async().await;
+        assert!(
+            client
+                .link_change(TicketKind::Incident, &case, &id(9))
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]

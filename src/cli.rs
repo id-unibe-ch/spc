@@ -5,7 +5,7 @@ use crate::commands::{
     login::LoginCommand,
     logout::LogoutCommand,
     status::StatusCommand,
-    ticket::{CaseCommand, IncidentCommand, TaskCommand},
+    ticket::{CaseCommand, ChangeCommand, IncidentCommand, TaskCommand},
     ui::UiCommand,
 };
 
@@ -32,6 +32,8 @@ pub enum Command {
     Case(CaseCommand),
     /// Manage incident tasks (TASK…)
     Task(TaskCommand),
+    /// Manage change requests (CHG…)
+    Change(ChangeCommand),
     /// Browse and work on tickets in a terminal UI
     Ui(UiCommand),
 }
@@ -46,6 +48,7 @@ impl Command {
             Command::Incident(cmd) => cmd.run().await,
             Command::Case(cmd) => cmd.run().await,
             Command::Task(cmd) => cmd.run().await,
+            Command::Change(cmd) => cmd.run().await,
             Command::Ui(cmd) => cmd.run().await,
         }
     }
@@ -339,6 +342,68 @@ mod tests {
             &["spc", "incident", "assignment-group"][..],
             &["spc", "incident", "assigned-to", "--me"],
             &["spc", "incident", "assignment-group", "INC001", "--me"],
+        ] {
+            assert!(Cli::try_parse_from(args).is_err(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn change_command_offers_the_change_actions() {
+        for args in [
+            &["spc", "change", "list", "--filter", "state:new"][..],
+            &["spc", "change", "show", "CHG0030001", "--timeline"],
+            &[
+                "spc", "change", "create", "--type", "normal", "--ci", "web", "-s", "x",
+            ],
+            &[
+                "spc",
+                "change",
+                "create",
+                "--start",
+                "2026-01-01 08:00",
+                "--end",
+                "now",
+            ],
+            &["spc", "change", "transition", "CHG0030001"],
+            &[
+                "spc",
+                "change",
+                "transition",
+                "CHG0030001",
+                "Closed",
+                "--close-code",
+                "successful",
+                "-m",
+                "ok",
+            ],
+            &["spc", "change", "work-note", "CHG0030001", "-m", "x"],
+            &["spc", "change", "assignment-group", "CHG0030001"],
+            &["spc", "change", "assigned-to", "CHG0030001", "--me"],
+            &["spc", "change", "start", "CHG0030001"],
+            &["spc", "change", "finish", "CHG0030001", "--at", "now"],
+            &["spc", "change", "plan", "CHG0030001", "backout", "-m", "x"],
+            &["spc", "change", "plan", "CHG0030001"],
+            &["spc", "change", "schedule", "CHG0030001", "--start", "now"],
+            &[
+                "spc",
+                "case",
+                "create-change",
+                "UniBe0003963",
+                "--type",
+                "emergency",
+            ],
+            &["spc", "incident", "create-change", "INC0012345", "-s", "x"],
+        ] {
+            assert!(Cli::try_parse_from(args).is_ok(), "{args:?}");
+        }
+        for args in [
+            &["spc", "change", "resolve", "CHG0030001"][..],
+            &["spc", "change", "reply", "CHG0030001"],
+            &["spc", "task", "create-change", "TASK001"],
+            &["spc", "change", "categorize", "CHG0030001"],
+            &["spc", "change", "images", "CHG0030001"],
+            &["spc", "change", "plan", "CHG0030001", "budget"],
+            &["spc", "change", "transition"],
         ] {
             assert!(Cli::try_parse_from(args).is_err(), "{args:?}");
         }

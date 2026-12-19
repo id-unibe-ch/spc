@@ -8,7 +8,8 @@ use termimad::MadSkin;
 
 use super::app::Detail;
 use crate::commands::ticket::{
-    activity_section, description_section, image_label, metadata_table, related_table,
+    activity_section, change_sections, description_section, image_label, metadata_table,
+    next_states_section, related_table,
 };
 
 pub fn render(content: &Detail, width: u16, graphics: bool) -> Text<'static> {
@@ -38,6 +39,13 @@ pub fn render(content: &Detail, width: u16, graphics: bool) -> Text<'static> {
     }
 
     let mut markdown = description_section(&content.ticket, &content.images);
+    if content.kind.supports_change_process() {
+        markdown.push_str(&change_sections(&content.ticket));
+        if let Some(states) = &content.next_states {
+            markdown.push_str(&next_states_section(states));
+            markdown.push_str("\n*Press `t` to move the change on.*\n");
+        }
+    }
     markdown.push('\n');
     markdown.push_str(&activity_section(&content.activity));
     if !content.images.is_empty() {

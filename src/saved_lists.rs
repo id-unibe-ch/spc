@@ -247,7 +247,7 @@ mod tests {
         let query = saved.encode(None, &ListQuery::default(), false).unwrap();
         assert_eq!(
             query,
-            "active=true^assigned_toDYNAMICabc^sys_class_nameINincident,sn_customerservice_unibe_case,incident_task^ORDERBYDESCnumber"
+            "active=true^assigned_toDYNAMICabc^sys_class_nameINincident,sn_customerservice_unibe_case,incident_task,change_request^ORDERBYDESCnumber"
         );
     }
 
@@ -305,7 +305,7 @@ mod tests {
         );
         assert_eq!(
             saved.encode(None, &query, false).unwrap(),
-            "active=true^sys_class_nameINincident,u_id_task^assigned_toDYNAMICabc^sys_class_nameINincident,sn_customerservice_unibe_case,incident_task^short_descriptionLIKEprinter^ORDERBYpriority"
+            "active=true^sys_class_nameINincident,u_id_task^assigned_toDYNAMICabc^sys_class_nameINincident,sn_customerservice_unibe_case,incident_task,change_request^short_descriptionLIKEprinter^ORDERBYpriority"
         );
         query.ticket_type = Some(TicketKind::Incident);
         assert!(

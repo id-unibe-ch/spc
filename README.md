@@ -2,7 +2,7 @@
 
 > **Here comes the solution you’ve been waiting for.**
 >
-> Meet **spc**: a simpler way to keep up with University of Bern incidents and cases — right from your terminal.
+> Meet **spc**: a simpler way to keep up with University of Bern incidents, cases, and changes — right from your terminal.
 
 Browse tickets, find the details that matter, and take action without hopping between screens. Prefer a visual workflow? Open the built-in terminal interface and work through your queue there.
 
@@ -87,7 +87,7 @@ normal browser and copy the session into `spc`:
 the portal before saving them.
 
 `spc info` checks the saved login. `spc status` shows your 20 newest active
-incidents, UniBe cases, and incident tasks assigned directly to you, plus 20 per
+incidents, UniBe cases, incident tasks, and changes assigned directly to you, plus 20 per
 type assigned to your groups (without repeating your own tickets). Sections appear side by
 side where the terminal is wide enough. Refresh the dashboard every 30 seconds
 with `spc status --watch`, or choose an interval with `spc status --watch 10`.
@@ -132,13 +132,16 @@ spc case list
 spc case show UniBe0003963 --timeline
 spc task list --assigned-to-group
 spc task show TASK0012345
+spc change list
+spc change show CHG0012345 --timeline
 ```
 
 Add `--open` to `show` to open the ticket in your system browser without
 printing its details.
 
 `show` lists related records: an incident shows its incident tasks and the
-UniBe case linked to it; a case or task shows its incident. The web portal
+UniBe case and changes linked to it; a case shows its incident and change; a
+task shows its incident; a change shows its incident and case. The web portal
 does not show these links.
 
 ### Filter and sort lists
@@ -195,6 +198,37 @@ offers `list`, `show`, `work-note`, `assignment-group`, `assigned-to`, and
 `resolve`; resolving a task asks for a closing state (Closed Complete,
 Incomplete, or Skipped) and close notes.
 
+### Work on changes
+
+Change requests (`CHG…`) follow a process (New → Assess → Authorize →
+Scheduled → Implement → Review → Closed). `spc change` offers `list`, `show`,
+`work-note`, `assignment-group`, and `assigned-to` like the other types, plus:
+
+```sh
+spc change create --type normal -s "Replace core switch" --ci "Switch" --start "2026-12-23 08:00" --end "2026-12-23 10:00"
+spc change transition CHG0012345            # pick the next state
+spc change transition CHG0012345 closed --close-code successful -m "Done"
+spc change start CHG0012345                 # actual start, default now
+spc change finish CHG0012345 --at "2026-12-23 09:45"
+spc change plan CHG0012345 implementation   # edit a plan in your editor
+spc change schedule CHG0012345 --start "2026-12-24 08:00" --end "2026-12-24 09:00"
+spc incident create-change INC0012345
+spc case create-change UniBe0003963
+```
+
+`show` lists the change details, its plans, and the states it can move to
+next; states that are blocked show what is missing. Closing asks for a close
+code and close notes. Times are local (`YYYY-MM-DD HH:MM`, or `now`). Changes
+have no replies, images, categorization, or resolve. `incident create-change`
+and `case create-change` create a change prefilled from the incident or case.
+The change is linked to the incident (for a case, to the case's incident); an
+incident can have several changes. A case is also linked to its change (one
+change per case).
+
+In `spc ui`, press `t` to transition a change, `S`/`F` to record the actual
+start/finish, `p` to edit a plan, `d` to set the schedule, and `C` on an
+incident or case to create a change for it.
+
 ### Create a ticket
 
 ```sh
@@ -223,6 +257,7 @@ spc --help
 spc incident --help
 spc case --help
 spc task --help
+spc change --help
 ```
 
 ## Made with AI
