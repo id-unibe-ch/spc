@@ -1,10 +1,11 @@
 use std::io::IsTerminal;
 
-use anyhow::bail;
+use anyhow::{Context, bail};
 use clap::{Args, Subcommand, ValueEnum};
 use comfy_table::{Attribute, Cell, ContentArrangement, Table, presets::UTF8_FULL_CONDENSED};
 use serde::Serialize;
 use termimad::MadSkin;
+use url::Url;
 
 use crate::actions::{self, Interaction, load_activity, load_images, load_related};
 use crate::activity::{ActivityEntry, activity_markdown};
@@ -352,6 +353,9 @@ impl ListArgs {
 pub struct ShowArgs {
     /// Ticket number (e.g. INC0012345 or UniBe0003963)
     pub number: String,
+    /// Open the ticket in the system browser without printing it
+    #[arg(long)]
+    pub open: bool,
     /// Output format
     #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
     pub format: OutputFormat,
@@ -365,6 +369,17 @@ impl ShowArgs {
         let number = normalize_number(kind, &self.number)?;
         let client = client()?;
         let ticket = client.ticket(kind, number).await?;
+        if self.open {
+            let url = ticket_browser_url(client.base_url(), kind, &ticket)?;
+            open::that_detached(url.as_str()).with_context(|| {
+                format!(
+                    "failed to open {} {} in the browser",
+                    kind.noun(),
+                    ticket.number
+                )
+            })?;
+            return Ok(());
+        }
         let related = load_related(&client, kind, &ticket, &mut print_warning).await;
         let activity = if self.timeline {
             Some(load_activity(&client, kind, &ticket, &mut print_warning).await)
@@ -407,6 +422,22 @@ impl ShowArgs {
         }
         Ok(())
     }
+}
+
+fn ticket_browser_url(base_url: &Url, kind: TicketKind, ticket: &Ticket) -> anyhow::Result<Url> {
+    if !images::is_valid_sys_id(&ticket.sys_id) {
+        bail!("{} sys_id is invalid", kind.noun());
+    }
+
+    let mut url = base_url.clone();
+    url.set_path("/sp");
+    url.set_query(None);
+    url.set_fragment(None);
+    url.query_pairs_mut()
+        .append_pair("id", "ticket")
+        .append_pair("table", kind.table())
+        .append_pair("sys_id", &ticket.sys_id);
+    Ok(url)
 }
 
 /// Prints the image list and, on terminals with graphics support, the images themselves.
@@ -977,6 +1008,35 @@ mod tests {
             r#"{"number":"INC001","short_description":"Cannot sign in","state":"In Progress","priority":"2 - High","impact":"3 - Low","urgency":"","caller_id":{"display_value":"Grace Hopper"},"u_affected_user":{"display_value":"Alan Turing"},"opened_by":"","company":{"display_value":"Uni Bern"},"assigned_to":{"display_value":"Ada Lovelace","link":"https://x.invalid/u/1"},"assignment_group":"","u_description_html":"<h1>Steps</h1><p>Reset <b>password</b></p>","description":"plain","business_service":{"display_value":"Email","link":"https://x.invalid/s/1"},"comments_and_work_notes":"journal"}"#,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn ticket_browser_url_uses_portal_ticket_view_for_each_kind() {
+        let base = Url::parse("https://portal.example/base").unwrap();
+        let mut ticket = ticket();
+        ticket.sys_id = "0123456789abcdef0123456789abcdef".into();
+
+        for (kind, table) in [
+            (TicketKind::Incident, "incident"),
+            (TicketKind::UniBeCase, "sn_customerservice_unibe_case"),
+            (TicketKind::IncidentTask, "incident_task"),
+        ] {
+            let url = ticket_browser_url(&base, kind, &ticket).unwrap();
+            assert_eq!(url.path(), "/sp");
+            let query: std::collections::HashMap<_, _> = url.query_pairs().into_owned().collect();
+            assert_eq!(query.get("id").map(String::as_str), Some("ticket"));
+            assert_eq!(query.get("table").map(String::as_str), Some(table));
+            assert_eq!(
+                query.get("sys_id").map(String::as_str),
+                Some(ticket.sys_id.as_str())
+            );
+        }
+    }
+
+    #[test]
+    fn ticket_browser_url_rejects_invalid_sys_id() {
+        let base = Url::parse("https://portal.example").unwrap();
+        assert!(ticket_browser_url(&base, TicketKind::Incident, &ticket()).is_err());
     }
 
     #[test]

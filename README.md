@@ -127,11 +127,15 @@ The source pane separates **Built-in** views from ServiceNow **My lists**. A sav
 ```sh
 spc incident list
 spc incident show INC0012345
+spc incident show INC0012345 --open
 spc case list
 spc case show UniBe0003963 --timeline
 spc task list --assigned-to-group
 spc task show TASK0012345
 ```
+
+Add `--open` to `show` to open the ticket in your system browser without
+printing its details.
 
 `show` lists related records: an incident shows its incident tasks and the
 UniBe case linked to it; a case or task shows its incident. The web portal

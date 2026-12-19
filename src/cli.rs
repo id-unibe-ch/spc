@@ -157,6 +157,23 @@ mod tests {
         );
         assert!(Cli::try_parse_from(["spc", "incident", "show", "INC001", "--timeline"]).is_ok());
         for args in [
+            &["spc", "incident", "show", "INC001", "--open"][..],
+            &["spc", "case", "show", "UniBe001", "--open"],
+            &["spc", "task", "show", "TASK001", "--open"],
+            &[
+                "spc",
+                "incident",
+                "show",
+                "INC001",
+                "--open",
+                "--format",
+                "json",
+                "--timeline",
+            ],
+        ] {
+            assert!(Cli::try_parse_from(args).is_ok(), "{args:?}");
+        }
+        for args in [
             &["spc", "incident", "list", "--limit", "0"][..],
             &["spc", "incident", "list", "--state", "new"],
             &["spc", "incident", "create", "INC001"],
