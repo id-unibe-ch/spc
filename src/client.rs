@@ -46,6 +46,12 @@ const CURRENT_USER_PATH: &str = "/api/now/ui/user/current_user";
 const TOKEN_HEADER: &str = "X-UserToken";
 const COOKIE_NAME: &str = "glide_user_activity";
 const TABLE_PATH: &str = "/api/now/table";
+const AMB_PATH: &str = "/amb";
+const AMB_SESSION_SETUP_PATH: &str = "/amb_session_setup.do";
+/// Longer than the bus's long-poll timeout (30 s) so `/meta/connect` can wait for events.
+const AMB_TIMEOUT: Duration = Duration::from_secs(90);
+/// Error message when ServiceNow rejects the saved credentials.
+pub const SESSION_REJECTED: &str = "session was rejected";
 const ATTACHMENT_PATH: &str = "/api/now/attachment";
 const MAX_DOWNLOAD_BYTES: usize = 25 * 1024 * 1024;
 const TICKET_FIELDS: &str = "sys_id,number,short_description,state,priority,impact,urgency,caller_id,u_affected_user,opened_by,company,assigned_to,assignment_group,u_description_html,description,u_technical_service,service_offering,business_service,contact_type,u_competence_center,incident,comments_and_work_notes,u_customer_reply_pending,sys_updated_on,sys_updated_by";
@@ -117,6 +123,8 @@ pub struct Download {
 pub struct ServiceNowClient {
     base_url: Url,
     client: Client,
+    /// Message bus requests only (separate cookie jar).
+    bus: Client,
     /// Used for URLs outside the portal so credentials never leave its origin.
     anonymous: Client,
 }
@@ -133,19 +141,24 @@ impl ServiceNowClient {
         headers.insert(TOKEN_HEADER, token);
         headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
 
-        let jar = Jar::default();
-        jar.add_cookie_str(
-            &format!("{COOKIE_NAME}={}", profile.user_activity()),
-            &base_url,
-        );
-
-        let client = Client::builder()
-            .default_headers(headers)
-            .cookie_provider(Arc::new(jar))
-            .redirect(Policy::none())
-            .timeout(REQUEST_TIMEOUT)
-            .build()
-            .context("failed to build HTTP client")?;
+        let authenticated = || {
+            let jar = Jar::default();
+            jar.add_cookie_str(
+                &format!("{COOKIE_NAME}={}", profile.user_activity()),
+                &base_url,
+            );
+            Client::builder()
+                .default_headers(headers.clone())
+                .cookie_provider(Arc::new(jar))
+                .redirect(Policy::none())
+                .timeout(REQUEST_TIMEOUT)
+                .build()
+                .context("failed to build HTTP client")
+        };
+        let client = authenticated()?;
+        // The message bus sets load balancer and Bayeux cookies that make REST requests fail
+        // with 401, so it gets its own cookie jar.
+        let bus = authenticated()?;
         let anonymous = Client::builder()
             .redirect(Policy::limited(5))
             .timeout(REQUEST_TIMEOUT)
@@ -155,6 +168,7 @@ impl ServiceNowClient {
         Ok(Self {
             base_url,
             client,
+            bus,
             anonymous,
         })
     }
@@ -276,8 +290,45 @@ impl ServiceNowClient {
         user_sys_id: &str,
         limit: u32,
     ) -> anyhow::Result<Vec<TicketSummary>> {
+        self.assigned_or_group(
+            kind,
+            group_ids,
+            user_sys_id,
+            "u_customer_reply_pending=true^",
+            false,
+            limit,
+        )
+        .await
+    }
+
+    /// Active tickets of `kind` assigned to the user or to one of their groups (and, with
+    /// `include_watched`, those listing the user as watcher or work notes watcher), most recently
+    /// updated first (watched by `spc daemon`).
+    pub async fn watched(
+        &self,
+        kind: TicketKind,
+        group_ids: &[String],
+        user_sys_id: &str,
+        include_watched: bool,
+        limit: u32,
+    ) -> anyhow::Result<Vec<TicketSummary>> {
+        self.assigned_or_group(kind, group_ids, user_sys_id, "", include_watched, limit)
+            .await
+    }
+
+    /// `active=true^<extra>` tickets matching [`assignee_clause`] (group ids queried in chunks),
+    /// deduplicated and most recently updated first.
+    async fn assigned_or_group(
+        &self,
+        kind: TicketKind,
+        group_ids: &[String],
+        user_sys_id: &str,
+        extra: &str,
+        include_watched: bool,
+        limit: u32,
+    ) -> anyhow::Result<Vec<TicketSummary>> {
         if !is_valid_sys_id(user_sys_id) || group_ids.iter().any(|id| !is_valid_sys_id(id)) {
-            bail!("reply query contains an invalid sys_id");
+            bail!("assignment query contains an invalid sys_id");
         }
         let request = ListRequest::new(limit, 0)?;
         let mut chunks: Vec<&[String]> = group_ids.chunks(GROUP_ID_CHUNK).collect();
@@ -286,13 +337,6 @@ impl ServiceNowClient {
         }
         let mut tickets = Vec::new();
         for (index, chunk) in chunks.into_iter().enumerate() {
-            let mut assignee = Vec::new();
-            if index == 0 {
-                assignee.push(format!("assigned_to={user_sys_id}"));
-            }
-            if !chunk.is_empty() {
-                assignee.push(format!("assignment_groupIN{}", chunk.join(",")));
-            }
             let body = self
                 .get(
                     &table_path(kind),
@@ -300,8 +344,17 @@ impl ServiceNowClient {
                         (
                             "sysparm_query",
                             format!(
-                                "active=true^u_customer_reply_pending=true^{}^ORDERBYDESCsys_updated_on",
-                                assignee.join("^OR")
+                                "active=true^{extra}{}^ORDERBYDESCsys_updated_on",
+                                assignee_clause(
+                                    user_sys_id,
+                                    chunk,
+                                    index == 0,
+                                    if include_watched {
+                                        kind.watcher_fields()
+                                    } else {
+                                        &[]
+                                    }
+                                )
                             ),
                         ),
                         ("sysparm_fields", TICKET_LIST_FIELDS.to_owned()),
@@ -319,6 +372,58 @@ impl ServiceNowClient {
         tickets.sort_by(|left, right| right.tracking.updated_on.cmp(&left.tracking.updated_on));
         tickets.truncate(request.limit as usize);
         Ok(tickets)
+    }
+
+    /// Sends a batch of Bayeux messages to the portal's Asynchronous Message Bus (long-polling
+    /// transport) and returns the reply messages. Only meta messages (handshake, subscribe,
+    /// connect, disconnect) are sent; nothing is published.
+    pub async fn amb_exchange(
+        &self,
+        messages: &serde_json::Value,
+    ) -> anyhow::Result<Vec<serde_json::Value>> {
+        let response = self
+            .bus
+            .post(self.endpoint(AMB_PATH, &[]))
+            .header(ACCEPT, "application/json")
+            .timeout(AMB_TIMEOUT)
+            .json(messages)
+            .send()
+            .await
+            .context("request to the message bus failed")?;
+        let response = check_status(response).await?;
+        let body = response
+            .bytes()
+            .await
+            .context("failed to read message bus response")?;
+        serde_json::from_slice(&body).context("message bus returned malformed JSON")
+    }
+
+    /// Binds a message bus client to the glide session (as the portal does after the
+    /// handshake) and returns the reported `glide.session.status`.
+    pub async fn amb_session_setup(&self, client_id: &str) -> anyhow::Result<String> {
+        #[derive(Deserialize)]
+        struct Setup {
+            #[serde(rename = "glide.session.status", default)]
+            status: String,
+        }
+        let id = HeaderValue::from_str(client_id).context("invalid message bus client id")?;
+        let response = self
+            .bus
+            .post(self.endpoint(AMB_SESSION_SETUP_PATH, &[]))
+            .header(ACCEPT, "application/json")
+            .header(CONTENT_TYPE, "application/json;charset=UTF-8")
+            .header("X-CometD-SessionID", id)
+            .send()
+            .await
+            .context("message bus session setup failed")?;
+        let body = check_status(response)
+            .await?
+            .bytes()
+            .await
+            .context("failed to read message bus session setup response")?;
+        let setup: Setup = serde_json::from_slice(&body)
+            .context("message bus session setup returned malformed JSON")?;
+        Ok(setup.status)
     }
 
     pub async fn my_lists(&self, user_name: &str) -> anyhow::Result<Vec<SavedList>> {
@@ -1296,22 +1401,53 @@ impl ServiceNowClient {
                 None => bail!("ServiceNow refused {refused} ({status})"),
             }
         }
-        match status {
-            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => bail!("session was rejected"),
-            status if status.is_redirection() => bail!("session was redirected (expired?)"),
-            status if !status.is_success() => {
-                let path = response.url().path().to_owned();
-                let body = response.bytes().await.unwrap_or_default();
-                match error_message(&body) {
-                    Some(message) => {
-                        bail!("service portal returned {status} for {path}: {message}")
-                    }
-                    None => bail!("service portal returned {status} for {path}"),
-                }
-            }
-            _ => Ok(response),
-        }
+        check_status(response).await
     }
+}
+
+/// Turns rejected sessions, redirects, and other non-success statuses into errors.
+async fn check_status(response: Response) -> anyhow::Result<Response> {
+    match response.status() {
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => bail!(SESSION_REJECTED),
+        status if status.is_redirection() => bail!("session was redirected (expired?)"),
+        status if !status.is_success() => {
+            let path = response.url().path().to_owned();
+            let body = response.bytes().await.unwrap_or_default();
+            match error_message(&body) {
+                Some(message) => {
+                    bail!("service portal returned {status} for {path}: {message}")
+                }
+                None => bail!("service portal returned {status} for {path}"),
+            }
+        }
+        _ => Ok(response),
+    }
+}
+
+/// `assigned_to=<user>^ORassignment_groupIN<groups>`, plus each of `watch_fields` containing
+/// the user; the user terms are only included when asked (once across group chunks). Watchers
+/// added by e-mail address are not matched.
+pub fn assignee_clause(
+    user_sys_id: &str,
+    group_ids: &[String],
+    include_user: bool,
+    watch_fields: &[&str],
+) -> String {
+    let mut assignee = Vec::new();
+    if include_user {
+        assignee.push(format!("assigned_to={user_sys_id}"));
+    }
+    if !group_ids.is_empty() {
+        assignee.push(format!("assignment_groupIN{}", group_ids.join(",")));
+    }
+    if include_user {
+        assignee.extend(
+            watch_fields
+                .iter()
+                .map(|field| format!("{field}LIKE{user_sys_id}")),
+        );
+    }
+    assignee.join("^OR")
 }
 
 fn table_path(kind: TicketKind) -> String {
@@ -1567,6 +1703,89 @@ mod tests {
         for request in requests {
             request.assert_async().await;
         }
+    }
+
+    #[tokio::test]
+    async fn watches_tickets_of_user_and_groups() {
+        let mut server = Server::new_async().await;
+        let mock = server
+            .mock("GET", "/api/now/table/incident_task")
+            .match_query(Matcher::AllOf(vec![
+                Matcher::UrlEncoded(
+                    "sysparm_query".into(),
+                    "active=true^assigned_to=user1^ORassignment_groupINgroup1,group2^ORwatch_listLIKEuser1^ORDERBYDESCsys_updated_on".into(),
+                ),
+                Matcher::UrlEncoded("sysparm_display_value".into(), "all".into()),
+            ]))
+            .with_body(r#"{"result":[{"number":"TASK1"}]}"#)
+            .create_async()
+            .await;
+        let tickets = client(&server)
+            .watched(
+                TicketKind::IncidentTask,
+                &["group1".into(), "group2".into()],
+                "user1",
+                true,
+                100,
+            )
+            .await
+            .unwrap();
+        assert_eq!(tickets[0].number, "TASK1");
+        mock.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn exchanges_message_bus_batches_and_binds_session() {
+        let mut server = Server::new_async().await;
+        let bus = server
+            .mock("POST", "/amb")
+            .match_header("x-usertoken", "token")
+            .match_body(Matcher::Json(
+                serde_json::json!([{"channel": "/meta/connect"}]),
+            ))
+            .with_header("set-cookie", "BAYEUX_BROWSER=bus; Path=/")
+            .with_body(r#"[{"channel":"/meta/connect","successful":true}]"#)
+            .create_async()
+            .await;
+        let rest = server
+            .mock("GET", "/api/now/ui/user/current_user")
+            .match_header("cookie", "glide_user_activity=activity")
+            .with_body(r#"{"result":{"user_name":"me"}}"#)
+            .create_async()
+            .await;
+        let setup = server
+            .mock("POST", "/amb_session_setup.do")
+            .match_header("x-cometd-sessionid", "c1")
+            .with_body(r#"{"bind":true,"glide.session.status":"session.logged.in"}"#)
+            .create_async()
+            .await;
+        let rejected = server
+            .mock("POST", "/amb")
+            .match_body(Matcher::Json(serde_json::json!([])))
+            .with_status(401)
+            .create_async()
+            .await;
+        let client = client(&server);
+        let replies = client
+            .amb_exchange(&serde_json::json!([{"channel": "/meta/connect"}]))
+            .await
+            .unwrap();
+        assert_eq!(replies[0]["successful"], true);
+        // Bus cookies must not leak into REST requests (ServiceNow answers those with 401).
+        client.current_user().await.unwrap();
+        rest.assert_async().await;
+        assert_eq!(
+            client.amb_session_setup("c1").await.unwrap(),
+            "session.logged.in"
+        );
+        let error = client
+            .amb_exchange(&serde_json::json!([]))
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains(super::SESSION_REJECTED));
+        bus.assert_async().await;
+        setup.assert_async().await;
+        rejected.assert_async().await;
     }
 
     #[tokio::test]

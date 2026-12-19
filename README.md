@@ -170,6 +170,77 @@ count as updated when they changed after `spc` first created that file, and
 entries are forgotten after 180 days. In the TUI, press `u` to jump to the next
 ticket that needs attention.
 
+### Get desktop notifications
+
+```sh
+spc daemon                       # stays in the foreground; stop with Ctrl+C
+spc daemon --test-notification   # check that notifications appear
+```
+
+The daemon watches the active tickets assigned to you or your groups and shows a
+desktop notification when a customer replies, a ticket is assigned to you, a new
+ticket arrives in one of your groups, or someone else updates a ticket. Tickets
+listing you as a watcher or work notes watcher (by user, not by e-mail address)
+are watched too: any change by someone else, including adding you, is reported. It
+listens on ServiceNow's message bus (the push channel the portal uses), so
+changes arrive within seconds; while the bus is unavailable it polls instead.
+Starting the daemon is silent: only changes after the start are reported. When
+the login expires it shows a notification and exits; run `spc login` and start
+it again.
+
+Settings live in the `[daemon]` section of `spc/config.toml` (all optional):
+
+```toml
+[daemon]
+transport = "auto"      # auto (message bus, polling as fallback) | amb | poll
+poll_interval = 60      # seconds between polls when not using the message bus
+kinds = ["incident", "case", "task", "change", "change-task"]
+
+[daemon.notify]
+reply = true            # customer replied
+assigned_to_me = true   # someone assigned a ticket to you
+new_in_group = true     # new ticket in one of your groups
+updated = true          # someone else changed a ticket
+watched = true          # someone else changed a ticket you watch (false: ignore watched tickets)
+```
+
+`--transport` and `--interval` override the file. To run it in the background,
+use a systemd user unit on Linux (`~/.config/systemd/user/spc-daemon.service`,
+then `systemctl --user enable --now spc-daemon`):
+
+```ini
+[Unit]
+Description=spc ticket notifications
+After=graphical-session.target
+
+[Service]
+ExecStart=%h/.nix-profile/bin/spc daemon
+Restart=on-failure
+RestartSec=300
+
+[Install]
+WantedBy=default.target
+```
+
+On macOS, use a launchd agent (`~/Library/LaunchAgents/ch.unibe.spc.daemon.plist`,
+then `launchctl load ~/Library/LaunchAgents/ch.unibe.spc.daemon.plist`):
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>ch.unibe.spc.daemon</string>
+  <key>ProgramArguments</key>
+  <array><string>/usr/local/bin/spc</string><string>daemon</string></array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+</dict>
+</plist>
+```
+
+Adjust the path to `spc` to your installation.
+
 ### Filter and sort lists
 
 `list` shows active tickets, newest first. Add `--all` to include resolved, closed, and canceled tickets. Filter with `-f`/`--filter`, which you can repeat; terms are combined with AND:
