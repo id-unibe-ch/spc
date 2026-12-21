@@ -282,6 +282,57 @@ impl PlanField {
     }
 }
 
+fn plan_marker(field: PlanField) -> String {
+    format!("<!-- spc-plan: {} -->", field.label())
+}
+
+/// Prefills all change plans in one editor buffer with boundaries that are not saved.
+pub fn plan_template(details: &ChangeDetails) -> String {
+    PlanField::ALL
+        .iter()
+        .map(|&field| {
+            format!(
+                "{}\n{}\n",
+                plan_marker(field),
+                field.current(details).trim()
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Parses the ordered editor-only markers, refusing ambiguous or missing sections.
+pub fn parse_plan_template(text: &str) -> anyhow::Result<Vec<(PlanField, String)>> {
+    let mut sections = Vec::new();
+    let mut content = String::new();
+    let mut next = 0;
+    for line in text.lines() {
+        let line = line.trim_end_matches('\r');
+        if line.starts_with("<!-- spc-plan:") {
+            if next >= PlanField::ALL.len() || line != plan_marker(PlanField::ALL[next]) {
+                bail!("invalid change plan section marker or order");
+            }
+            if next == 0 {
+                if !content.trim().is_empty() {
+                    bail!("text before the first change plan section");
+                }
+            } else {
+                sections.push((PlanField::ALL[next - 1], content.trim().to_owned()));
+            }
+            content.clear();
+            next += 1;
+        } else {
+            content.push_str(line);
+            content.push('\n');
+        }
+    }
+    if next != PlanField::ALL.len() {
+        bail!("missing change plan section marker");
+    }
+    sections.push((PlanField::ALL[next - 1], content.trim().to_owned()));
+    Ok(sections)
+}
+
 /// Converts a local `YYYY-MM-DD HH:MM[:SS]` (or "now") to the UTC API value.
 pub fn parse_local_time(input: &str) -> anyhow::Result<String> {
     to_api_time(input, &TimeZone::system())
@@ -406,5 +457,37 @@ mod tests {
         assert!(ensure_order("2026-01-01 10:00:00", "2026-01-01 11:00:00").is_ok());
         assert!(ensure_order("2026-01-01 10:00:00", "2026-01-01 10:00:00").is_err());
         assert!(ensure_order("", "2026-01-01 10:00:00").is_ok());
+    }
+
+    #[test]
+    fn combined_plan_round_trips_multiline_text_and_empty_sections() {
+        let details = ChangeDetails {
+            justification: "Why\n\n# Markdown heading".into(),
+            test_plan: "Run tests".into(),
+            ..ChangeDetails::default()
+        };
+        let template = plan_template(&details);
+        assert!(template.contains("<!-- spc-plan: Risk and impact analysis -->"));
+        let parsed = parse_plan_template(&template).unwrap();
+        assert_eq!(parsed.len(), 5);
+        assert_eq!(parsed[0], (PlanField::Justification, details.justification));
+        assert_eq!(parsed[2], (PlanField::Risk, String::new()));
+        assert_eq!(parsed[4], (PlanField::Test, details.test_plan));
+    }
+
+    #[test]
+    fn combined_plan_rejects_modified_missing_or_duplicate_markers() {
+        let template = plan_template(&ChangeDetails::default());
+        for invalid in [
+            template.replace("<!-- spc-plan: Test plan -->", ""),
+            template.replace(
+                "<!-- spc-plan: Test plan -->",
+                "<!-- spc-plan: Backout plan -->",
+            ),
+            template.replace("<!-- spc-plan: Test plan -->", "<!-- spc-plan: Testing -->"),
+            format!("unmarked text\n{template}"),
+        ] {
+            assert!(parse_plan_template(&invalid).is_err(), "{invalid}");
+        }
     }
 }

@@ -21,7 +21,8 @@ use crate::categorization::{
 };
 use crate::change::{
     CLOSE_CODE_FIELD, CLOSE_NOTES_FIELD, FALLBACK_CLOSE_CODES, PlanField, TIME_INPUT_HINT,
-    Transition, WorkTime, ensure_order, local_display, parse_local_time,
+    Transition, WorkTime, ensure_order, local_display, parse_local_time, parse_plan_template,
+    plan_template,
 };
 use crate::client::ServiceNowClient;
 use crate::creation::{
@@ -935,7 +936,7 @@ pub async fn work_time(
     Ok(())
 }
 
-/// Edits a plan field of a change in the editor, starting from its current text.
+/// Edits one or all change plans in the editor, starting from their current text.
 pub async fn edit_plan(
     client: &ServiceNowClient,
     number: &str,
@@ -948,26 +949,55 @@ pub async fn edit_plan(
     let number = normalize_number(kind, number)?;
     let ticket = client.ticket(kind, number).await?;
     let details = &ticket.change_details;
-    let field = match field {
-        Some(field) => field,
-        None => {
-            let labels = PlanField::ALL
-                .iter()
-                .map(|field| {
-                    if field.current(details).trim().is_empty() {
-                        format!("{} (empty)", field.label())
-                    } else {
-                        field.label().to_owned()
-                    }
-                })
-                .collect();
-            match ui.pick("Plan", labels, 0).await? {
-                Some(index) => PlanField::ALL[index],
-                None => return cancelled(ui).map(|_: Option<()>| ()),
-            }
-        }
-    };
     let title = ticket_title(&ticket);
+    let Some(field) = field else {
+        if message.is_some() {
+            bail!("--message requires a plan field");
+        }
+        let help = vec![
+            title.clone(),
+            "Write below each labeled section; do not edit the section markers.".to_owned(),
+            "Empty sections clear their plans. Markdown headings are kept.".to_owned(),
+            "You will see a preview and confirm before anything is sent.".to_owned(),
+        ];
+        let Some(text) = ui
+            .compose(&plan_template(details), help, CommentStyle::Html)
+            .await?
+        else {
+            ui.info("Aborted: empty text.".to_owned());
+            return Ok(());
+        };
+        let changed: Vec<_> = parse_plan_template(&text)?
+            .into_iter()
+            .filter(|(field, text)| text != field.current(details).trim())
+            .collect();
+        if changed.is_empty() {
+            ui.info("No change.".to_owned());
+            return Ok(());
+        }
+        let mut preview = vec![format!("{title}:")];
+        for (field, text) in &changed {
+            preview.push(format!("  {}:", field.label()));
+            preview.push(if text.is_empty() {
+                "    (clear)".to_owned()
+            } else {
+                quote(text)
+            });
+        }
+        if !ui
+            .confirm(preview.join("\n"), "Save the change plans?")
+            .await?
+        {
+            return cancelled(ui).map(|_: Option<()>| ());
+        }
+        let values: Vec<_> = changed
+            .iter()
+            .map(|(field, text)| (field.field(), text.clone()))
+            .collect();
+        client.update_fields(kind, &ticket.sys_id, &values).await?;
+        ui.info(format!("Updated the plans of {}.", ticket.number));
+        return Ok(());
+    };
     let current = field.current(details).trim().to_owned();
     let help = editor_help(
         &title,
@@ -2010,6 +2040,7 @@ mod tests {
 
     use super::*;
     use crate::credentials::LoginProfile;
+    use crate::ticket::ChangeDetails;
 
     /// Answers prompts from a script and records everything shown.
     #[derive(Default)]
@@ -2019,6 +2050,7 @@ mod tests {
         texts: VecDeque<Option<String>>,
         confirms: VecDeque<bool>,
         shown: Vec<String>,
+        composed: Vec<(String, Vec<String>, CommentStyle)>,
     }
 
     impl Interaction for Scripted {
@@ -2040,10 +2072,11 @@ mod tests {
 
         async fn compose(
             &mut self,
-            _initial: &str,
-            _help: Vec<String>,
-            _style: CommentStyle,
+            initial: &str,
+            help: Vec<String>,
+            style: CommentStyle,
         ) -> anyhow::Result<Option<String>> {
+            self.composed.push((initial.to_owned(), help, style));
             Ok(self.texts.pop_front().expect("unexpected compose"))
         }
 
@@ -2073,6 +2106,109 @@ mod tests {
             .with_body(r#"{"result":[{"sys_id":"abc123","number":"INC001","short_description":"Broken"}]}"#)
             .create_async()
             .await
+    }
+
+    #[tokio::test]
+    async fn combined_plan_updates_changed_sections_in_one_patch() {
+        use crate::creation::tests::id;
+
+        let mut server = Server::new_async().await;
+        let sys_id = id(1);
+        let _ticket = server
+            .mock("GET", "/api/now/v2/table/change_request")
+            .match_query(Matcher::Any)
+            .with_body(format!(
+                r#"{{"result":[{{"sys_id":"{sys_id}","number":"CHG001","short_description":"Upgrade","justification":"Old reason","backout_plan":"Old backout"}}]}}"#
+            ))
+            .create_async()
+            .await;
+        let patch = server
+            .mock(
+                "PATCH",
+                format!("/api/now/v2/table/change_request/{sys_id}").as_str(),
+            )
+            .match_query(Matcher::Any)
+            .match_body(Matcher::Json(serde_json::json!({
+                "justification": "New reason\n\n# Markdown heading",
+                "backout_plan": ""
+            })))
+            .with_body(
+                r#"{"result":{"number":"CHG001","justification":"New reason\n\n# Markdown heading","backout_plan":""}}"#,
+            )
+            .expect(1)
+            .create_async()
+            .await;
+        let details = ChangeDetails {
+            justification: "Old reason".into(),
+            backout_plan: "Old backout".into(),
+            ..ChangeDetails::default()
+        };
+        let edited = plan_template(&details)
+            .replace("Old reason", "New reason\n\n# Markdown heading")
+            .replace("Old backout", "");
+        let mut ui = Scripted {
+            texts: [Some(edited)].into(),
+            confirms: [true].into(),
+            ..Scripted::default()
+        };
+        edit_plan(&client(&server), "CHG001", None, None, &mut ui)
+            .await
+            .unwrap();
+        patch.assert_async().await;
+        assert_eq!(ui.composed.len(), 1);
+        assert_eq!(ui.composed[0].0, plan_template(&details));
+        assert_eq!(ui.composed[0].2, CommentStyle::Html);
+        assert!(ui.shown[0].contains("Justification:\n    │ New reason"));
+        assert!(ui.shown[0].contains("Backout plan:\n    (clear)"));
+        assert!(!ui.shown[0].contains("Implementation plan:"));
+    }
+
+    #[tokio::test]
+    async fn combined_plan_skips_unchanged_cancelled_and_malformed_edits() {
+        use crate::creation::tests::id;
+
+        let mut server = Server::new_async().await;
+        let sys_id = id(1);
+        let ticket = server
+            .mock("GET", "/api/now/v2/table/change_request")
+            .match_query(Matcher::Any)
+            .with_body(format!(
+                r#"{{"result":[{{"sys_id":"{sys_id}","number":"CHG001","justification":"Old reason"}}]}}"#
+            ))
+            .expect(4)
+            .create_async()
+            .await;
+        let template = plan_template(&ChangeDetails {
+            justification: "Old reason".into(),
+            ..ChangeDetails::default()
+        });
+        for (text, confirm, invalid) in [
+            (None, None, false),
+            (Some(template.clone()), None, false),
+            (
+                Some(template.replace("<!-- spc-plan: Test plan -->", "")),
+                None,
+                true,
+            ),
+            (
+                Some(plan_template(&ChangeDetails::default())),
+                Some(false),
+                false,
+            ),
+        ] {
+            let mut ui = Scripted {
+                texts: [text].into(),
+                confirms: confirm.into_iter().collect(),
+                ..Scripted::default()
+            };
+            let result = edit_plan(&client(&server), "CHG001", None, None, &mut ui).await;
+            if invalid {
+                assert!(result.is_err());
+            } else {
+                result.unwrap();
+            }
+        }
+        ticket.assert_async().await;
     }
 
     #[tokio::test]
