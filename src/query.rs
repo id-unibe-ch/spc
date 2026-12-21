@@ -348,8 +348,8 @@ impl ListQuery {
         for condition in &self.conditions {
             terms.push(condition.encode()?);
         }
-        if let Some((field, value)) = self.attention.and_then(Attention::query) {
-            terms.push(format!("{field}={value}"));
+        if let Some(atom) = self.attention.and_then(Attention::atom) {
+            terms.push(atom.encode()?);
         }
         if let Some(search) = self.search.as_deref().filter(|s| !s.trim().is_empty()) {
             terms.push(format!("123TEXTQUERY321={}", query_value(search)?));

@@ -269,7 +269,7 @@ mod tests {
                 json!({"channel": channel, "data": {"metadata": {
                     "operation": "update", "table_name": "incident",
                     "display_value": "INC0489377", "changes": ["work_notes"]}}}),
-                json!({"channel": channel, "data": {"metadata": {"table_name": "problem"}}}),
+                json!({"channel": channel, "data": {"metadata": {"table_name": "sc_req_item"}}}),
                 json!({"channel": "/other", "data": {}}),
                 json!({"channel": "/meta/connect", "successful": true,
                        "ext": {SESSION_STATUS: LOGGED_IN}}),

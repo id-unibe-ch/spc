@@ -670,6 +670,7 @@ impl ServiceNowClient {
     /// Creates a record and returns its number and the stored reference values. Changes are
     /// created through the Change Management API, which applies the change model.
     pub async fn create(&self, request: &CreateRequest) -> anyhow::Result<CreatedTicket> {
+        request.kind.ensure_writable()?;
         let path = if request.kind == TicketKind::Change {
             CHANGE_CREATE_PATH.to_owned()
         } else {
@@ -1195,6 +1196,19 @@ impl ServiceNowClient {
             .await
     }
 
+    /// Incidents linked to the problem `problem_sys_id`.
+    pub async fn linked_to_problem(
+        &self,
+        kind: TicketKind,
+        problem_sys_id: &str,
+    ) -> anyhow::Result<Vec<TicketSummary>> {
+        let field = kind
+            .problem_field()
+            .with_context(|| format!("{} records are not linked to problems", kind.noun()))?;
+        self.linked_to(kind, field, TicketKind::Problem, problem_sys_id)
+            .await
+    }
+
     /// Tasks of `task_kind` (incident or change tasks) of the parent record `parent_sys_id`.
     pub async fn tasks_of(
         &self,
@@ -1260,6 +1274,7 @@ impl ServiceNowClient {
         fields: &str,
         body: serde_json::Value,
     ) -> anyhow::Result<Vec<u8>> {
+        kind.ensure_writable()?;
         let url = self.endpoint(
             &format!("{}/{sys_id}", table_path(kind)),
             &[
@@ -1592,6 +1607,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn refuses_to_change_problems_without_sending_a_request() {
+        let mut server = Server::new_async().await;
+        let patch = server
+            .mock("PATCH", Matcher::Any)
+            .expect(0)
+            .create_async()
+            .await;
+        let client = client(&server);
+        let sys_id = "0123456789abcdef0123456789abcdef";
+        let error = client
+            .update_fields(TicketKind::Problem, sys_id, &[("work_notes", "x".into())])
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("problems are read-only"),
+            "{error}"
+        );
+        patch.assert_async().await;
+    }
+
+    #[tokio::test]
     async fn loads_all_active_user_groups_without_truncating_memberships() {
         let mut server = Server::new_async().await;
         let page: Vec<_> = (0..100)
@@ -1852,7 +1888,7 @@ mod tests {
             .match_query(Matcher::AllOf(vec![
                 Matcher::UrlEncoded(
                     "sysparm_query".into(),
-                    "active=true^assigned_toDYNAMICabc^sys_class_nameINincident,sn_customerservice_unibe_case,incident_task,change_request,change_task^ORDERBYDESCnumber"
+                    "active=true^assigned_toDYNAMICabc^sys_class_nameINincident,sn_customerservice_unibe_case,incident_task,change_request,change_task,problem^ORDERBYDESCnumber"
                         .into(),
                 ),
                 Matcher::UrlEncoded("sysparm_offset".into(), "50".into()),

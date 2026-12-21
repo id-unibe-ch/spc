@@ -316,10 +316,11 @@ fn term_atoms(term: &Term, context: &Lookups) -> anyhow::Result<Vec<Atom>> {
         }
         Qualifier::Attention => {
             for value in &term.values {
-                let (field, code) = attention_value(value)?
-                    .query()
-                    .context("attention filter is local only")?;
-                atoms.push(Atom::new(field, Operator::Equals, vec![code.to_owned()]));
+                atoms.push(
+                    attention_value(value)?
+                        .atom()
+                        .context("attention filter is local only")?,
+                );
             }
         }
     }
@@ -557,7 +558,7 @@ mod tests {
         let lookups = Lookups::default();
         assert_eq!(
             encode("attention:reply,NEW", &lookups).unwrap(),
-            "u_customer_reply_pending=true^ORstate=1^ORDERBYDESCnumber"
+            "u_customer_reply_pending=true^ORstateIN1,101^ORDERBYDESCnumber"
         );
         assert_eq!(
             encode("-attention:reply", &lookups).unwrap(),

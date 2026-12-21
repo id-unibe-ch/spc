@@ -230,7 +230,7 @@ mod tests {
         let query = saved.encode(None, &ListQuery::default(), false).unwrap();
         assert_eq!(
             query,
-            "active=true^assigned_toDYNAMICabc^sys_class_nameINincident,sn_customerservice_unibe_case,incident_task,change_request,change_task^ORDERBYDESCnumber"
+            "active=true^assigned_toDYNAMICabc^sys_class_nameINincident,sn_customerservice_unibe_case,incident_task,change_request,change_task,problem^ORDERBYDESCnumber"
         );
     }
 
@@ -247,7 +247,7 @@ mod tests {
 
     #[test]
     fn parses_my_lists_and_disables_other_tables() {
-        let body = br#"{"result":[{"sys_id":{"value":"0123456789abcdef0123456789abcdef"},"title":{"value":"  Cases  "},"table":{"value":"sn_customerservice_unibe_case"},"condition":{"value":"state=2"},"fixed_query":{"value":"active=true"},"active":{"value":"true"}},{"sys_id":{"value":"0123456789abcdef0123456789abcdef"},"title":{"value":"Problems"},"table":{"value":"problem"},"condition":{"value":""},"active":{"value":"true"}},{"sys_id":{"value":"0123456789abcdef0123456789abcdef"},"title":{"value":"Old"},"table":{"value":"incident"},"condition":{"value":""},"active":{"value":"false"}}]}"#;
+        let body = br#"{"result":[{"sys_id":{"value":"0123456789abcdef0123456789abcdef"},"title":{"value":"  Cases  "},"table":{"value":"sn_customerservice_unibe_case"},"condition":{"value":"state=2"},"fixed_query":{"value":"active=true"},"active":{"value":"true"}},{"sys_id":{"value":"0123456789abcdef0123456789abcdef"},"title":{"value":"Requests"},"table":{"value":"sc_req_item"},"condition":{"value":""},"active":{"value":"true"}},{"sys_id":{"value":"0123456789abcdef0123456789abcdef"},"title":{"value":"Old"},"table":{"value":"incident"},"condition":{"value":""},"active":{"value":"false"}}]}"#;
         let saved = parse(body).unwrap();
         assert_eq!(saved.len(), 2);
         assert_eq!(
@@ -288,7 +288,7 @@ mod tests {
         );
         assert_eq!(
             saved.encode(None, &query, false).unwrap(),
-            "active=true^sys_class_nameINincident,u_id_task^assigned_toDYNAMICabc^sys_class_nameINincident,sn_customerservice_unibe_case,incident_task,change_request,change_task^short_descriptionLIKEprinter^ORDERBYpriority"
+            "active=true^sys_class_nameINincident,u_id_task^assigned_toDYNAMICabc^sys_class_nameINincident,sn_customerservice_unibe_case,incident_task,change_request,change_task,problem^short_descriptionLIKEprinter^ORDERBYpriority"
         );
         query.ticket_type = Some(TicketKind::Incident);
         assert!(

@@ -763,8 +763,8 @@ mod tests {
                 fixed_query: String::new(),
             },
             SavedList {
-                title: "Problems".into(),
-                table: "problem".into(),
+                title: "Requests".into(),
+                table: "sc_req_item".into(),
                 condition: String::new(),
                 fixed_query: String::new(),
             },
@@ -776,7 +776,7 @@ mod tests {
         assert!(text.contains("Built-in"));
         assert!(text.contains("My lists"));
         assert!(text.contains("Assigned"));
-        assert!(text.contains("Problems (problem)"));
+        assert!(text.contains("Requests (sc_req_item)"));
         app.kind = KINDS.len();
         app.lists[KINDS.len()].rows.push(ListedTicket::from_summary(
             TicketKind::UniBeCase,

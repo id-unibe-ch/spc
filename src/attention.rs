@@ -3,11 +3,10 @@
 
 use serde::Serialize;
 
+use crate::query::{Atom, Operator};
 use crate::seen::Seen;
 use crate::ticket::{TicketKind, Tracking};
 
-/// Raw state code of a new (incident, case) or open (task), untouched ticket.
-pub const NEW_STATE: &str = "1";
 /// Background jobs (SLA, notifications) update tickets as this user; those are not news.
 const SYSTEM_USER: &str = "system";
 
@@ -60,10 +59,25 @@ impl Attention {
     }
 
     /// The ServiceNow condition selecting tickets with this attention; `Updated` is local only.
-    pub fn query(self) -> Option<(&'static str, &'static str)> {
+    /// `New` lists the new states of all kinds, as lists may span tables and no kind uses
+    /// another kind's new state.
+    pub fn atom(self) -> Option<Atom> {
         match self {
-            Self::Reply => Some(("u_customer_reply_pending", "true")),
-            Self::New => Some(("state", NEW_STATE)),
+            Self::Reply => Some(Atom::new(
+                "u_customer_reply_pending",
+                Operator::Equals,
+                vec!["true".to_owned()],
+            )),
+            Self::New => {
+                let mut states: Vec<String> = Vec::new();
+                for kind in TicketKind::ALL {
+                    let state = kind.new_state().to_owned();
+                    if !states.contains(&state) {
+                        states.push(state);
+                    }
+                }
+                Some(Atom::new("state", Operator::In, states))
+            }
             Self::Updated => None,
         }
     }
@@ -81,7 +95,7 @@ impl Context<'_> {
         if tracking.reply_pending && kind.supports_reply() {
             return Some(Attention::Reply);
         }
-        if tracking.state_value == NEW_STATE {
+        if tracking.state_value == kind.new_state() {
             return Some(Attention::New);
         }
         self.updated_by_others(tracking)
@@ -140,6 +154,15 @@ mod tests {
         assert_eq!(
             context.attention(incident, &tracking("2", false, "bob")),
             Some(Attention::Updated)
+        );
+        // Problems start in state 101; their state 1 does not exist and is not new.
+        assert_eq!(
+            context.attention(TicketKind::Problem, &tracking("101", false, "me")),
+            Some(Attention::New)
+        );
+        assert_eq!(
+            context.attention(TicketKind::Problem, &tracking("1", false, "me")),
+            None
         );
         // Tasks cannot be replied to; a stray flag is ignored.
         assert_eq!(

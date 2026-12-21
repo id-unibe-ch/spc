@@ -6,7 +6,7 @@ use crate::commands::{
     login::LoginCommand,
     logout::LogoutCommand,
     status::StatusCommand,
-    ticket::{CaseCommand, ChangeCommand, IncidentCommand, TaskCommand},
+    ticket::{CaseCommand, ChangeCommand, IncidentCommand, ProblemCommand, TaskCommand},
     ui::UiCommand,
 };
 use crate::ticket::TicketKind;
@@ -38,6 +38,8 @@ pub enum Command {
     Change(ChangeCommand),
     /// Manage change tasks (CTASK…)
     ChangeTask(TaskCommand),
+    /// Browse problems (PRB…; read-only)
+    Problem(ProblemCommand),
     /// Browse and work on tickets in a terminal UI
     Ui(UiCommand),
     /// Watch your tickets and show desktop notifications (runs in the foreground)
@@ -56,6 +58,7 @@ impl Command {
             Command::Task(cmd) => cmd.run(TicketKind::IncidentTask).await,
             Command::Change(cmd) => cmd.run().await,
             Command::ChangeTask(cmd) => cmd.run(TicketKind::ChangeTask).await,
+            Command::Problem(cmd) => cmd.run().await,
             Command::Ui(cmd) => cmd.run().await,
             Command::Daemon(cmd) => cmd.run().await,
         }
@@ -188,6 +191,32 @@ mod tests {
             &["spc", "change-task", "create"],
             &["spc", "change-task", "transition", "CTASK001"],
             &["spc", "change-task", "create-task", "CTASK001"],
+        ] {
+            assert!(Cli::try_parse_from(args).is_err(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn problems_are_only_listed_and_shown() {
+        for args in [
+            &["spc", "problem", "list", "--assigned-to-group", "--all"][..],
+            &["spc", "problem", "show", "PRB0040111", "--timeline"],
+            &["spc", "problem", "show", "PRB0040111", "--format", "json"],
+            &["spc", "problem", "images", "PRB0040111", "--open", "1"],
+        ] {
+            let cli = Cli::try_parse_from(args).unwrap_or_else(|e| panic!("{args:?}: {e}"));
+            assert!(matches!(cli.command, Command::Problem(_)), "{args:?}");
+        }
+        for args in [
+            &["spc", "problem", "create"][..],
+            &["spc", "problem", "work-note", "PRB001", "-m", "x"],
+            &["spc", "problem", "reply", "PRB001", "-m", "x"],
+            &["spc", "problem", "resolve", "PRB001"],
+            &["spc", "problem", "assignment-group", "PRB001"],
+            &["spc", "problem", "assigned-to", "PRB001", "--me"],
+            &["spc", "problem", "categorize", "PRB001"],
+            &["spc", "problem", "transition", "PRB001"],
+            &["spc", "problem", "create-task", "PRB001"],
         ] {
             assert!(Cli::try_parse_from(args).is_err(), "{args:?}");
         }

@@ -180,7 +180,7 @@ mod tests {
 
     #[test]
     fn rejects_unknown_kinds_and_zero_interval() {
-        assert!(parse("[daemon]\nkinds = [\"problem\"]\n").is_err());
+        assert!(parse("[daemon]\nkinds = [\"request\"]\n").is_err());
         assert!(parse("[daemon]\npoll_interval = 0\n").is_err());
     }
 }

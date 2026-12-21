@@ -35,7 +35,7 @@ use crate::saved_lists::{SavedList, Source, SourceKind};
 use crate::seen::Seen;
 use crate::ticket::{ListRequest, ListedTicket, Related, Ticket, TicketKind, TicketSummary};
 
-pub const KINDS: [TicketKind; 5] = TicketKind::ALL;
+pub const KINDS: [TicketKind; 6] = TicketKind::ALL;
 pub const PAGE_SIZE: u32 = 50;
 /// Load the next page once the selection is this close to the last loaded row.
 pub const PREFETCH_ROWS: usize = 5;
@@ -1055,6 +1055,10 @@ impl App {
             self.warn("select a ticket first");
             return;
         };
+        if kind.read_only() {
+            self.warn(format!("{} are read-only in spc", kind.plural()));
+            return;
+        }
         if action == Action::AssignToMe && self.me.is_none() {
             self.warn("could not determine your user id");
             return;
@@ -1226,6 +1230,10 @@ impl App {
             SourceKind::Single(kind) => kind,
             _ => self.list().selected().map_or(KINDS[0], |row| row.kind),
         };
+        if kind.read_only() {
+            self.warn(format!("{} cannot be created in spc", kind.plural()));
+            return;
+        }
         if let Some((parent, _)) = kind.parent() {
             self.warn(format!(
                 "{} are created from their {}: select it and press T",
@@ -2176,7 +2184,7 @@ mod tests {
             .mock("GET", "/api/now/table/task")
             .match_query(Matcher::UrlEncoded(
                 "sysparm_query".into(),
-                "active=true^sys_class_nameINincident,sn_customerservice_unibe_case,incident_task,change_request,change_task^ORDERBYDESCnumber".into(),
+                "active=true^sys_class_nameINincident,sn_customerservice_unibe_case,incident_task,change_request,change_task,problem^ORDERBYDESCnumber".into(),
             ))
             .with_body(r#"{"result":[{"sys_class_name":{"value":"incident","display_value":"Incident"},"number":{"value":"INC0000000","display_value":"INC0000000"}},{"sys_class_name":{"value":"sn_customerservice_unibe_case","display_value":"UniBe0001"},"number":{"value":"UniBe0001","display_value":"UniBe0001"}}]}"#)
             .create_async()
@@ -2190,8 +2198,8 @@ mod tests {
                 fixed_query: String::new(),
             },
             SavedList {
-                title: "Problems".into(),
-                table: "problem".into(),
+                title: "Requests".into(),
+                table: "sc_req_item".into(),
                 condition: String::new(),
                 fixed_query: String::new(),
             },
@@ -2311,7 +2319,7 @@ mod tests {
         } else {
             panic!("expected filter dialog");
         }
-        for _ in 0..5 {
+        for _ in 0..6 {
             app.handle(key(KeyCode::Enter));
         }
         app.handle(key(KeyCode::Char('a')));
@@ -2370,6 +2378,38 @@ mod tests {
                 assert!(app.action.is_none() && app.modal.is_none());
             }
         }
+    }
+
+    #[tokio::test]
+    async fn problem_rows_refuse_every_action_and_creation() {
+        let server = Server::new_async().await;
+        let (mut app, _rx) = app(&server);
+        app.kind = kind_index(TicketKind::Problem);
+        app.lists[app.kind].rows.push(ListedTicket::from_summary(
+            TicketKind::Problem,
+            TicketSummary {
+                number: "PRB001".into(),
+                ..TicketSummary::default()
+            },
+        ));
+        app.lists[app.kind].table.select(Some(0));
+        for code in [
+            'w', 'R', 'x', 'c', 'g', 'a', 'A', 'T', 'I', 'C', 't', 'S', 'p', 'd',
+        ] {
+            app.handle(key(KeyCode::Char(code)));
+            assert_eq!(
+                app.status,
+                Some(Note::Warning("problems are read-only in spc".into())),
+                "{code}"
+            );
+            assert!(app.action.is_none() && app.modal.is_none(), "{code}");
+        }
+        app.handle(key(KeyCode::Char('n')));
+        assert_eq!(
+            app.status,
+            Some(Note::Warning("problems cannot be created in spc".into()))
+        );
+        assert!(app.modal.is_none());
     }
 
     #[tokio::test]
