@@ -19,6 +19,18 @@ pub enum TicketKind {
     ChangeTask,
     /// A problem (`PRB…`); read-only in `spc` (see [`TicketKind::read_only`]).
     Problem,
+    /// A ServiceNow outage (`OUT…`); read-only in `spc`.
+    Outage,
+}
+
+fn normalize_record_for_kind(record: &mut Value, kind: TicketKind) {
+    normalize_record(record);
+    if kind == TicketKind::Outage
+        && let Some(fields) = record.as_object_mut()
+        && let Some(outage_type) = fields.remove("type")
+    {
+        fields.insert("outage_type".to_owned(), outage_type);
+    }
 }
 
 /// How a kind is resolved.
@@ -59,7 +71,18 @@ impl ListedTicket {
 pub const WATCHER_FIELDS: [&str; 2] = ["watch_list", "work_notes_list"];
 
 impl TicketKind {
-    pub const ALL: [TicketKind; 6] = [
+    pub const ALL: [TicketKind; 7] = [
+        Self::Incident,
+        Self::UniBeCase,
+        Self::IncidentTask,
+        Self::Change,
+        Self::ChangeTask,
+        Self::Problem,
+        Self::Outage,
+    ];
+
+    /// Kinds returned by the shared `task` table.
+    pub const TASK_KINDS: [TicketKind; 6] = [
         Self::Incident,
         Self::UniBeCase,
         Self::IncidentTask,
@@ -76,6 +99,7 @@ impl TicketKind {
             Self::Change => "change_request",
             Self::ChangeTask => "change_task",
             Self::Problem => "problem",
+            Self::Outage => "cmdb_ci_outage",
         }
     }
 
@@ -84,6 +108,7 @@ impl TicketKind {
     pub fn watcher_fields(self) -> &'static [&'static str] {
         match self {
             Self::IncidentTask => &WATCHER_FIELDS[..1],
+            Self::Outage => &[],
             _ => &WATCHER_FIELDS,
         }
     }
@@ -101,6 +126,7 @@ impl TicketKind {
             Self::Change => "change",
             Self::ChangeTask => "change task",
             Self::Problem => "problem",
+            Self::Outage => "outage",
         }
     }
 
@@ -112,6 +138,7 @@ impl TicketKind {
             Self::Change => "changes",
             Self::ChangeTask => "change tasks",
             Self::Problem => "problems",
+            Self::Outage => "outages",
         }
     }
 
@@ -124,6 +151,7 @@ impl TicketKind {
             Self::Change => "change",
             Self::ChangeTask => "change-task",
             Self::Problem => "problem",
+            Self::Outage => "outage",
         }
     }
 
@@ -148,13 +176,14 @@ impl TicketKind {
             },
             // Never used: problems are read-only.
             Self::Problem => ResolutionStyle::CloseState(&[]),
+            // Never used: outages are read-only.
+            Self::Outage => ResolutionStyle::CloseState(&[]),
         }
     }
 
-    /// Whether `spc` refuses every create and update of the kind. Problems are only listed and
-    /// shown: wrong changes notify many people.
+    /// Whether `spc` refuses every create and update of the kind.
     pub fn read_only(self) -> bool {
-        matches!(self, Self::Problem)
+        matches!(self, Self::Problem | Self::Outage)
     }
 
     /// Fails for read-only kinds; every create and update goes through this check.
@@ -166,10 +195,11 @@ impl TicketKind {
     }
 
     /// Raw `state` value of a new record.
-    pub fn new_state(self) -> &'static str {
+    pub fn new_state(self) -> Option<&'static str> {
         match self {
-            Self::Problem => "101",
-            _ => "1",
+            Self::Problem => Some("101"),
+            Self::Outage => None,
+            _ => Some("1"),
         }
     }
 
@@ -193,12 +223,15 @@ impl TicketKind {
 
     /// Whether description images and attachments are shown.
     pub fn supports_images(self) -> bool {
-        matches!(self, Self::Incident | Self::UniBeCase | Self::Problem)
+        matches!(
+            self,
+            Self::Incident | Self::UniBeCase | Self::Problem | Self::Outage
+        )
     }
 
     /// Whether records are resolved or closed with `resolve` (changes use transitions).
     pub fn supports_resolve(self) -> bool {
-        !matches!(self, Self::Change | Self::Problem)
+        !matches!(self, Self::Change | Self::Problem | Self::Outage)
     }
 
     /// Whether the record follows the change process: state transitions, actual start and
@@ -231,7 +264,7 @@ impl TicketKind {
         match self {
             Self::IncidentTask => Some((Self::Incident, "incident")),
             Self::ChangeTask => Some((Self::Change, "change_request")),
-            Self::Incident | Self::UniBeCase | Self::Change | Self::Problem => None,
+            Self::Incident | Self::UniBeCase | Self::Change | Self::Problem | Self::Outage => None,
         }
     }
 
@@ -240,14 +273,20 @@ impl TicketKind {
         match self {
             Self::Incident => Some(Self::IncidentTask),
             Self::Change => Some(Self::ChangeTask),
-            Self::UniBeCase | Self::IncidentTask | Self::ChangeTask | Self::Problem => None,
+            Self::UniBeCase
+            | Self::IncidentTask
+            | Self::ChangeTask
+            | Self::Problem
+            | Self::Outage => None,
         }
     }
 
-    /// Whether `show` adds the close notes (for changes the plans, for problems the cause,
-    /// workaround, and fix) as sections.
+    /// Whether `show` adds kind-specific sections after the description.
     pub fn shows_close_sections(self) -> bool {
-        matches!(self, Self::Change | Self::ChangeTask | Self::Problem)
+        matches!(
+            self,
+            Self::Change | Self::ChangeTask | Self::Problem | Self::Outage
+        )
     }
 
     /// Fields asked for when creating a record, in prompt order.
@@ -287,6 +326,7 @@ impl TicketKind {
                 CreateField::PlannedEnd,
             ],
             Self::Problem => &[],
+            Self::Outage => &[],
         }
     }
 
@@ -310,13 +350,14 @@ impl TicketKind {
                 CreateField::ChangeType | CreateField::ShortDescription | CreateField::Description
             ),
             Self::Problem => false,
+            Self::Outage => false,
         }
     }
 
     /// Reference field linking a record to its incident (task parent, case and change link).
     pub fn incident_field(self) -> Option<&'static str> {
         match self {
-            Self::Incident | Self::ChangeTask | Self::Problem => None,
+            Self::Incident | Self::ChangeTask | Self::Problem | Self::Outage => None,
             Self::UniBeCase | Self::IncidentTask => Some("incident"),
             Self::Change => Some("u_incident_chg"),
         }
@@ -347,6 +388,7 @@ impl TicketKind {
             Self::Problem => {
                 "cmdb_ci,known_error,resolution_code,cause_notes,workaround,fix_notes,close_notes"
             }
+            Self::Outage => "cmdb_ci,begin,end,duration,type,details,message",
         }
     }
 
@@ -359,6 +401,7 @@ impl TicketKind {
         match self {
             Self::Incident | Self::UniBeCase | Self::Change | Self::Problem => "u_description_html",
             Self::IncidentTask | Self::ChangeTask => "description",
+            Self::Outage => "details",
         }
     }
 }
@@ -425,6 +468,14 @@ pub struct TicketSummary {
     pub assignment_group: Option<Reference>,
     #[serde(default, deserialize_with = "optional_reference")]
     pub assigned_to: Option<Reference>,
+    #[serde(
+        default,
+        deserialize_with = "optional_reference",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub cmdb_ci: Option<Reference>,
+    #[serde(flatten)]
+    pub outage: OutageDetails,
     #[serde(flatten, skip_serializing)]
     pub tracking: Tracking,
 }
@@ -439,6 +490,8 @@ impl TicketSummary {
             priority: ticket.priority.clone(),
             assignment_group: ticket.assignment_group.clone(),
             assigned_to: ticket.assigned_to.clone(),
+            cmdb_ci: ticket.cmdb_ci.clone(),
+            outage: ticket.outage.clone(),
             tracking: ticket.tracking(),
         }
     }
@@ -467,6 +520,12 @@ pub struct Ticket {
     pub opened_by: Option<Reference>,
     #[serde(default, deserialize_with = "optional_reference")]
     pub company: Option<Reference>,
+    #[serde(
+        default,
+        deserialize_with = "optional_reference",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub cmdb_ci: Option<Reference>,
     #[serde(default, deserialize_with = "optional_reference")]
     pub assigned_to: Option<Reference>,
     #[serde(default, deserialize_with = "optional_reference")]
@@ -514,8 +573,7 @@ pub struct Ticket {
         skip_serializing_if = "Option::is_none"
     )]
     pub problem_id: Option<Reference>,
-    /// Change request fields (close code and notes also of change tasks, configuration item
-    /// and close notes also of problems); empty otherwise.
+    /// Change request fields (close code and notes also of change tasks); empty otherwise.
     #[serde(flatten)]
     pub change_details: ChangeDetails,
     /// Change task fields; empty for other kinds.
@@ -524,6 +582,9 @@ pub struct Ticket {
     /// Problem fields; empty for other kinds.
     #[serde(flatten)]
     pub problem: ProblemDetails,
+    /// Outage fields; empty for other kinds.
+    #[serde(flatten)]
+    pub outage: OutageDetails,
     /// Journal text, only used as a fallback source for the activity timeline.
     #[serde(default, deserialize_with = "nullable_string", skip_serializing)]
     pub comments_and_work_notes: String,
@@ -562,6 +623,22 @@ impl Ticket {
             updated_by: self.updated_by.clone(),
         }
     }
+
+    pub fn description_html(&self, kind: TicketKind) -> &str {
+        if kind == TicketKind::Outage {
+            &self.outage.details
+        } else {
+            &self.u_description_html
+        }
+    }
+
+    pub fn description_plain(&self, kind: TicketKind) -> &str {
+        if kind == TicketKind::Outage {
+            ""
+        } else {
+            &self.description
+        }
+    }
 }
 
 /// Fields only change requests have (display values); empty ones are omitted from JSON.
@@ -592,12 +669,6 @@ pub struct ChangeDetails {
         skip_serializing_if = "String::is_empty"
     )]
     pub risk: String,
-    #[serde(
-        default,
-        deserialize_with = "optional_reference",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub cmdb_ci: Option<Reference>,
     #[serde(
         default,
         deserialize_with = "optional_reference",
@@ -765,6 +836,48 @@ pub struct ProblemDetails {
     pub fix_notes: String,
 }
 
+/// Fields only outages have; the table exposes scheduled/actual interval and public details.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct OutageDetails {
+    #[serde(
+        default,
+        rename = "outage_type",
+        deserialize_with = "nullable_string",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub outage_type: String,
+    #[serde(
+        default,
+        deserialize_with = "nullable_string",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub begin: String,
+    #[serde(
+        default,
+        deserialize_with = "nullable_string",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub end: String,
+    #[serde(
+        default,
+        deserialize_with = "nullable_string",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub duration: String,
+    #[serde(
+        default,
+        deserialize_with = "nullable_string",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub details: String,
+    #[serde(
+        default,
+        deserialize_with = "nullable_string",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub message: String,
+}
+
 /// Records linked to a ticket: an incident's tasks, case, and changes; the incident of a
 /// task, case, or change; the change of a case or change task; the cases and tasks of a change;
 /// the problem of an incident and the incidents of a problem.
@@ -851,7 +964,7 @@ const RAW_FIELDS: [&str; 5] = [
 ];
 
 /// Reference fields of [`Ticket`] and [`TicketSummary`]; other objects with a `link` are too.
-const REFERENCE_FIELDS: [&str; 13] = [
+const REFERENCE_FIELDS: [&str; 14] = [
     "assignment_group",
     "assigned_to",
     "caller_id",
@@ -865,6 +978,7 @@ const REFERENCE_FIELDS: [&str; 13] = [
     "incident",
     "change_request",
     "problem_id",
+    "cmdb_ci",
 ];
 
 /// Flattens a record requested with `sysparm_display_value=all` (`{display_value, value}` per
@@ -911,7 +1025,8 @@ pub fn parse_list_response(body: &[u8], kind: TicketKind) -> anyhow::Result<Vec<
             .get_mut("result")
             .and_then(Value::as_array_mut)
             .context("missing result array")?;
-        rows.iter_mut().for_each(normalize_record);
+        rows.iter_mut()
+            .for_each(|record| normalize_record_for_kind(record, kind));
         Ok(serde_json::from_value(Value::Array(std::mem::take(rows)))?)
     };
     parse().with_context(|| format!("service portal returned a malformed {} list", kind.noun()))
@@ -934,7 +1049,9 @@ pub fn parse_lookup_response(
             record @ Value::Object(_) => vec![record],
             _ => bail!("unexpected result"),
         };
-        records.iter_mut().for_each(normalize_record);
+        records
+            .iter_mut()
+            .for_each(|record| normalize_record_for_kind(record, kind));
         Ok(serde_json::from_value(Value::Array(records))?)
     };
     let mut tickets =
@@ -1055,6 +1172,29 @@ mod tests {
         assert_eq!(incident.u_technical_service, None);
         assert_eq!(incident.service_offering.unwrap().display_value, "Portal");
         assert_eq!(incident.business_service, None);
+    }
+
+    #[test]
+    fn parses_outage_schedule_public_details_and_configuration_item() {
+        let body = br#"{"result":{"sys_id":"0123456789abcdef0123456789abcdef","number":"OUT0001072",
+            "short_description":"Mail unavailable","cmdb_ci":{"display_value":"Exchange",
+            "value":"0123456789abcdef0123456789abcdef","link":"https://x/api/now/table/cmdb_ci/0123456789abcdef0123456789abcdef"},
+            "begin":{"value":"2026-12-04 12:27:57","display_value":"04.12.2026 13:27:57"},
+            "end":{"value":"2026-12-04 12:28:01","display_value":"04.12.2026 13:28:01"},
+            "duration":{"value":"1970-01-02 00:00:04","display_value":"4 Seconds"},
+            "type":{"value":"planned","display_value":"Planned"},
+            "details":{"value":"Maintenance window","display_value":"Maintenance window"},
+            "message":{"value":"Use webmail","display_value":"Use webmail"}}}"#;
+
+        let outage = parse_lookup_response(body, TicketKind::Outage, "OUT0001072").unwrap();
+
+        assert_eq!(outage.cmdb_ci.as_ref().unwrap().display_value, "Exchange");
+        assert_eq!(outage.outage.outage_type, "Planned");
+        assert_eq!(outage.outage.begin, "04.12.2026 13:27:57");
+        assert_eq!(outage.outage.end, "04.12.2026 13:28:01");
+        assert_eq!(outage.outage.duration, "4 Seconds");
+        assert_eq!(outage.outage.details, "Maintenance window");
+        assert_eq!(outage.outage.message, "Use webmail");
     }
 
     #[test]

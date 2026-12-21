@@ -4,6 +4,8 @@ use crate::attention::Attention;
 use crate::ticket::TicketKind;
 use anyhow::bail;
 
+pub const OUTAGE_ACTIVE_QUERY: &str = "end>=javascript:gs.nowDateTime()^ORendISEMPTY";
+
 /// Columns shown in the ticket list; each maps to a ServiceNow field.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum Column {
@@ -336,9 +338,25 @@ impl ListQuery {
     }
 
     pub fn encode(&self) -> anyhow::Result<String> {
+        self.encode_with_active_clause("active=true")
+    }
+
+    /// Encodes the default active-only restriction for a specific table.
+    pub fn encode_for(&self, kind: TicketKind) -> anyhow::Result<String> {
+        if kind == TicketKind::Outage && self.attention.is_some() {
+            bail!("outages do not support attention filtering");
+        }
+        let active_clause = match kind {
+            TicketKind::Outage => OUTAGE_ACTIVE_QUERY,
+            _ => "active=true",
+        };
+        self.encode_with_active_clause(active_clause)
+    }
+
+    fn encode_with_active_clause(&self, active_clause: &str) -> anyhow::Result<String> {
         let mut terms = Vec::new();
         if self.active_only {
-            terms.push("active=true".to_owned());
+            terms.push(active_clause.to_owned());
         }
         for (column, filter) in &self.filters {
             if let Some(term) = filter.encode(column.field())? {
@@ -402,6 +420,23 @@ mod tests {
             ListQuery::active().encode().unwrap(),
             "active=true^ORDERBYDESCnumber"
         );
+    }
+
+    #[test]
+    fn outage_active_query_includes_open_ended_and_future_records() {
+        assert_eq!(
+            ListQuery::active().encode_for(TicketKind::Outage).unwrap(),
+            "end>=javascript:gs.nowDateTime()^ORendISEMPTY^ORDERBYDESCnumber"
+        );
+        assert_eq!(
+            ListQuery::default().encode_for(TicketKind::Outage).unwrap(),
+            "ORDERBYDESCnumber"
+        );
+        let query = ListQuery {
+            attention: Some(Attention::New),
+            ..ListQuery::default()
+        };
+        assert!(query.encode_for(TicketKind::Outage).is_err());
     }
 
     #[test]

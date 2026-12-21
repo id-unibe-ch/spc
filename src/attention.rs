@@ -70,10 +70,11 @@ impl Attention {
             )),
             Self::New => {
                 let mut states: Vec<String> = Vec::new();
-                for kind in TicketKind::ALL {
-                    let state = kind.new_state().to_owned();
-                    if !states.contains(&state) {
-                        states.push(state);
+                for kind in TicketKind::TASK_KINDS {
+                    if let Some(state) = kind.new_state()
+                        && !states.iter().any(|known| known == state)
+                    {
+                        states.push(state.to_owned());
                     }
                 }
                 Some(Atom::new("state", Operator::In, states))
@@ -95,7 +96,10 @@ impl Context<'_> {
         if tracking.reply_pending && kind.supports_reply() {
             return Some(Attention::Reply);
         }
-        if tracking.state_value == kind.new_state() {
+        if kind
+            .new_state()
+            .is_some_and(|state| tracking.state_value == state)
+        {
             return Some(Attention::New);
         }
         self.updated_by_others(tracking)

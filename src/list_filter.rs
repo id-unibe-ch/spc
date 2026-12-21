@@ -420,6 +420,23 @@ impl ListOptions {
         kind: TicketKind,
     ) -> anyhow::Result<ListQuery> {
         let parsed = self.parse()?;
+        if kind == TicketKind::Outage
+            && (parsed.terms.iter().any(|term| {
+                matches!(
+                    term.qualifier,
+                    Qualifier::Assignee
+                        | Qualifier::Group
+                        | Qualifier::State
+                        | Qualifier::Priority
+                        | Qualifier::Attention
+                )
+            }) || !matches!(
+                self.sort.column,
+                crate::query::Column::Number | crate::query::Column::ShortDescription
+            ))
+        {
+            bail!("outage lists support number and short-description filters and sorting only");
+        }
         let needs = parsed.needs();
         let mut context = Lookups::default();
         if needs.user {

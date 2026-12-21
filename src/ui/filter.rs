@@ -38,6 +38,7 @@ pub enum FilterOutcome {
 pub struct FilterDialog {
     query: ListQuery,
     mixed: bool,
+    kind: Option<TicketKind>,
     pub cursor: usize,
     /// Inline editor for the text filter under the cursor.
     pub editing: Option<TextInput>,
@@ -47,9 +48,14 @@ pub struct FilterDialog {
 
 impl FilterDialog {
     pub fn new(query: &ListQuery, mixed: bool) -> Self {
+        Self::for_kind(query, mixed, None)
+    }
+
+    pub fn for_kind(query: &ListQuery, mixed: bool, kind: Option<TicketKind>) -> Self {
         Self {
             query: query.clone(),
             mixed,
+            kind,
             cursor: 0,
             editing: None,
             multi: None,
@@ -61,8 +67,15 @@ impl FilterDialog {
         if self.mixed {
             rows.push(Row::TicketType);
         }
-        rows.push(Row::Attention);
-        rows.extend(Column::filterable().map(Row::Column));
+        if self.kind != Some(TicketKind::Outage) {
+            rows.push(Row::Attention);
+        }
+        let columns = if self.kind == Some(TicketKind::Outage) {
+            vec![Column::Number, Column::ShortDescription]
+        } else {
+            Column::filterable().collect()
+        };
+        rows.extend(columns.into_iter().map(Row::Column));
         rows.push(Row::Apply);
         rows
     }
@@ -80,7 +93,7 @@ impl FilterDialog {
     }
 
     pub fn state_enabled(&self) -> bool {
-        !self.mixed || self.query.ticket_type.is_some()
+        self.kind != Some(TicketKind::Outage) && (!self.mixed || self.query.ticket_type.is_some())
     }
 
     pub fn filter(&self, column: Column) -> Option<&Filter> {
@@ -210,6 +223,7 @@ impl FilterDialog {
                         Some(TicketKind::Change) => Some(TicketKind::ChangeTask),
                         Some(TicketKind::ChangeTask) => Some(TicketKind::Problem),
                         Some(TicketKind::Problem) => None,
+                        Some(TicketKind::Outage) => None,
                     };
                     self.query.filters.remove(&Column::State);
                     FilterOutcome::None
@@ -370,6 +384,22 @@ mod tests {
         );
         dialog.handle(key(KeyCode::Enter));
         assert_eq!(dialog.attention(), None);
+    }
+
+    #[test]
+    fn outage_filter_omits_state_and_attention() {
+        let dialog = FilterDialog::for_kind(&ListQuery::active(), false, Some(TicketKind::Outage));
+
+        assert_eq!(
+            dialog.rows(),
+            [
+                Row::Active,
+                Row::Column(Column::Number),
+                Row::Column(Column::ShortDescription),
+                Row::Apply,
+            ]
+        );
+        assert!(!dialog.state_enabled());
     }
 
     #[test]

@@ -200,6 +200,34 @@ impl ProblemCommand {
     }
 }
 
+/// `spc outage`: outages are only listed and shown.
+#[derive(Debug, Args)]
+pub struct OutageCommand {
+    #[command(subcommand)]
+    pub action: OutageAction,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum OutageAction {
+    /// List current and upcoming outages
+    List(ListArgs),
+    /// Show an outage, its affected configuration item, schedule, and public details
+    Show(ShowArgs),
+    /// List images of an outage and open one in the browser
+    Images(ImagesArgs),
+}
+
+impl OutageCommand {
+    pub async fn run(self) -> anyhow::Result<()> {
+        let action = match self.action {
+            OutageAction::List(args) => TicketAction::List(args),
+            OutageAction::Show(args) => TicketAction::Show(args),
+            OutageAction::Images(args) => TicketAction::Images(args),
+        };
+        action.run(TicketKind::Outage).await
+    }
+}
+
 /// `spc task` and `spc change-task`: the actions incident and change tasks support.
 #[derive(Debug, Args)]
 pub struct TaskCommand {
@@ -594,9 +622,12 @@ impl ShowArgs {
                     println!("{}", related_table(&related, None));
                 }
                 println!();
-                print!("{}", format_description(&ticket, &images, styled));
+                print!("{}", format_description(kind, &ticket, &images, styled));
                 if kind.shows_close_sections() {
-                    print!("{}", render_markdown(&close_sections(&ticket), styled));
+                    print!(
+                        "{}",
+                        render_markdown(&close_sections(kind, &ticket), styled)
+                    );
                     if let Some(states) = &next_states {
                         print!("{}", render_markdown(&next_states_section(states), styled));
                         println!("Move on: spc change transition {} [STATE]", ticket.number);
@@ -1265,6 +1296,34 @@ pub fn format_list(kind: TicketKind, rows: &[ListRow]) -> String {
     }
 
     let mut table = new_table();
+    if kind == TicketKind::Outage {
+        table.set_header(
+            [
+                "Number",
+                "Type",
+                "Begin",
+                "End",
+                "Configuration item",
+                "Attention",
+                "Short description",
+            ]
+            .map(header),
+        );
+        for row in rows {
+            let ticket = &row.summary;
+            table.add_row([
+                Cell::new(&ticket.number),
+                Cell::new(&ticket.outage.outage_type),
+                Cell::new(&ticket.outage.begin),
+                Cell::new(&ticket.outage.end),
+                Cell::new(reference(&ticket.cmdb_ci, "-")),
+                attention_cell(row.attention),
+                Cell::new(&ticket.short_description),
+            ]);
+        }
+        return table.to_string();
+    }
+
     table.set_header(
         [
             "Number",
@@ -1298,7 +1357,9 @@ fn metadata_rows(
     ticket: &Ticket,
     attention: Option<Attention>,
 ) -> Vec<(&'static str, String)> {
-    let mut rows = if kind == TicketKind::Change {
+    let mut rows = if kind == TicketKind::Outage {
+        outage_rows(ticket)
+    } else if kind == TicketKind::Change {
         change_rows(ticket)
     } else {
         vec![
@@ -1354,6 +1415,19 @@ fn metadata_rows(
     rows
 }
 
+fn outage_rows(ticket: &Ticket) -> Vec<(&'static str, String)> {
+    let outage = &ticket.outage;
+    vec![
+        ("Number", ticket.number.clone()),
+        ("Short description", ticket.short_description.clone()),
+        ("Type", text_or(&outage.outage_type, "-")),
+        ("Configuration item", reference(&ticket.cmdb_ci, "-")),
+        ("Begin", text_or(&outage.begin, "-")),
+        ("End", text_or(&outage.end, "-")),
+        ("Duration", text_or(&outage.duration, "-")),
+    ]
+}
+
 /// Detail fields of a change; the plans follow the description as sections.
 fn change_rows(ticket: &Ticket) -> Vec<(&'static str, String)> {
     let change = &ticket.change_details;
@@ -1376,7 +1450,7 @@ fn change_rows(ticket: &Ticket) -> Vec<(&'static str, String)> {
             "Assignment group",
             reference(&ticket.assignment_group, "Unassigned"),
         ),
-        ("Configuration item", reference(&change.cmdb_ci, "-")),
+        ("Configuration item", reference(&ticket.cmdb_ci, "-")),
         (
             "Competence center",
             reference(&ticket.u_competence_center, "-"),
@@ -1415,10 +1489,7 @@ fn change_task_rows(ticket: &Ticket) -> Vec<(&'static str, String)> {
 fn problem_rows(ticket: &Ticket) -> Vec<(&'static str, String)> {
     let problem = &ticket.problem;
     let mut rows = vec![
-        (
-            "Configuration item",
-            reference(&ticket.change_details.cmdb_ci, "-"),
-        ),
+        ("Configuration item", reference(&ticket.cmdb_ci, "-")),
         (
             "Known error",
             if problem.known_error { "Yes" } else { "No" }.to_owned(),
@@ -1430,11 +1501,16 @@ fn problem_rows(ticket: &Ticket) -> Vec<(&'static str, String)> {
     rows
 }
 
-/// The plans of a change, the cause, workaround, and fix of a problem, and the close notes of
-/// a change, change task, or problem as Markdown sections (empty ones are left out).
-pub fn close_sections(ticket: &Ticket) -> String {
+/// Kind-specific detail sections as Markdown (empty ones are left out).
+pub fn close_sections(kind: TicketKind, ticket: &Ticket) -> String {
     let change = &ticket.change_details;
     let problem = &ticket.problem;
+    let outage = &ticket.outage;
+    let details = if kind == TicketKind::Outage {
+        ""
+    } else {
+        outage.details.as_str()
+    };
     let mut markdown = String::new();
     let plans = PlanField::ALL.map(|field| (field.label(), field.current(change)));
     for (label, text) in plans.into_iter().chain([
@@ -1442,6 +1518,8 @@ pub fn close_sections(ticket: &Ticket) -> String {
         ("Workaround", problem.workaround.as_str()),
         ("Fix notes", problem.fix_notes.as_str()),
         ("Close notes", change.close_notes.as_str()),
+        ("Details", details),
+        ("Message", outage.message.as_str()),
     ]) {
         if !text.trim().is_empty() {
             markdown.push_str(&format!("\n## {label}\n\n{}\n", text.trim()));
@@ -1530,15 +1608,20 @@ pub fn metadata_table(
 }
 
 /// Renders the description as styled Markdown on a terminal, or as raw Markdown otherwise.
-pub fn format_description(ticket: &Ticket, images: &[ImageRef], styled: bool) -> String {
-    render_markdown(&description_section(ticket, images), styled)
+pub fn format_description(
+    kind: TicketKind,
+    ticket: &Ticket,
+    images: &[ImageRef],
+    styled: bool,
+) -> String {
+    render_markdown(&description_section(kind, ticket, images), styled)
 }
 
 /// The description section as Markdown, with image markers numbered like the image list.
-pub fn description_section(ticket: &Ticket, images: &[ImageRef]) -> String {
+pub fn description_section(kind: TicketKind, ticket: &Ticket, images: &[ImageRef]) -> String {
     let markdown = description_markdown(
-        &ticket.u_description_html,
-        &ticket.description,
+        ticket.description_html(kind),
+        ticket.description_plain(kind),
         &description_markers(images),
     )
     .unwrap_or_else(|| "*No description available.*".to_owned());
@@ -1712,7 +1795,7 @@ mod tests {
         assert_eq!(row("Caller"), None);
         assert_eq!(row("Close code"), None);
 
-        let sections = close_sections(&ticket);
+        let sections = close_sections(TicketKind::Change, &ticket);
         assert!(
             sections.contains("## Backout plan\n\nRoll back"),
             "{sections}"
@@ -1757,7 +1840,9 @@ mod tests {
             ticket.change_request.as_ref().unwrap().display_value,
             "CHG001"
         );
-        assert!(close_sections(&ticket).contains("## Close notes\n\nSwapped"));
+        assert!(
+            close_sections(TicketKind::ChangeTask, &ticket).contains("## Close notes\n\nSwapped")
+        );
     }
 
     #[test]
@@ -1779,7 +1864,7 @@ mod tests {
         assert_eq!(find("Configuration item"), Some("Exchange"));
         assert_eq!(find("Known error"), Some("Yes"));
         assert_eq!(find("Resolution code"), Some("Fix Applied"));
-        let sections = close_sections(&ticket);
+        let sections = close_sections(TicketKind::Problem, &ticket);
         let order: Vec<_> = ["Cause notes", "Workaround", "Fix notes", "Close notes"]
             .iter()
             .map(|label| sections.find(&format!("## {label}\n\n")).unwrap())
@@ -1789,6 +1874,33 @@ mod tests {
             sections.contains("## Workaround\n\nUse webmail"),
             "{sections}"
         );
+    }
+
+    #[test]
+    fn outage_shows_public_details_and_images_without_duplicate_sections() {
+        let body = br#"{"result":{"number":"OUT0001072","short_description":"Mail unavailable",
+            "type":{"value":"unplanned","display_value":"Unplanned"},
+            "details":{"value":"<p>Maintenance <b>window</b> <img src=\"https://x.invalid/outage.png\" alt=\"Status\"></p>",
+                "display_value":"<p>Maintenance <b>window</b> <img src=\"https://x.invalid/outage.png\" alt=\"Status\"></p>"},
+            "message":{"value":"Use webmail","display_value":"Use webmail"}}}"#;
+        let ticket =
+            crate::ticket::parse_lookup_response(body, TicketKind::Outage, "OUT0001072").unwrap();
+        let base = reqwest::Url::parse("https://x.invalid/").unwrap();
+        let images =
+            crate::images::collect_images(ticket.description_html(TicketKind::Outage), &base, &[]);
+
+        assert_eq!(images.len(), 1);
+        let description = format_description(TicketKind::Outage, &ticket, &images, false);
+        assert!(
+            description.contains("Maintenance **window** [image 1: Status]"),
+            "{description}"
+        );
+        let sections = close_sections(TicketKind::Outage, &ticket);
+        assert!(!sections.contains("## Details"), "{sections}");
+        assert!(sections.contains("## Message\n\nUse webmail"), "{sections}");
+        let json = serde_json::to_value(&ticket).unwrap();
+        assert_eq!(json["outage_type"], "Unplanned");
+        assert!(json.get("type").is_none());
     }
 
     #[test]
@@ -1845,7 +1957,7 @@ mod tests {
 
     #[test]
     fn plain_description_is_markdown_without_ansi() {
-        let output = format_description(&ticket(), &[], false);
+        let output = format_description(TicketKind::Incident, &ticket(), &[], false);
 
         assert!(output.contains("# Steps"));
         assert!(output.contains("**password**"));
@@ -1860,7 +1972,7 @@ mod tests {
         let base = reqwest::Url::parse("https://x.invalid/").unwrap();
         let images = crate::images::collect_images(&ticket.u_description_html, &base, &[]);
 
-        let description = format_description(&ticket, &images, false);
+        let description = format_description(TicketKind::Incident, &ticket, &images, false);
         let list = format_image_list(&images);
 
         assert!(
@@ -1875,7 +1987,7 @@ mod tests {
 
     #[test]
     fn styled_description_renders_markdown() {
-        let output = format_description(&ticket(), &[], true);
+        let output = format_description(TicketKind::Incident, &ticket(), &[], true);
 
         assert!(output.contains("Steps"));
         assert!(output.contains("password"));

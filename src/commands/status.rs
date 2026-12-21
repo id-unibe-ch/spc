@@ -543,6 +543,8 @@ mod tests {
             priority: String::new(),
             assignment_group: None,
             assigned_to: None,
+            cmdb_ci: None,
+            outage: Default::default(),
             tracking: Default::default(),
         }
     }

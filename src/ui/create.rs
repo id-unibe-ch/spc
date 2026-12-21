@@ -136,7 +136,8 @@ impl CreateDialog {
             TicketKind::Change
             | TicketKind::IncidentTask
             | TicketKind::ChangeTask
-            | TicketKind::Problem => TicketKind::Incident,
+            | TicketKind::Problem
+            | TicketKind::Outage => TicketKind::Incident,
         };
         self.form = None;
         self.error = None;

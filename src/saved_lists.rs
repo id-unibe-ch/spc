@@ -131,6 +131,10 @@ impl SavedList {
         if self.table != "task" && kind.is_none_or(|kind| self.table != kind.table()) {
             bail!("saved list does not match selected ticket type");
         }
+        if self.table == "task" && kind.is_some_and(|kind| !TicketKind::TASK_KINDS.contains(&kind))
+        {
+            bail!("selected ticket type is not available in the shared task table");
+        }
         if self.table == "task" && kind.is_none() && local.filters.contains_key(&Column::State) {
             bail!("choose a ticket type before filtering by State");
         }
@@ -159,12 +163,15 @@ impl SavedList {
                 Some(kind) => format!("sys_class_name={}", kind.table()),
                 None => format!(
                     "sys_class_nameIN{}",
-                    TicketKind::ALL.map(TicketKind::table).join(",")
+                    TicketKind::TASK_KINDS.map(TicketKind::table).join(",")
                 ),
             });
         }
 
-        let encoded = local.encode()?;
+        let encoded = match kind {
+            Some(kind) => local.encode_for(kind)?,
+            None => local.encode()?,
+        };
         let (local_terms, local_sort) = encoded.rsplit_once("^ORDERBY").map_or_else(
             || {
                 (
@@ -175,10 +182,11 @@ impl SavedList {
             |(terms, sort)| (terms, sort),
         );
         if !local_terms.is_empty() {
-            if local_terms
-                .split('^')
-                .any(|term| term.starts_with("OR") || term.starts_with("NQ"))
-            {
+            if local_terms.split('^').any(|term| {
+                term.starts_with("NQ")
+                    || (term.starts_with("OR")
+                        && !(kind == Some(TicketKind::Outage) && term == "ORendISEMPTY"))
+            }) {
                 bail!("this filter cannot safely refine the saved list");
             }
             terms.push(local_terms.to_owned());
@@ -199,7 +207,9 @@ pub fn parse_task_rows(body: &[u8]) -> anyhow::Result<Vec<ListedTicket>> {
         .context("task list has no result array")?;
     rows.iter()
         .map(|row| {
-            let Some(kind) = TicketKind::from_table(field(row, "sys_class_name")?) else {
+            let Some(kind) = TicketKind::from_table(field(row, "sys_class_name")?)
+                .filter(|kind| TicketKind::TASK_KINDS.contains(kind))
+            else {
                 bail!("task list contains an unsupported ticket class");
             };
             let mut record = row.clone();
@@ -266,6 +276,27 @@ mod tests {
             "active=true^state=2^ORDERBYDESCnumber"
         );
         assert!(parse(br#"{"result":[{"title":"broken"}]}"#).is_err());
+    }
+
+    #[test]
+    fn outage_saved_lists_are_single_table_sources_not_task_subtypes() {
+        let saved = SavedList {
+            title: "Outages".into(),
+            table: TicketKind::Outage.table().into(),
+            condition: String::new(),
+            fixed_query: String::new(),
+        };
+        assert_eq!(
+            Source::from_saved(saved.clone()).kind,
+            SourceKind::Single(TicketKind::Outage)
+        );
+        assert_eq!(
+            saved
+                .encode(Some(TicketKind::Outage), &ListQuery::active(), false)
+                .unwrap(),
+            "end>=javascript:gs.nowDateTime()^ORendISEMPTY^ORDERBYDESCnumber"
+        );
+        assert!(!TicketKind::TASK_KINDS.contains(&TicketKind::Outage));
     }
 
     #[test]

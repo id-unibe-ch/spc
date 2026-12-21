@@ -39,9 +39,9 @@ pub fn render(content: &Detail, width: u16, graphics: bool) -> Text<'static> {
         text.lines.push(Line::default());
     }
 
-    let mut markdown = description_section(&content.ticket, &content.images);
+    let mut markdown = description_section(content.kind, &content.ticket, &content.images);
     if content.kind.shows_close_sections() {
-        markdown.push_str(&close_sections(&content.ticket));
+        markdown.push_str(&close_sections(content.kind, &content.ticket));
         if let Some(states) = &content.next_states {
             markdown.push_str(&next_states_section(states));
             markdown.push_str("\n*Press `t` to move the change on.*\n");
