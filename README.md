@@ -132,6 +132,21 @@ Theme colors accept terminal color names or `#RRGGBB`. Available roles are
 `selection_foreground`, and `selection_background`. Invalid settings produce a
 warning and leave the built-in theme in use.
 
+For HTTP troubleshooting in either the CLI or TUI, optionally add a log file
+path to the same config:
+
+```toml
+[debug]
+http_log_file = "/path/to/spc-http.log"
+```
+
+Requests append their method and path, followed by the response status or a
+transport-error marker. Query values, headers, cookies, credentials, request and
+response bodies, and ticket text are never logged; record IDs in paths are
+redacted. New log files are private on Unix. Remove the setting to disable
+logging. If the file cannot be opened, spc warns and continues without logging.
+Review logs before sharing them.
+
 The source pane separates **Built-in** views from ServiceNow **My lists**. A saved task list shows incidents, UniBe cases, incident tasks, changes, and change tasks together, with a type beside each ticket; other task types are excluded. Press `f` to filter a mixed list by ticket type (All, Incidents, UniBe cases, Incident tasks, Changes, or Change tasks). State filtering is available after choosing one type. Outages are a separate built-in view; saved lists for `cmdb_ci_outage` are supported individually, not as task-list types. Other-table lists are shown but unavailable. Filters, search, and sort refine a saved list without changing it in ServiceNow. Saved grouping appears as a flat list with a notice; OR/NQ conditions show an error rather than unrestricted results.
 
 ### Use quick commands

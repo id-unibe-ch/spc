@@ -6,7 +6,7 @@ use std::{
 
 use anyhow::{Context, bail};
 use reqwest::{
-    Client, Method, Response, StatusCode, Url,
+    Client, Method, RequestBuilder, Response, StatusCode, Url,
     cookie::Jar,
     header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderValue},
     redirect::Policy,
@@ -28,6 +28,7 @@ use crate::creation::{
     CreateForm, CreateRequest, CreatedTicket, parse_create_form, parse_create_response,
 };
 use crate::credentials::LoginProfile;
+use crate::http_debug::{self, HttpDebug};
 use crate::images::{Attachment, is_valid_sys_id};
 use crate::instance::{self, Compatibility, parse_build_date};
 use crate::journal::JournalEntry;
@@ -136,6 +137,7 @@ pub struct ServiceNowClient {
     bus: Client,
     /// Used for URLs outside the portal so credentials never leave its origin.
     anonymous: Client,
+    debug: Option<Arc<HttpDebug>>,
     /// Result of `check_instance`; writes are refused unless it is supported (or
     /// `--ignore-version`). Unchecked clients allow writes.
     instance: Option<Compatibility>,
@@ -182,6 +184,7 @@ impl ServiceNowClient {
             client,
             bus,
             anonymous,
+            debug: http_debug::configured(),
             instance: None,
         })
     }
@@ -218,11 +221,13 @@ impl ServiceNowClient {
     /// Anonymous on purpose: the login page resets session cookies, which would make the
     /// authenticated client's REST requests fail with 401.
     async fn portal_build(&self) -> anyhow::Result<Option<String>> {
+        let url = self.endpoint(BUILD_PAGE_PATH, &[]);
         let response = self
-            .anonymous
-            .get(self.endpoint(BUILD_PAGE_PATH, &[]))
-            .header(ACCEPT, "text/html")
-            .send()
+            .send_logged(
+                self.anonymous.get(url.clone()).header(ACCEPT, "text/html"),
+                Method::GET,
+                &url,
+            )
             .await
             .context("request to service portal failed")?;
         if response.url().origin() != self.base_url.origin() {
@@ -459,13 +464,17 @@ impl ServiceNowClient {
         &self,
         messages: &serde_json::Value,
     ) -> anyhow::Result<Vec<serde_json::Value>> {
+        let url = self.endpoint(AMB_PATH, &[]);
         let response = self
-            .bus
-            .post(self.endpoint(AMB_PATH, &[]))
-            .header(ACCEPT, "application/json")
-            .timeout(AMB_TIMEOUT)
-            .json(messages)
-            .send()
+            .send_logged(
+                self.bus
+                    .post(url.clone())
+                    .header(ACCEPT, "application/json")
+                    .timeout(AMB_TIMEOUT)
+                    .json(messages),
+                Method::POST,
+                &url,
+            )
             .await
             .context("request to the message bus failed")?;
         let response = check_status(response).await?;
@@ -485,13 +494,17 @@ impl ServiceNowClient {
             status: String,
         }
         let id = HeaderValue::from_str(client_id).context("invalid message bus client id")?;
+        let url = self.endpoint(AMB_SESSION_SETUP_PATH, &[]);
         let response = self
-            .bus
-            .post(self.endpoint(AMB_SESSION_SETUP_PATH, &[]))
-            .header(ACCEPT, "application/json")
-            .header(CONTENT_TYPE, "application/json;charset=UTF-8")
-            .header("X-CometD-SessionID", id)
-            .send()
+            .send_logged(
+                self.bus
+                    .post(url.clone())
+                    .header(ACCEPT, "application/json")
+                    .header(CONTENT_TYPE, "application/json;charset=UTF-8")
+                    .header("X-CometD-SessionID", id),
+                Method::POST,
+                &url,
+            )
             .await
             .context("message bus session setup failed")?;
         let body = check_status(response)
@@ -1437,9 +1450,7 @@ impl ServiceNowClient {
             self.send(url.clone(), "*/*").await?
         } else {
             let response = self
-                .anonymous
-                .get(url.clone())
-                .send()
+                .send_logged(self.anonymous.get(url.clone()), Method::GET, url)
                 .await
                 .with_context(|| {
                     format!("request to {} failed", url.host_str().unwrap_or("host"))
@@ -1482,6 +1493,27 @@ impl ServiceNowClient {
         self.request(Method::GET, url, accept, None).await
     }
 
+    async fn send_logged(
+        &self,
+        request: RequestBuilder,
+        method: Method,
+        url: &Url,
+    ) -> reqwest::Result<Response> {
+        match &self.debug {
+            Some(debug) => {
+                debug
+                    .send(
+                        request,
+                        &method,
+                        url,
+                        url.origin() != self.base_url.origin(),
+                    )
+                    .await
+            }
+            None => request.send().await,
+        }
+    }
+
     async fn request(
         &self,
         method: Method,
@@ -1498,12 +1530,15 @@ impl ServiceNowClient {
         } else {
             "the update"
         };
-        let mut request = self.client.request(method, url).header(ACCEPT, accept);
+        let mut request = self
+            .client
+            .request(method.clone(), url.clone())
+            .header(ACCEPT, accept);
         if let Some(json) = json {
             request = request.json(&json);
         }
-        let response = request
-            .send()
+        let response = self
+            .send_logged(request, method, &url)
             .await
             .context("request to service portal failed")?;
 
@@ -1692,6 +1727,8 @@ async fn read_download(mut response: Response) -> anyhow::Result<Download> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use mockito::{Matcher, Server};
 
     use reqwest::Url;
@@ -1702,6 +1739,7 @@ mod tests {
     use crate::creation::parse_create_form;
     use crate::creation::tests::{CHANGE_FORM, INCIDENT_FORM, change_draft, id, incident_draft};
     use crate::credentials::LoginProfile;
+    use crate::http_debug::HttpDebug;
     use crate::instance::{self, Compatibility};
     use crate::journal::{JournalEntry, JournalKind};
     use crate::query::ListQuery;
@@ -2701,6 +2739,66 @@ mod tests {
         }
         for mock in mocks {
             mock.assert_async().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn logs_reply_status_without_credentials_or_text() {
+        let mut server = Server::new_async().await;
+        let sys_id = "0123456789abcdef0123456789abcdef";
+        server
+            .mock("GET", "/api/now/v2/table/sn_customerservice_unibe_case")
+            .match_query(Matcher::Any)
+            .with_status(401)
+            .create_async()
+            .await;
+        server
+            .mock(
+                "PATCH",
+                format!("/api/now/v2/table/sn_customerservice_unibe_case/{sys_id}").as_str(),
+            )
+            .match_query(Matcher::Any)
+            .match_body(Matcher::Json(
+                serde_json::json!({"comments":"private reply"}),
+            ))
+            .with_status(403)
+            .with_body(r#"{"error":{"message":"ACL denied"}}"#)
+            .create_async()
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let log_file = dir.path().join("http.log");
+        let mut client = client(&server);
+        client.debug = Some(Arc::new(HttpDebug::open(&log_file).unwrap()));
+        assert!(
+            client
+                .get(
+                    "/api/now/v2/table/sn_customerservice_unibe_case",
+                    &[("sysparm_query", "private query".into())]
+                )
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("session was rejected")
+        );
+        let reply = JournalEntry::new(JournalKind::Comment, "private reply").unwrap();
+        assert!(
+            client
+                .add_journal(TicketKind::UniBeCase, sys_id, &reply)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("403 Forbidden")
+        );
+        let log = std::fs::read_to_string(log_file).unwrap();
+        assert_eq!(
+            log,
+            "GET /api/now/v2/table/sn_customerservice_unibe_case request\n\
+                 GET /api/now/v2/table/sn_customerservice_unibe_case 401 Unauthorized\n\
+                 PATCH /api/now/v2/table/sn_customerservice_unibe_case/{sys_id} request\n\
+                 PATCH /api/now/v2/table/sn_customerservice_unibe_case/{sys_id} 403 Forbidden\n"
+        );
+        for secret in ["token", "activity", "private", sys_id] {
+            assert!(!log.contains(secret), "{secret} appeared in debug log");
         }
     }
 
