@@ -2,7 +2,7 @@
 
 > **Here comes the solution you’ve been waiting for.**
 >
-> Meet **spc**: a simpler way to keep up with University of Bern incidents, cases, and changes — right from your terminal.
+> Meet **spc**: a simpler way to keep up with University of Bern incidents, cases, changes, problems, and outages — right from your terminal.
 
 Browse tickets, find the details that matter, and take action without hopping between screens. Prefer a visual workflow? Open the built-in terminal interface and work through your queue there.
 
@@ -123,7 +123,7 @@ Theme colors accept terminal color names or `#RRGGBB`. Available roles are
 `selection_foreground`, and `selection_background`. Invalid settings produce a
 warning and leave the built-in theme in use.
 
-The source pane separates **Built-in** views from ServiceNow **My lists**. A saved task list shows incidents, UniBe cases, incident tasks, changes, and change tasks together, with a type beside each ticket; other task types are excluded. Press `f` to filter a mixed list by ticket type (All, Incidents, UniBe cases, Incident tasks, Changes, or Change tasks). State filtering is available after choosing one type. Other-table lists are shown but unavailable. Filters, search, and sort refine a saved list without changing it in ServiceNow. Saved grouping appears as a flat list with a notice; OR/NQ conditions show an error rather than unrestricted results.
+The source pane separates **Built-in** views from ServiceNow **My lists**. A saved task list shows incidents, UniBe cases, incident tasks, changes, and change tasks together, with a type beside each ticket; other task types are excluded. Press `f` to filter a mixed list by ticket type (All, Incidents, UniBe cases, Incident tasks, Changes, or Change tasks). State filtering is available after choosing one type. Outages are a separate built-in view; saved lists for `cmdb_ci_outage` are supported individually, not as task-list types. Other-table lists are shown but unavailable. Filters, search, and sort refine a saved list without changing it in ServiceNow. Saved grouping appears as a flat list with a notice; OR/NQ conditions show an error rather than unrestricted results.
 
 ### Use quick commands
 
@@ -140,6 +140,8 @@ spc change show CHG0012345 --timeline
 spc change-task show CTASK0012345
 spc problem list
 spc problem show PRB0012345
+spc outage list
+spc outage show OUT0001072
 ```
 
 Add `--open` to `show` to open the ticket in your system browser without
@@ -189,6 +191,8 @@ changes arrive within seconds; while the bus is unavailable it polls instead.
 Starting the daemon is silent: only changes after the start are reported. When
 the login expires it shows a notification and exits; run `spc login` and start
 it again.
+Outages are monitored separately from assigned tickets; current and open-ended
+outages produce update notifications.
 
 Settings live in the `[daemon]` section of `spc/config.toml` (all optional):
 
@@ -196,7 +200,7 @@ Settings live in the `[daemon]` section of `spc/config.toml` (all optional):
 [daemon]
 transport = "auto"      # auto (message bus, polling as fallback) | amb | poll
 poll_interval = 60      # seconds between polls when not using the message bus
-kinds = ["incident", "case", "task", "change", "change-task", "problem"]
+kinds = ["incident", "case", "task", "change", "change-task", "problem", "outage"]
 
 [daemon.notify]
 reply = true            # customer replied
@@ -310,6 +314,13 @@ sends a lot of mail. `show` adds the configuration item, known error,
 resolution code, cause notes, workaround, fix notes, and close notes; an
 incident lists its problem and a problem its incidents under "Related".
 
+Outages (`OUT…`, table `cmdb_ci_outage`) are read-only too: `spc outage` offers
+only `list`, `show`, and `images`. The default list includes outages whose end
+time is in the future or unset; `--all` includes ended outages. `show` includes
+the outage type, affected configuration item, begin/end times, duration,
+details, and message. Outages appear in the TUI and can be watched by the
+daemon, but are not part of `spc status`.
+
 ### Work on changes
 
 Change requests (`CHG…`) follow a process (New → Assess → Authorize →
@@ -376,6 +387,7 @@ spc task --help
 spc change --help
 spc change-task --help
 spc problem --help
+spc outage --help
 ```
 
 ## Made with AI

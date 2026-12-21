@@ -85,7 +85,11 @@ pub async fn load_images(
                 Vec::new()
             })
     };
-    collect_images(&ticket.u_description_html, client.base_url(), &attachments)
+    collect_images(
+        ticket.description_html(kind),
+        client.base_url(),
+        &attachments,
+    )
 }
 
 /// Loads the portal activity stream; falls back to the journal fields with a warning.
@@ -188,6 +192,7 @@ pub async fn load_related(
                 }
             }
         }
+        TicketKind::Outage => {}
         TicketKind::ChangeTask => {
             let change = ticket.change_request.as_ref();
             related.change = load_reference(client, TicketKind::Change, change, &mut *warn).await;

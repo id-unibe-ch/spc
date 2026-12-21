@@ -137,6 +137,9 @@ impl Watcher {
             return None;
         }
         let by_other = self.updated_by_other(&ticket.tracking.updated_by);
+        if kind == TicketKind::Outage {
+            return by_other.then_some(Event::Updated);
+        }
         let in_group = ticket
             .assignment_group
             .as_ref()
@@ -155,7 +158,12 @@ impl Watcher {
         {
             return Some(Event::AssignedToMe);
         }
-        if previous.is_none() && in_group && ticket.tracking.state_value == kind.new_state() {
+        if previous.is_none()
+            && in_group
+            && kind
+                .new_state()
+                .is_some_and(|state| ticket.tracking.state_value == state)
+        {
             return Some(Event::NewInGroup);
         }
         (previous.is_some() && by_other).then_some(Event::Updated)
@@ -194,6 +202,8 @@ mod tests {
             assigned_to: (!assignee.is_empty())
                 .then(|| reference("sys_user", assignee))
                 .flatten(),
+            cmdb_ci: None,
+            outage: Default::default(),
             tracking: Tracking {
                 sys_id: sys_id.into(),
                 state_value: "2".into(),
@@ -248,7 +258,7 @@ mod tests {
         let mut changed = updated;
         changed.tracking.updated_on = "2026-01-01 11:00:00".into();
         let mut new = ticket("4", "", "2026-01-01 11:00:00", "other");
-        new.tracking.state_value = TicketKind::Incident.new_state().into();
+        new.tracking.state_value = TicketKind::Incident.new_state().unwrap().into();
 
         assert_eq!(
             events(watcher.update(TicketKind::Incident, &[reply, assigned, changed, new])),
@@ -258,6 +268,21 @@ mod tests {
                 ("INC3".into(), Event::Updated),
                 ("INC4".into(), Event::NewInGroup),
             ]
+        );
+    }
+
+    #[test]
+    fn outage_updates_notify_as_public_record_updates() {
+        let mut watcher = watcher(NotifySettings::default());
+        let mut outage = ticket("OUT1", "", "2026-01-01 10:00:00", "other");
+        outage.number = "OUT1".into();
+        outage.assignment_group = None;
+        watcher.update(TicketKind::Outage, &[outage.clone()]);
+        outage.tracking.updated_on = "2026-01-01 11:00:00".into();
+
+        assert_eq!(
+            events(watcher.update(TicketKind::Outage, &[outage])),
+            vec![("OUT1".into(), Event::Updated)]
         );
     }
 
@@ -292,7 +317,7 @@ mod tests {
         replied.tracking.updated_on = "2026-01-01 11:00:00".into();
         let mut added = ticket("2", "", "2026-01-01 11:00:00", "other");
         added.assignment_group = reference("sys_user_group", OTHER);
-        added.tracking.state_value = TicketKind::Incident.new_state().into();
+        added.tracking.state_value = TicketKind::Incident.new_state().unwrap().into();
         let mut own = added.clone();
         own.tracking.sys_id = "3".into();
         own.number = "INC3".into();

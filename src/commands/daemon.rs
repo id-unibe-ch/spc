@@ -12,6 +12,7 @@ use crate::config::{DaemonConfig, Transport};
 use crate::credentials::KeyringCredentialStore;
 use crate::images::is_valid_sys_id;
 use crate::notifier;
+use crate::query::OUTAGE_ACTIVE_QUERY;
 use crate::ticket::{TicketKind, WATCHER_FIELDS};
 use crate::watch::Watcher;
 
@@ -160,11 +161,11 @@ impl Daemon {
 
     /// Follows the message bus until it fails.
     async fn listen(&self) -> anyhow::Result<Infallible> {
-        let channel = amb::record_channel(WATCHED_TABLE, &self.watch_query());
-        let mut bus = Bus::connect(&self.client, vec![channel]).await?;
+        let all = self.config.kinds.clone();
+        let channels = record_channels(&all, &self.watch_query());
+        let mut bus = Bus::connect(&self.client, channels).await?;
         log("connected to the message bus");
         // Changes made while disconnected.
-        let all = self.config.kinds.clone();
         let mut synced = Instant::now();
         self.refresh(&all).await?;
         loop {
@@ -233,6 +234,17 @@ fn watch_query(user_sys_id: &str, groups: &[String], watched: bool) -> String {
     )
 }
 
+fn record_channels(kinds: &[TicketKind], task_query: &str) -> Vec<String> {
+    let mut channels = vec![amb::record_channel(WATCHED_TABLE, task_query)];
+    if kinds.contains(&TicketKind::Outage) {
+        channels.push(amb::record_channel(
+            TicketKind::Outage.table(),
+            OUTAGE_ACTIVE_QUERY,
+        ));
+    }
+    channels
+}
+
 fn is_rejected(error: &anyhow::Error) -> bool {
     error
         .chain()
@@ -255,6 +267,22 @@ fn log(message: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn outage_record_watcher_is_subscribed_separately() {
+        let outage = TicketKind::Outage;
+        let channels = record_channels(&[TicketKind::Incident, outage], "active=true");
+
+        assert_eq!(channels.len(), 2);
+        assert_eq!(
+            channels[1],
+            "/rw/default/cmdb_ci_outage/ZW5kPj1qYXZhc2NyaXB0OmdzLm5vd0RhdGVUaW1lKCleT1JlbmRJU0VNUFRZ"
+        );
+        assert_eq!(
+            record_channels(&[TicketKind::Incident], "active=true").len(),
+            1
+        );
+    }
 
     #[test]
     fn watch_query_covers_user_and_groups() {

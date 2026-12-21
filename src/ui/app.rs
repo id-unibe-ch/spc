@@ -35,7 +35,7 @@ use crate::saved_lists::{SavedList, Source, SourceKind};
 use crate::seen::Seen;
 use crate::ticket::{ListRequest, ListedTicket, Related, Ticket, TicketKind, TicketSummary};
 
-pub const KINDS: [TicketKind; 6] = TicketKind::ALL;
+pub const KINDS: [TicketKind; 7] = TicketKind::ALL;
 pub const PAGE_SIZE: u32 = 50;
 /// Load the next page once the selection is this close to the last loaded row.
 pub const PREFETCH_ROWS: usize = 5;
@@ -1648,10 +1648,18 @@ impl App {
                 self.info(format!("reloading {}", self.sources[self.kind].label));
             }
             KeyCode::Char('f') => {
-                self.modal = Some(Modal::Filter(Box::new(FilterDialog::new(
-                    &self.list().query,
-                    self.sources[self.kind].kind == SourceKind::Mixed,
-                ))));
+                let kind = match self.sources[self.kind].kind {
+                    SourceKind::Single(kind) => Some(kind),
+                    SourceKind::Mixed | SourceKind::Unsupported => None,
+                };
+                let query = &self.list().query;
+                let mixed = self.sources[self.kind].kind == SourceKind::Mixed;
+                let dialog = if kind == Some(TicketKind::Outage) {
+                    FilterDialog::for_kind(query, mixed, kind)
+                } else {
+                    FilterDialog::new(query, mixed)
+                };
+                self.modal = Some(Modal::Filter(Box::new(dialog)));
             }
             KeyCode::Char('s') => self.open_sort(),
             KeyCode::Char('/') => {
@@ -1728,7 +1736,8 @@ impl App {
 
     fn open_sort(&mut self) {
         let sort = self.list().query.sort;
-        let labels = Column::ALL
+        let columns = self.sort_columns();
+        let labels = columns
             .iter()
             .map(|column| {
                 if *column == sort.column {
@@ -1739,11 +1748,23 @@ impl App {
                 }
             })
             .collect();
-        let current = Column::ALL
+        let current = columns
             .iter()
             .position(|column| *column == sort.column)
             .unwrap_or(0);
         self.modal = Some(Modal::Sort(Picker::single("Sort by", labels, current)));
+    }
+
+    fn sort_columns(&self) -> Vec<Column> {
+        let outage = match self.sources[self.kind].kind {
+            SourceKind::Single(kind) => kind == TicketKind::Outage,
+            SourceKind::Mixed | SourceKind::Unsupported => false,
+        };
+        if outage {
+            vec![Column::Number, Column::ShortDescription]
+        } else {
+            Column::ALL.to_vec()
+        }
     }
 
     fn apply_query(&mut self, query: ListQuery) {
@@ -1822,7 +1843,7 @@ impl App {
             }
             Modal::Sort(mut picker) => match picker.handle(key) {
                 PickerOutcome::Accept(Some(index)) => {
-                    let column = Column::ALL[index];
+                    let column = self.sort_columns()[index];
                     let mut query = self.list().query.clone();
                     query.sort = if query.sort.column == column {
                         Sort {
@@ -2178,6 +2199,18 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn outage_sorting_only_offers_supported_columns() {
+        let server = Server::new_async().await;
+        let (mut app, _rx) = app(&server);
+        app.kind = kind_index(TicketKind::Outage);
+
+        assert_eq!(
+            app.sort_columns(),
+            [Column::Number, Column::ShortDescription]
+        );
+    }
+
+    #[tokio::test]
     async fn mixed_source_skips_unsupported_and_keeps_stale_pages_out() {
         let mut server = Server::new_async().await;
         let task = server
@@ -2233,6 +2266,8 @@ mod tests {
                     priority: String::new(),
                     assignment_group: None,
                     assigned_to: None,
+                    cmdb_ci: None,
+                    outage: Default::default(),
                     tracking: Default::default(),
                 },
             )]),
@@ -2271,6 +2306,8 @@ mod tests {
                 priority: String::new(),
                 assignment_group: None,
                 assigned_to: None,
+                cmdb_ci: None,
+                outage: Default::default(),
                 tracking: Default::default(),
             },
         ));
@@ -2408,6 +2445,38 @@ mod tests {
         assert_eq!(
             app.status,
             Some(Note::Warning("problems cannot be created in spc".into()))
+        );
+        assert!(app.modal.is_none());
+    }
+
+    #[tokio::test]
+    async fn outage_rows_refuse_every_action_and_creation() {
+        let server = Server::new_async().await;
+        let (mut app, _rx) = app(&server);
+        app.kind = kind_index(TicketKind::Outage);
+        app.lists[app.kind].rows.push(ListedTicket::from_summary(
+            TicketKind::Outage,
+            TicketSummary {
+                number: "OUT0001072".into(),
+                ..TicketSummary::default()
+            },
+        ));
+        app.lists[app.kind].table.select(Some(0));
+        for code in [
+            'w', 'R', 'x', 'c', 'g', 'a', 'A', 'T', 'I', 'C', 't', 'S', 'p', 'd',
+        ] {
+            app.handle(key(KeyCode::Char(code)));
+            assert_eq!(
+                app.status,
+                Some(Note::Warning("outages are read-only in spc".into())),
+                "{code}"
+            );
+            assert!(app.action.is_none() && app.modal.is_none(), "{code}");
+        }
+        app.handle(key(KeyCode::Char('n')));
+        assert_eq!(
+            app.status,
+            Some(Note::Warning("outages cannot be created in spc".into()))
         );
         assert!(app.modal.is_none());
     }

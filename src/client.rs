@@ -55,6 +55,7 @@ pub const SESSION_REJECTED: &str = "session was rejected";
 const ATTACHMENT_PATH: &str = "/api/now/attachment";
 const MAX_DOWNLOAD_BYTES: usize = 25 * 1024 * 1024;
 const TICKET_FIELDS: &str = "sys_id,number,short_description,state,priority,impact,urgency,caller_id,u_affected_user,opened_by,company,assigned_to,assignment_group,u_description_html,description,u_technical_service,service_offering,business_service,contact_type,u_competence_center,incident,comments_and_work_notes,u_customer_reply_pending,sys_updated_on,sys_updated_by";
+const OUTAGE_FIELDS: &str = "sys_id,number,short_description,cmdb_ci,begin,end,duration,type,details,message,sys_updated_on,sys_updated_by";
 /// The Change Management API (`sn_chg_rest`): process states, transitions, and creation.
 const CHANGE_API_PATH: &str = "/api/sn_chg_rest/change";
 const CHANGE_CREATE_PATH: &str = "/api/sn_chg_rest/v1/change";
@@ -64,6 +65,8 @@ const CI_SEARCH_LIMIT: &str = "50";
 const PORTAL_PAGE_PATH: &str = "/api/now/sp/page";
 const TICKET_PAGE_ID: &str = "ticket";
 const TICKET_LIST_FIELDS: &str = "number,short_description,state,priority,assignment_group,assigned_to,sys_id,u_customer_reply_pending,sys_updated_on,sys_updated_by";
+const OUTAGE_LIST_FIELDS: &str =
+    "number,short_description,cmdb_ci,begin,end,duration,type,sys_id,sys_updated_on,sys_updated_by";
 /// The new-record form; opening it does not create anything.
 const NEW_RECORD_ID: &str = "-1";
 /// Upper bound of users returned by the type-ahead search.
@@ -194,13 +197,13 @@ impl ServiceNowClient {
             .get(
                 &table_path(kind),
                 &[
-                    ("sysparm_query", query.encode()?),
+                    ("sysparm_query", query.encode_for(kind)?),
                     ("sysparm_limit", request.limit.to_string()),
                     ("sysparm_offset", request.offset.to_string()),
                     // Long queries (e.g. many group ids) otherwise fail with 400 because
                     // ServiceNow cannot fit them into its unused pagination `Link` header.
                     ("sysparm_suppress_pagination_header", "true".to_owned()),
-                    ("sysparm_fields", TICKET_LIST_FIELDS.to_owned()),
+                    ("sysparm_fields", list_fields(kind).to_owned()),
                     ("sysparm_display_value", "all".to_owned()),
                 ],
             )
@@ -312,6 +315,11 @@ impl ServiceNowClient {
         include_watched: bool,
         limit: u32,
     ) -> anyhow::Result<Vec<TicketSummary>> {
+        if kind == TicketKind::Outage {
+            return self
+                .list(kind, &ListQuery::active(), ListRequest::new(limit, 0)?)
+                .await;
+        }
         self.assigned_or_group(kind, group_ids, user_sys_id, "", include_watched, limit)
             .await
     }
@@ -497,7 +505,7 @@ impl ServiceNowClient {
                         if mixed {
                             format!("{TICKET_LIST_FIELDS},sys_class_name")
                         } else {
-                            TICKET_LIST_FIELDS.into()
+                            list_fields(kind.expect("single-table source has a kind")).into()
                         },
                     ),
                     ("sysparm_display_value", "all".into()),
@@ -522,9 +530,12 @@ impl ServiceNowClient {
     }
 
     pub async fn ticket(&self, kind: TicketKind, number: &str) -> anyhow::Result<Ticket> {
-        let fields = match kind.detail_fields() {
-            "" => TICKET_FIELDS.to_owned(),
-            extra => format!("{TICKET_FIELDS},{extra}"),
+        let fields = match kind {
+            TicketKind::Outage => OUTAGE_FIELDS.to_owned(),
+            _ => match kind.detail_fields() {
+                "" => TICKET_FIELDS.to_owned(),
+                extra => format!("{TICKET_FIELDS},{extra}"),
+            },
         };
         let body = self
             .get(
@@ -1469,6 +1480,13 @@ fn table_path(kind: TicketKind) -> String {
     format!("{TABLE_PATH}/{}", kind.table())
 }
 
+fn list_fields(kind: TicketKind) -> &'static str {
+    match kind {
+        TicketKind::Outage => OUTAGE_LIST_FIELDS,
+        _ => TICKET_LIST_FIELDS,
+    }
+}
+
 fn parse_user_groups(body: &[u8]) -> anyhow::Result<Vec<String>> {
     #[derive(Deserialize)]
     #[serde(untagged)]
@@ -1867,6 +1885,60 @@ mod tests {
         assert_eq!(incident.tracking.sys_id, "abc");
         assert_eq!(incident.tracking.updated_on, "2026-02-01 08:00:00");
         assert_eq!(incident.tracking.updated_by, "jane");
+        mock.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn watches_current_and_open_ended_outages_without_assignment_fields() {
+        let mut server = Server::new_async().await;
+        let mock = server
+            .mock("GET", "/api/now/table/cmdb_ci_outage")
+            .match_query(Matcher::AllOf(vec![
+                Matcher::UrlEncoded(
+                    "sysparm_query".into(),
+                    "end>=javascript:gs.nowDateTime()^ORendISEMPTY^ORDERBYDESCnumber".into(),
+                ),
+                Matcher::UrlEncoded(
+                    "sysparm_fields".into(),
+                    "number,short_description,cmdb_ci,begin,end,duration,type,sys_id,sys_updated_on,sys_updated_by".into(),
+                ),
+                Matcher::UrlEncoded("sysparm_limit".into(), "5".into()),
+                Matcher::UrlEncoded("sysparm_display_value".into(), "all".into()),
+            ]))
+            .with_body(
+                r#"{"result":[{"number":{"value":"OUT0001072","display_value":"OUT0001072"},
+                    "short_description":{"value":"Mail unavailable","display_value":"Mail unavailable"},
+                    "cmdb_ci":{"value":"0123456789abcdef0123456789abcdef","display_value":"Exchange",
+                    "link":"https://x/api/now/table/cmdb_ci/0123456789abcdef0123456789abcdef"},
+                    "begin":{"value":"2026-12-04 12:27:57","display_value":"04.12.2026 13:27:57"},
+                    "end":{"value":"","display_value":""},
+                    "duration":{"value":"1970-01-02 00:00:04","display_value":"4 Seconds"},
+                    "type":{"value":"unplanned","display_value":"Unplanned"},
+                    "sys_id":{"value":"0123456789abcdef0123456789abcdef","display_value":"0123456789abcdef0123456789abcdef"},
+                    "sys_updated_on":{"value":"2026-12-04 12:27:57","display_value":"04.12.2026 13:27:57"},
+                    "sys_updated_by":{"value":"portal.user","display_value":"portal.user"}}]}"#,
+            )
+            .create_async()
+            .await;
+
+        let outages = client(&server)
+            .watched(
+                TicketKind::Outage,
+                &[],
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                true,
+                5,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(outages[0].number, "OUT0001072");
+        assert_eq!(outages[0].outage.outage_type, "Unplanned");
+        assert_eq!(outages[0].outage.begin, "04.12.2026 13:27:57");
+        assert_eq!(
+            outages[0].cmdb_ci.as_ref().unwrap().display_value,
+            "Exchange"
+        );
         mock.assert_async().await;
     }
 

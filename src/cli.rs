@@ -6,7 +6,9 @@ use crate::commands::{
     login::LoginCommand,
     logout::LogoutCommand,
     status::StatusCommand,
-    ticket::{CaseCommand, ChangeCommand, IncidentCommand, ProblemCommand, TaskCommand},
+    ticket::{
+        CaseCommand, ChangeCommand, IncidentCommand, OutageCommand, ProblemCommand, TaskCommand,
+    },
     ui::UiCommand,
 };
 use crate::ticket::TicketKind;
@@ -40,6 +42,8 @@ pub enum Command {
     ChangeTask(TaskCommand),
     /// Browse problems (PRB…; read-only)
     Problem(ProblemCommand),
+    /// Browse outages (OUT…; read-only)
+    Outage(OutageCommand),
     /// Browse and work on tickets in a terminal UI
     Ui(UiCommand),
     /// Watch your tickets and show desktop notifications (runs in the foreground)
@@ -59,6 +63,7 @@ impl Command {
             Command::Change(cmd) => cmd.run().await,
             Command::ChangeTask(cmd) => cmd.run(TicketKind::ChangeTask).await,
             Command::Problem(cmd) => cmd.run().await,
+            Command::Outage(cmd) => cmd.run().await,
             Command::Ui(cmd) => cmd.run().await,
             Command::Daemon(cmd) => cmd.run().await,
         }
@@ -207,6 +212,7 @@ mod tests {
             let cli = Cli::try_parse_from(args).unwrap_or_else(|e| panic!("{args:?}: {e}"));
             assert!(matches!(cli.command, Command::Problem(_)), "{args:?}");
         }
+
         for args in [
             &["spc", "problem", "create"][..],
             &["spc", "problem", "work-note", "PRB001", "-m", "x"],
@@ -217,6 +223,29 @@ mod tests {
             &["spc", "problem", "categorize", "PRB001"],
             &["spc", "problem", "transition", "PRB001"],
             &["spc", "problem", "create-task", "PRB001"],
+        ] {
+            assert!(Cli::try_parse_from(args).is_err(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn outages_are_only_listed_and_shown() {
+        for args in [
+            &["spc", "outage", "list", "--all"][..],
+            &["spc", "outage", "show", "OUT0001072"],
+            &["spc", "outage", "show", "OUT0001072", "--format", "json"],
+            &["spc", "outage", "images", "OUT0001072"],
+        ] {
+            assert!(matches!(
+                Cli::try_parse_from(args).unwrap().command,
+                Command::Outage(_)
+            ));
+        }
+        for args in [
+            &["spc", "outage", "create"][..],
+            &["spc", "outage", "work-note", "OUT0001072", "-m", "x"],
+            &["spc", "outage", "assignment-group", "OUT0001072"],
+            &["spc", "outage", "resolve", "OUT0001072"],
         ] {
             assert!(Cli::try_parse_from(args).is_err(), "{args:?}");
         }

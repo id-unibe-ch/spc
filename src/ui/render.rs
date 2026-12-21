@@ -23,7 +23,7 @@ use crate::creation::CreateField;
 use crate::images::ImageRef;
 use crate::query::{Column, Filter, FilterKind};
 use crate::saved_lists::SourceKind;
-use crate::ticket::Reference;
+use crate::ticket::{Reference, TicketKind};
 
 pub fn image_title(index: usize, image: &ImageRef) -> String {
     image_label(index + 1, image)
@@ -185,18 +185,37 @@ fn draw_list(frame: &mut Frame, app: &mut App, area: Rect, theme: &Theme) {
     }
 
     let mixed = source.kind == SourceKind::Mixed;
-    let mut headers: Vec<Cell> = Column::ALL
-        .iter()
-        .map(|column| Cell::from(column.label()).bold())
-        .collect();
+    let outage = source.kind == SourceKind::Single(TicketKind::Outage);
+    let mut headers: Vec<Cell> = if outage {
+        [
+            "Number",
+            "Type",
+            "Begin",
+            "End",
+            "Configuration item",
+            "Short description",
+        ]
+        .into_iter()
+        .map(|label| Cell::from(label).bold())
+        .collect()
+    } else {
+        Column::ALL
+            .iter()
+            .map(|column| Cell::from(column.label()).bold())
+            .collect()
+    };
     if mixed {
         headers.insert(1, Cell::from("Type").bold());
     }
-    // The attention marker follows the State column.
-    let marker_index = Column::ALL
-        .iter()
-        .position(|column| *column == Column::State)
-        .map_or(0, |index| index + 1 + usize::from(mixed));
+    // The attention marker follows State, or Number for outages without a state.
+    let marker_index = if outage {
+        1
+    } else {
+        Column::ALL
+            .iter()
+            .position(|column| *column == Column::State)
+            .map_or(0, |index| index + 1 + usize::from(mixed))
+    };
     headers.insert(marker_index, Cell::from(""));
     let header = Row::new(headers);
     let rows = list.rows.iter().zip(markers).map(|(row, attention)| {
@@ -212,28 +231,50 @@ fn draw_list(frame: &mut Frame, app: &mut App, area: Rect, theme: &Theme) {
             Some(attention) => Span::raw(attention.marker()),
             None => Span::raw(""),
         };
-        let mut cells = vec![
-            Cell::from(summary.number.clone()),
-            Cell::from(summary.short_description.clone()),
-            Cell::from(summary.state.clone()),
-            Cell::from(summary.priority.clone()),
-            Cell::from(reference(&summary.assignment_group)),
-            Cell::from(reference(&summary.assigned_to)),
-        ];
+        let mut cells = if outage {
+            vec![
+                Cell::from(summary.number.clone()),
+                Cell::from(summary.outage.outage_type.clone()),
+                Cell::from(summary.outage.begin.clone()),
+                Cell::from(summary.outage.end.clone()),
+                Cell::from(reference(&summary.cmdb_ci)),
+                Cell::from(summary.short_description.clone()),
+            ]
+        } else {
+            vec![
+                Cell::from(summary.number.clone()),
+                Cell::from(summary.short_description.clone()),
+                Cell::from(summary.state.clone()),
+                Cell::from(summary.priority.clone()),
+                Cell::from(reference(&summary.assignment_group)),
+                Cell::from(reference(&summary.assigned_to)),
+            ]
+        };
         if mixed {
             cells.insert(1, Cell::from(row.kind.noun()));
         }
         cells.insert(marker_index, Cell::from(marker));
         Row::new(cells)
     });
-    let mut widths = vec![
-        Constraint::Length(12),
-        Constraint::Fill(3),
-        Constraint::Length(11),
-        Constraint::Length(12),
-        Constraint::Fill(2),
-        Constraint::Fill(2),
-    ];
+    let mut widths = if outage {
+        vec![
+            Constraint::Length(12),
+            Constraint::Length(12),
+            Constraint::Length(19),
+            Constraint::Length(19),
+            Constraint::Fill(2),
+            Constraint::Fill(3),
+        ]
+    } else {
+        vec![
+            Constraint::Length(12),
+            Constraint::Fill(3),
+            Constraint::Length(11),
+            Constraint::Length(12),
+            Constraint::Fill(2),
+            Constraint::Fill(2),
+        ]
+    };
     if mixed {
         widths.insert(1, Constraint::Length(11));
     }

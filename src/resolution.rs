@@ -407,6 +407,7 @@ pub fn fallback_states(kind: TicketKind) -> Vec<FieldChoice> {
             ("106", "Resolved"),
             ("107", "Closed"),
         ],
+        TicketKind::Outage => &[],
     };
     states
         .iter()
