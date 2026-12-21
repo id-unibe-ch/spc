@@ -31,6 +31,15 @@ Or try it without installing:
 nix run github:id-unibe-ch/spc -- --help
 ```
 
+### Install with Homebrew
+
+If you are on macOS (on silicon) and you have [Homebrew](https://brew.sh) installed, you
+can install `spc` using `brew`:
+
+```sh
+brew install id-unibe-ch/tap/spc
+```
+
 ### Install a release
 
 Download the archive for your system from [GitHub Releases](https://github.com/id-unibe-ch/spc/releases):
@@ -158,7 +167,7 @@ Lists, `show`, `spc status`, and the TUI mark tickets that need your attention,
 most important first:
 
 | Marker | TUI | Meaning |
-|---|---|---|
+| --- | --- | --- |
 | `Reply` | `●` | The customer answered and no agent has replied since (incidents and cases) |
 | `New` | `+` | The ticket is still in its initial state (New, or Open for tasks) |
 | `Updated` | `•` | Someone else changed the ticket since you last opened it |
@@ -260,7 +269,7 @@ spc incident list -s "vpn timeout"
 ```
 
 | Qualifier | Matches |
-|---|---|
+| --- | --- |
 | `assignee:<name>` / `me` / `none` | Assignee name or user name contains the value; `me` is you; `none` means unassigned |
 | `group:<name>` / `mine` / `none` | Assignment group name contains the value; `mine` means any of your groups |
 | `state:<label or code>` | State, for example `new`, `"in progress"`, or `2` |
