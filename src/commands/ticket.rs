@@ -143,7 +143,7 @@ pub enum ChangeAction {
     Start(WorkTimeArgs),
     /// Record the actual end of the work (default now)
     Finish(WorkTimeArgs),
-    /// Edit a plan (justification, implementation, risk, backout, test) in $VISUAL/$EDITOR
+    /// Edit all plans together, or one named plan, in $VISUAL/$EDITOR
     Plan(PlanArgs),
     /// Set the planned start and end
     Schedule(ScheduleArgs),
@@ -1095,11 +1095,11 @@ impl WorkTimeArgs {
 pub struct PlanArgs {
     /// Change number (e.g. CHG0012345)
     pub number: String,
-    /// Plan to edit (default: picker)
+    /// Plan to edit (default: all five plans in one editor)
     #[arg(value_enum)]
     pub field: Option<PlanField>,
-    /// New text (skips the editor; a preview is still shown)
-    #[arg(long, short = 'm', value_name = "TEXT")]
+    /// New text for the named plan (skips the editor; a preview is still shown)
+    #[arg(long, short = 'm', value_name = "TEXT", requires = "field")]
     pub message: Option<String>,
 }
 

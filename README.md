@@ -385,7 +385,8 @@ spc change transition CHG0012345            # pick the next state
 spc change transition CHG0012345 closed --close-code successful -m "Done"
 spc change start CHG0012345                 # actual start, default now
 spc change finish CHG0012345 --at "2026-12-23 09:45"
-spc change plan CHG0012345 implementation   # edit a plan in your editor
+spc change plan CHG0012345                  # edit all five plans in one editor
+spc change plan CHG0012345 implementation   # edit only the implementation plan
 spc change schedule CHG0012345 --start "2026-12-24 08:00" --end "2026-12-24 09:00"
 spc incident create-change INC0012345
 spc case create-change UniBe0003963
@@ -401,10 +402,16 @@ The change is linked to the incident (for a case, to the case's incident); an
 incident can have several changes. A case is also linked to its change (one
 change per case).
 
+The combined plan editor starts with the existing justification,
+implementation, risk and impact, backout, and test plans. Write under each
+labeled comment marker without changing the markers; an empty section clears
+that plan. Saving previews the changes and asks for confirmation before
+updating the changed fields together. `-m` requires a named plan.
+
 In `spc ui`, press `t` to transition a change, `S`/`F` to record the actual
-start/finish, `p` to edit a plan, `d` to set the schedule, and `C` on an
-incident or case to create a change for it, or `T` on a change to create a
-change task.
+start/finish, `p` to edit all five plans together, `d` to set the schedule,
+and `C` on an incident or case to create a change for it, or `T` on a change
+to create a change task.
 
 ### Create a ticket
 

@@ -531,6 +531,7 @@ mod tests {
             &["spc", "change", "categorize", "CHG0030001"],
             &["spc", "change", "images", "CHG0030001"],
             &["spc", "change", "plan", "CHG0030001", "budget"],
+            &["spc", "change", "plan", "CHG0030001", "-m", "x"],
             &["spc", "change", "transition"],
         ] {
             assert!(Cli::try_parse_from(args).is_err(), "{args:?}");
