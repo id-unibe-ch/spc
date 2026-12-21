@@ -306,6 +306,12 @@ spc incident resolve INC0012345
 
 Before an update is sent, `spc` shows you a preview and asks you to confirm. Work notes are internal; replies are visible to the customer. For notes and replies, your editor opens so you can write comfortably.
 
+`categorize` and `create` ask for the service and its offering in one list of
+`Service › Offering` entries; type part of either name to narrow it down, so
+you do not need to know which service an offering belongs to. `--offering` on
+`create` works the same way: without `--service`, the offering's service is
+chosen too (add `--service` if the offering name exists in several services).
+
 ServiceNow assigns incidents and cases to a group based on their service. When
 you `categorize` or `create` one, pick **Automatic (from service)** (the default
 when the service changes) to accept that group. If you pick a group yourself,
@@ -390,7 +396,7 @@ prefilled from the case, then links the case to the new incident (one incident
 per case). If linking fails, `spc` warns and names both records so you can link
 them in ServiceNow.
 
-`create` asks for everything the new-record form needs: affected user, channel (how the user contacted the service desk), short description, description (write Markdown in your editor; it is saved as HTML for incidents and cases), competence center, business service (only those of the competence center's domain; all if no competence center is chosen), service offering (of that service), and assignment group. Any value given as an option skips its prompt; the record is always previewed before it is created. In `spc ui`, press `n` to fill in the same fields in a form; submitting shows the preview, and only `y` creates the ticket. Press `T` on an incident or change to create a task, or `I` on a case to create its incident.
+`create` asks for everything the new-record form needs: affected user, channel (how the user contacted the service desk), short description, description (write Markdown in your editor; it is saved as HTML for incidents and cases), competence center, business service and service offering (picked together from one `Service › Offering` list; only services of the competence center's domain, all if no competence center is chosen), and assignment group. Any value given as an option skips its prompt; the record is always previewed before it is created. In `spc ui`, press `n` to fill in the same fields in a form; submitting shows the preview, and only `y` creates the ticket. Press `T` on an incident or change to create a task, or `I` on a case to create its incident.
 
 To see all options for any command, add `--help`:
 

@@ -903,7 +903,7 @@ pub struct CreateArgs {
     /// Business service of the competence center (name or sys_id)
     #[arg(long, value_name = "NAME")]
     pub service: Option<String>,
-    /// Service offering of the service (name or sys_id)
+    /// Service offering (name or sys_id); without --service, its service is chosen too
     #[arg(long, value_name = "NAME")]
     pub offering: Option<String>,
     /// Assignment group (name or sys_id), or "automatic" to keep the group ServiceNow derives

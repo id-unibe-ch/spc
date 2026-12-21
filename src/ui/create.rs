@@ -4,7 +4,11 @@
 use crossterm::event::{KeyCode, KeyEvent};
 
 use super::picker::{Item, Picker, PickerOutcome, TextInput};
-use crate::actions::{choice_labels, chosen, searched_noun, time_choice};
+use crate::actions::{
+    SERVICE_OFFERING_PROMPT, choice_labels, chosen, field_choice, searched_noun,
+    service_offering_choices, time_choice,
+};
+use crate::categorization::ServiceOffering;
 use crate::change::TIME_INPUT_HINT;
 use crate::creation::{CreateDraft, CreateField, CreateForm, automatic_group_choice};
 use crate::resolution::FieldChoice;
@@ -24,6 +28,8 @@ pub struct FieldPicker {
     pub picker: Picker,
     options: Vec<FieldChoice>,
     required: bool,
+    /// Set for the combined service and offering picker; `options` holds their entries.
+    pairs: Option<Vec<ServiceOffering>>,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -34,6 +40,8 @@ pub enum CreateOutcome {
     LoadForm,
     /// A picker was opened: load its options.
     LoadOptions(CreateField),
+    /// The combined service and offering picker was opened: load the offerings.
+    LoadServiceOfferings,
     /// The search text of a searched field (affected user, configuration item) changed.
     Search(CreateField, String),
     EditDescription,
@@ -130,6 +138,42 @@ impl CreateDialog {
         open.options = options;
     }
 
+    /// Fills the combined service and offering picker; the current offering is preselected.
+    pub fn service_offerings_loaded(&mut self, pairs: Vec<ServiceOffering>) {
+        let current = self
+            .draft
+            .get(CreateField::Offering)
+            .map(|value| value.value.clone());
+        let Some(open) = self.picker.as_mut().filter(|open| open.pairs.is_some()) else {
+            return;
+        };
+        let options = service_offering_choices(&pairs);
+        let (labels, default) = choice_labels(&options, open.required, current.as_deref());
+        open.picker.set_items(
+            labels
+                .into_iter()
+                .enumerate()
+                .map(|(index, label)| Item::new(index.to_string(), label))
+                .collect(),
+        );
+        if pairs.is_empty() {
+            open.picker.hint = Some("no operational service offerings".to_owned());
+        }
+        if open.picker.query.text.is_empty() {
+            open.picker.cursor = default;
+        }
+        open.options = options;
+        open.pairs = Some(pairs);
+    }
+
+    /// Whether `field` is chosen through the combined service and offering picker.
+    fn combined(&self, field: CreateField) -> bool {
+        matches!(field, CreateField::Service | CreateField::Offering)
+            && self.form.as_ref().is_some_and(|form| {
+                form.offers(CreateField::Service) && form.offers(CreateField::Offering)
+            })
+    }
+
     pub fn options_failed(&mut self, field: CreateField, error: String) {
         if let Some(open) = self.picker.as_mut().filter(|open| open.field == field) {
             open.picker.loading = false;
@@ -156,6 +200,19 @@ impl CreateDialog {
     }
 
     fn open_picker(&mut self, field: CreateField) -> CreateOutcome {
+        if self.combined(field) {
+            let mut picker = Picker::single(SERVICE_OFFERING_PROMPT, Vec::new(), 0);
+            picker.loading = true;
+            self.picker = Some(FieldPicker {
+                field: CreateField::Service,
+                picker,
+                options: Vec::new(),
+                required: self.required(CreateField::Service)
+                    || self.required(CreateField::Offering),
+                pairs: Some(Vec::new()),
+            });
+            return CreateOutcome::LoadServiceOfferings;
+        }
         if field == CreateField::Offering && self.draft.get(CreateField::Service).is_none() {
             self.error = Some("choose a service first".to_owned());
             return CreateOutcome::None;
@@ -173,8 +230,26 @@ impl CreateDialog {
             picker,
             options: Vec::new(),
             required: self.required(field),
+            pairs: None,
         });
         outcome
+    }
+
+    /// Sets service and offering of the chosen combined entry; "(none)" clears both.
+    fn set_service_offering(&mut self, pairs: &[ServiceOffering], value: Option<FieldChoice>) {
+        let pair = value.and_then(|value| {
+            pairs
+                .iter()
+                .find(|pair| pair.offering.sys_id == value.value)
+        });
+        self.draft.set(
+            CreateField::Service,
+            pair.map(|pair| field_choice(&pair.service)),
+        );
+        self.draft.set(
+            CreateField::Offering,
+            pair.map(|pair| field_choice(&pair.offering)),
+        );
     }
 
     /// The typed time of `field` (empty clears it); the planned end must follow the start.
@@ -195,7 +270,10 @@ impl CreateDialog {
                 PickerOutcome::Accept(Some(index)) => {
                     if index < open.options.len() + usize::from(!open.required) {
                         let value = chosen(&open.options, open.required, index);
-                        self.draft.set(open.field, value);
+                        match &open.pairs {
+                            Some(pairs) => self.set_service_offering(pairs, value),
+                            None => self.draft.set(open.field, value),
+                        }
                     }
                 }
                 PickerOutcome::Accept(None) | PickerOutcome::Cancel => {}
@@ -287,6 +365,7 @@ mod tests {
     use crossterm::event::KeyModifiers;
 
     use super::*;
+    use crate::assignment::Choice;
     use crate::creation::parse_create_form;
     use crate::creation::tests::{CHANGE_FORM, INCIDENT_FORM, id};
 
@@ -311,7 +390,7 @@ mod tests {
     }
 
     #[test]
-    fn edits_text_inline_and_picks_values_and_service_change_clears_offering() {
+    fn edits_text_inline_and_picks_service_and_offering_together() {
         let mut dialog = dialog();
         assert_eq!(dialog.rows()[1], Row::Field(CreateField::AffectedUser));
         dialog.cursor = row_of(&dialog, CreateField::ShortDescription);
@@ -329,30 +408,34 @@ mod tests {
         );
 
         dialog.cursor = row_of(&dialog, CreateField::Offering);
-        dialog.handle(key(KeyCode::Enter));
-        assert_eq!(dialog.error.as_deref(), Some("choose a service first"));
-
-        dialog.cursor = row_of(&dialog, CreateField::Service);
         assert_eq!(
             dialog.handle(key(KeyCode::Enter)),
-            CreateOutcome::LoadOptions(CreateField::Service)
+            CreateOutcome::LoadServiceOfferings
         );
-        let service = FieldChoice {
-            value: id(1),
-            label: "Printing".into(),
+        let choice = |sys_id: String, name: &str| Choice {
+            sys_id,
+            name: name.into(),
+            email: String::new(),
         };
-        dialog.options_loaded(CreateField::Service, vec![service.clone()]);
+        let pair = |service: &str, offering: String, name: &str| ServiceOffering {
+            service: choice(id(1), service),
+            offering: choice(offering, name),
+        };
+        dialog.service_offerings_loaded(vec![
+            pair("Printing", id(2), "Office"),
+            pair("Printing", id(3), "Plotter"),
+        ]);
+        let rows = dialog.picker.as_ref().unwrap().picker.rows();
+        assert_eq!(rows[1].0.label, "Printing › Plotter");
+        for c in "plot".chars() {
+            dialog.handle(key(KeyCode::Char(c)));
+        }
         dialog.handle(key(KeyCode::Enter));
         assert!(dialog.picker.is_none());
-        assert_eq!(dialog.draft.get(CreateField::Service), Some(&service));
+        assert_eq!(dialog.draft.display(CreateField::Service), "Printing");
+        assert_eq!(dialog.draft.display(CreateField::Offering), "Plotter");
 
-        dialog.draft.set(
-            CreateField::Offering,
-            Some(FieldChoice {
-                value: id(2),
-                label: "Office".into(),
-            }),
-        );
+        dialog.cursor = row_of(&dialog, CreateField::Service);
         dialog.handle(key(KeyCode::Delete));
         assert_eq!(dialog.draft.get(CreateField::Service), None);
         assert_eq!(dialog.draft.get(CreateField::Offering), None);

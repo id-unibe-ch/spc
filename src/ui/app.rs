@@ -23,6 +23,7 @@ use crate::actions::{self, CreateInput, load_activity, load_images, load_related
 use crate::activity::ActivityEntry;
 use crate::assignment::Choice;
 use crate::attention::{self, Attention};
+use crate::categorization::ServiceOffering;
 use crate::change::WorkTime;
 use crate::client::{CurrentUser, ServiceNowClient};
 use crate::creation::{CreateField, CreateForm, CreatedTicket};
@@ -91,6 +92,10 @@ pub enum Message {
         generation: u64,
         field: CreateField,
         result: anyhow::Result<Vec<FieldChoice>>,
+    },
+    CreateServiceOfferingsLoaded {
+        generation: u64,
+        result: anyhow::Result<Vec<ServiceOffering>>,
     },
     CreateSearchDue {
         generation: u64,
@@ -1288,6 +1293,21 @@ impl App {
         });
     }
 
+    fn load_service_offerings(&self, dialog: &mut CreateDialog) {
+        dialog.generation += 1;
+        let generation = dialog.generation;
+        let draft = dialog.draft.clone();
+        let client = self.client.clone();
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let result = actions::service_offering_options(&client, &draft).await;
+            Self::send(
+                &tx,
+                Message::CreateServiceOfferingsLoaded { generation, result },
+            );
+        });
+    }
+
     fn create_query(&self, dialog: &mut CreateDialog, field: CreateField, text: String) {
         dialog.generation += 1;
         let generation = dialog.generation;
@@ -1340,6 +1360,7 @@ impl App {
             CreateOutcome::None => {}
             CreateOutcome::LoadForm => self.load_create_form(&mut dialog),
             CreateOutcome::LoadOptions(field) => self.load_create_options(&mut dialog, field),
+            CreateOutcome::LoadServiceOfferings => self.load_service_offerings(&mut dialog),
             CreateOutcome::Search(field, text) => self.create_query(&mut dialog, field, text),
             CreateOutcome::EditDescription => {
                 let (reply, answer) = oneshot::channel();
@@ -1588,6 +1609,18 @@ impl App {
                     match result {
                         Ok(options) => dialog.options_loaded(field, options),
                         Err(error) => dialog.options_failed(field, format!("{error:#}")),
+                    }
+                }
+            }
+            Message::CreateServiceOfferingsLoaded { generation, result } => {
+                if let Some(dialog) = self.create_dialog()
+                    && dialog.generation == generation
+                {
+                    match result {
+                        Ok(pairs) => dialog.service_offerings_loaded(pairs),
+                        Err(error) => {
+                            dialog.options_failed(CreateField::Service, format!("{error:#}"));
+                        }
                     }
                 }
             }
