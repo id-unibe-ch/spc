@@ -78,6 +78,7 @@ impl Default for DaemonConfig {
 struct File {
     daemon: DaemonSection,
     update: UpdateConfig,
+    debug: DebugSection,
 }
 
 /// `[update]`: the check for newer spc releases.
@@ -112,11 +113,33 @@ fn load_file(path: &Path) -> anyhow::Result<File> {
 
 #[derive(Debug, Default, Deserialize, Serialize)]
 #[serde(default)]
+struct DebugSection {
+    http_log_file: Option<PathBuf>,
+}
+
+#[derive(Debug, Default, Deserialize, Serialize)]
+#[serde(default)]
 struct DaemonSection {
     poll_interval: Option<u64>,
     transport: Option<Transport>,
     kinds: Option<Vec<String>>,
     notify: NotifySettings,
+}
+
+pub fn http_log_file() -> anyhow::Result<Option<PathBuf>> {
+    http_log_file_from(&path()?)
+}
+
+fn http_log_file_from(path: &Path) -> anyhow::Result<Option<PathBuf>> {
+    if !path
+        .try_exists()
+        .with_context(|| format!("could not check configuration file {}", path.display()))?
+    {
+        return Ok(None);
+    }
+    let file: File = confy::load_path(path)
+        .with_context(|| format!("could not load configuration file {}", path.display()))?;
+    Ok(file.debug.http_log_file)
 }
 
 impl DaemonConfig {
@@ -216,5 +239,22 @@ mod tests {
     fn rejects_unknown_kinds_and_zero_interval() {
         assert!(parse("[daemon]\nkinds = [\"request\"]\n").is_err());
         assert!(parse("[daemon]\npoll_interval = 0\n").is_err());
+    }
+
+    #[test]
+    fn reads_optional_http_log_file_alongside_existing_sections() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        assert!(http_log_file_from(&path).unwrap().is_none());
+        std::fs::write(
+            &path,
+            "[theme]\naccent = \"red\"\n[daemon]\npoll_interval = 60\n\
+             [debug]\nhttp_log_file = \"/tmp/spc-http.log\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            http_log_file_from(&path).unwrap(),
+            Some(PathBuf::from("/tmp/spc-http.log"))
+        );
     }
 }

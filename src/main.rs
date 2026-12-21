@@ -13,6 +13,7 @@ mod creation;
 mod credentials;
 mod description;
 mod editor;
+mod http_debug;
 mod images;
 mod instance;
 mod journal;
@@ -37,6 +38,7 @@ use crate::cli::{Cli, Command};
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     instance::set_ignore_version(cli.ignore_version);
+    http_debug::init();
     // The TUI and the daemon report newer releases themselves.
     let update = (!matches!(cli.command, Command::Ui(_) | Command::Daemon(_))
         && std::io::stderr().is_terminal())
