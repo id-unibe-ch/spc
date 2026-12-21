@@ -15,7 +15,10 @@ use crate::assignment::{
     group_update, normalize_work_note, picker_items, required_picker_items, rerouted_work_note,
     selected_target, with_current,
 };
-use crate::categorization::{self, CategorizationUpdate};
+use crate::categorization::{
+    self, CategorizationUpdate, ServiceOffering, find_service_offering, join_service_offerings,
+    with_current_pair,
+};
 use crate::change::{
     CLOSE_CODE_FIELD, CLOSE_NOTES_FIELD, FALLBACK_CLOSE_CODES, PlanField, TIME_INPUT_HINT,
     Transition, WorkTime, ensure_order, local_display, parse_local_time,
@@ -389,35 +392,32 @@ pub async fn categorize(
         "assignment group",
     )?;
 
-    let services = client
-        .business_services()
-        .await
-        .context("could not load services")?;
-    let services = with_current(services, &form.service);
-    let Some(service) = pick_required(ui, "Service", &services, &form.service.value).await? else {
-        return Ok(());
-    };
-
-    let offerings = client
-        .service_offerings(&service.sys_id)
-        .await
-        .context("could not load service offerings")?;
-    let offerings = if service.sys_id == form.service.value {
-        with_current(offerings, &form.offering)
-    } else {
-        offerings
-    };
-    if offerings.is_empty() {
-        bail!(
-            "service {} has no operational service offerings",
-            service.label
-        );
+    let (services, offerings) = tokio::try_join!(
+        async {
+            client
+                .business_services()
+                .await
+                .context("could not load services")
+        },
+        async {
+            client
+                .all_service_offerings()
+                .await
+                .context("could not load service offerings")
+        },
+    )?;
+    let pairs = join_service_offerings(&services, offerings);
+    let (pairs, default) = with_current_pair(pairs, &form);
+    if pairs.is_empty() {
+        bail!("there is no operational service offering to choose from");
     }
-    let Some(offering) =
-        pick_required(ui, "Service offering", &offerings, &form.offering.value).await?
-    else {
+    let labels = pairs.iter().map(ServiceOffering::label).collect();
+    let Some(index) = ui.pick(SERVICE_OFFERING_PROMPT, labels, default).await? else {
         return Ok(());
     };
+    let pair = pairs.get(index).context("invalid selection")?;
+    let service = Target::from_choice(&pair.service);
+    let offering = Target::from_choice(&pair.offering);
 
     let group_field = &form.assignment.assignment_group;
     let groups = client
@@ -1229,6 +1229,8 @@ impl Prefill {
 
 /// Picker entry for leaving an optional field empty.
 pub const NONE_LABEL: &str = "(none)";
+/// Prompt of the combined service and offering picker.
+pub const SERVICE_OFFERING_PROMPT: &str = "Service › Service offering";
 const SEARCH_AGAIN: &str = "Search again…";
 const SEARCH_OTHER: &str = "Search another user…";
 
@@ -1339,6 +1341,7 @@ async fn prepare_create(
         .await
         .with_context(|| format!("could not load the new {} form", kind.noun()))?;
     let mut draft = CreateDraft::default();
+    let mut offering_chosen = false;
     for field in form.offered() {
         let label = form.label(field).to_owned();
         let required = form.required(field);
@@ -1406,6 +1409,27 @@ async fn prepare_create(
                     .map(|start| start.value.clone());
                 choose_time(ui, &label, required, argument.as_deref(), start.as_deref()).await?
             }
+            CreateField::Service if argument.is_none() && form.offers(CreateField::Offering) => {
+                let offering = input.values.remove(&CreateField::Offering);
+                let required = required || form.required(CreateField::Offering);
+                let pairs = service_offering_options(client, &draft).await?;
+                let pair = match offering {
+                    Some(offering) => Some(find_service_offering(&pairs, &offering)?.clone()),
+                    None => {
+                        match choose_service_offering(ui, &pairs, required, &input.prefill).await? {
+                            Some(pair) => pair,
+                            None => return cancelled(ui),
+                        }
+                    }
+                };
+                if let Some(pair) = pair {
+                    draft.set(CreateField::Service, Some(field_choice(&pair.service)));
+                    draft.set(CreateField::Offering, Some(field_choice(&pair.offering)));
+                }
+                offering_chosen = true;
+                continue;
+            }
+            CreateField::Offering if offering_chosen => continue,
             CreateField::Offering if draft.get(CreateField::Service).is_none() => continue,
             CreateField::AssignedTo
                 if draft
@@ -1559,6 +1583,84 @@ pub async fn field_options(
     }
     .with_context(|| format!("could not load the {label} list"))?;
     Ok(choices.iter().map(field_choice).collect())
+}
+
+/// Operational offerings with their business service, limited to the services of the
+/// draft's competence center (all if none is chosen).
+pub async fn service_offering_options(
+    client: &ServiceNowClient,
+    draft: &CreateDraft,
+) -> anyhow::Result<Vec<ServiceOffering>> {
+    let center = draft.get(CreateField::CompetenceCenter);
+    let (services, offerings) = tokio::try_join!(
+        async {
+            client
+                .create_services(center.map(|center| center.value.as_str()))
+                .await
+                .context("could not load the service list")
+        },
+        async {
+            client
+                .all_service_offerings()
+                .await
+                .context("could not load the service offering list")
+        },
+    )?;
+    Ok(join_service_offerings(&services, offerings))
+}
+
+/// Picker values of the combined service and offering picker (the offering's sys_id).
+pub fn service_offering_choices(pairs: &[ServiceOffering]) -> Vec<FieldChoice> {
+    pairs
+        .iter()
+        .map(|pair| FieldChoice {
+            value: pair.offering.sys_id.clone(),
+            label: pair.label(),
+        })
+        .collect()
+}
+
+/// Lets the user pick a service and offering at once; the outer `None` means cancelled,
+/// the inner one "(none)".
+async fn choose_service_offering(
+    ui: &mut impl Interaction,
+    pairs: &[ServiceOffering],
+    required: bool,
+    prefill: &Prefill,
+) -> anyhow::Result<Option<Option<ServiceOffering>>> {
+    if pairs.is_empty() {
+        if required {
+            bail!("there is no operational service offering to choose from");
+        }
+        return Ok(Some(None));
+    }
+    let suggested = prefill.values.get(&CreateField::Offering);
+    let default = suggested.and_then(|suggested| {
+        pairs
+            .iter()
+            .find(|pair| pair.offering.sys_id == suggested.value)
+            .or_else(|| {
+                pairs.iter().find(|pair| {
+                    pair.offering
+                        .label()
+                        .eq_ignore_ascii_case(suggested.label())
+                })
+            })
+            .map(|pair| pair.offering.sys_id.as_str())
+    });
+    let options = service_offering_choices(pairs);
+    let (labels, default) = choice_labels(&options, required, default);
+    Ok(ui
+        .pick(SERVICE_OFFERING_PROMPT, labels, default)
+        .await?
+        .map(|index| {
+            chosen(&options, required, index).and_then(|choice| {
+                pairs
+                    .iter()
+                    .find(|pair| pair.offering.sys_id == choice.value)
+                    .cloned()
+            })
+        }))
 }
 
 pub fn field_choice(choice: &Choice) -> FieldChoice {
@@ -1846,24 +1948,6 @@ async fn pick(
         .await?
         .map(|index| selected_target(choices, index))
         .transpose()
-}
-
-/// Opens a picker for a mandatory field (no "Unassigned"); `None` means the user cancelled.
-async fn pick_required(
-    ui: &mut impl Interaction,
-    prompt: &str,
-    choices: &[Choice],
-    current: &str,
-) -> anyhow::Result<Option<Target>> {
-    if choices.is_empty() {
-        bail!("there is no {} to choose from", prompt.to_lowercase());
-    }
-    let (labels, default) = required_picker_items(choices, current);
-    Ok(ui
-        .pick(prompt, labels, default)
-        .await?
-        .and_then(|index| choices.get(index))
-        .map(Target::from_choice))
 }
 
 async fn confirm_and_apply(
@@ -2230,6 +2314,95 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn categorize_picks_service_and_offering_in_one_list() {
+        use crate::creation::tests::id;
+        let mut server = Server::new_async().await;
+        let _ticket = mock_ticket(&mut server).await;
+        let _form = server
+            .mock("GET", "/api/now/sp/page")
+            .match_query(Matcher::Any)
+            .with_body(format!(
+                r#"{{"result":{{"f":{{"table":"incident","sys_id":"abc123","display_value":"INC001","_fields":{{
+                "business_service":{{"value":"{}","displayValue":"Cloud"}},
+                "service_offering":{{"value":"{}","displayValue":"Azure"}},
+                "assignment_group":{{"value":"{}","displayValue":"Git"}},
+                "assigned_to":{{"value":""}}}}}}}}}}"#,
+                id(1),
+                id(2),
+                id(9)
+            ))
+            .create_async()
+            .await;
+        let services = format!(
+            r#"{{"sys_id":"{}","name":"Cloud"}},{{"sys_id":"{}","name":"Mail"}}"#,
+            id(1),
+            id(3)
+        );
+        let _services = table(
+            &mut server,
+            "/api/now/table/cmdb_ci_service_business",
+            services,
+        )
+        .create_async()
+        .await;
+        let offerings = format!(
+            r#"{{"sys_id":"{}","name":"Azure","parent":{{"value":"{}"}}}},{{"sys_id":"{}","name":"Exchange","parent":{{"value":"{}"}}}}"#,
+            id(2),
+            id(1),
+            id(4),
+            id(3)
+        );
+        let _offerings = table(&mut server, "/api/now/table/service_offering", offerings)
+            .create_async()
+            .await;
+        let group = format!(r#"{{"sys_id":"{}","name":"Git"}}"#, id(9));
+        let _groups = table(&mut server, "/api/now/table/sys_user_group", group)
+            .create_async()
+            .await;
+        let patch = server
+            .mock("PATCH", "/api/now/table/incident/abc123")
+            .match_query(Matcher::Any)
+            .match_body(Matcher::Json(serde_json::json!({
+                "business_service": id(3),
+                "service_offering": id(4),
+                "work_notes": "moved",
+            })))
+            .with_body(format!(
+                r#"{{"result":{{"number":"INC001","business_service":{{"value":"{}","display_value":"Mail"}},"service_offering":{{"value":"{}","display_value":"Exchange"}},"assignment_group":{{"value":"{}","display_value":"Mail"}},"assigned_to":""}}}}"#,
+                id(3),
+                id(4),
+                id(5)
+            ))
+            .expect(1)
+            .create_async()
+            .await;
+
+        // The current pair is preselected; "Mail › Exchange" sets both, the group is automatic.
+        let mut ui = Scripted {
+            picks: [Some(1), Some(0)].into(),
+            confirms: [true].into(),
+            ..Scripted::default()
+        };
+        categorize(
+            &client(&server),
+            TicketKind::Incident,
+            "INC001",
+            Some("moved".into()),
+            &mut ui,
+        )
+        .await
+        .unwrap();
+        assert!(
+            ui.shown[0].contains(
+                r#"pick Service › Service offering: ["Cloud › Azure", "Mail › Exchange"] default 0"#
+            ),
+            "{:?}",
+            ui.shown
+        );
+        patch.assert_async().await;
+    }
+
+    #[tokio::test]
     async fn create_wizard_uses_arguments_asks_the_rest_and_posts_after_confirmation() {
         use crate::creation::tests::{CASE_FORM, id};
         let mut server = Server::new_async().await;
@@ -2266,7 +2439,26 @@ mod tests {
                 r#"{{"result":[{{"sys_id":"{}","name":"Workplace"}}]}}"#,
                 id(4)
             ))
-            .expect(2)
+            .expect(3)
+            .create_async()
+            .await;
+        let _offerings = server
+            .mock("GET", "/api/now/table/service_offering")
+            .match_query(Matcher::AllOf(vec![
+                Matcher::UrlEncoded(
+                    "sysparm_query".into(),
+                    "operational_status=1^nameISNOTEMPTY^ORDERBYname".into(),
+                ),
+                Matcher::UrlEncoded("sysparm_fields".into(), "sys_id,name,parent".into()),
+            ]))
+            .with_body(format!(
+                r#"{{"result":[{{"sys_id":"{}","name":"Printing","parent":{{"value":"{}"}}}},{{"sys_id":"{}","name":"Mail","parent":{{"value":"{}"}}}}]}}"#,
+                id(5),
+                id(4),
+                id(7),
+                id(8)
+            ))
+            .expect(3)
             .create_async()
             .await;
         let group = format!(r#"{{"sys_id":"{}","name":"Desk"}}"#, id(6));
@@ -2282,6 +2474,8 @@ mod tests {
                 "u_affected_user": id(1),
                 "contact_type": "phone",
                 "u_competence_center": id(2),
+                "business_service": id(4),
+                "service_offering": id(5),
                 "assignment_group": id(6),
             })))
             .with_body(format!(
@@ -2289,7 +2483,7 @@ mod tests {
                 id(9),
                 id(6)
             ))
-            .expect(1)
+            .expect(2)
             .create_async()
             .await;
         let client = client(&server);
@@ -2343,14 +2537,17 @@ mod tests {
         }
         assert!(!preview.contains("Service:"));
         assert!(
+            ui.shown.iter().any(|s| s.contains(
+                r#"pick Service › Service offering: ["(none)", "Workplace › Printing"]"#
+            )),
+            "{:?}",
             ui.shown
-                .iter()
-                .any(|s| s.contains(r#"pick Service: ["(none)", "Workplace"]"#))
         );
 
+        // Service and offering picked at once.
         let mut ui = Scripted {
             inputs: [Some("Printer jam".to_owned())].into(),
-            picks: [Some(0), Some(1)].into(),
+            picks: [Some(1), Some(1)].into(),
             confirms: [true].into(),
             ..Scripted::default()
         };
@@ -2362,6 +2559,27 @@ mod tests {
         assert!(
             ui.shown
                 .contains(&"Created UniBe case UniBe0000042.".to_owned())
+        );
+
+        // An offering argument alone also chooses its service.
+        let mut with_offering = input();
+        with_offering
+            .values
+            .insert(CreateField::Offering, "printing".to_owned());
+        let mut ui = Scripted {
+            inputs: [Some("Printer jam".to_owned())].into(),
+            picks: [Some(1)].into(),
+            confirms: [true].into(),
+            ..Scripted::default()
+        };
+        create(&client, TicketKind::UniBeCase, with_offering, &mut ui)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            !ui.shown.iter().any(|s| s.contains("pick Service")),
+            "{:?}",
+            ui.shown
         );
         post.assert_async().await;
     }

@@ -20,8 +20,8 @@ use crate::assignment::{
     parse_update_response, split_user_qualifier,
 };
 use crate::categorization::{
-    CategorizationForm, CategorizationUpdate, UpdatedCategorization, parse_categorization_form,
-    parse_categorization_response,
+    CategorizationForm, CategorizationUpdate, OfferingRow, UpdatedCategorization,
+    parse_categorization_form, parse_categorization_response, parse_offering_rows,
 };
 use crate::change::{NextStates, Transition, parse_next_states};
 use crate::creation::{
@@ -875,6 +875,21 @@ impl ServiceNowClient {
             format!("parent={service_sys_id}^{OPERATIONAL}"),
         )
         .await
+    }
+
+    /// Lists all operational offerings with the sys_id of their parent service.
+    pub async fn all_service_offerings(&self) -> anyhow::Result<Vec<OfferingRow>> {
+        let body = self
+            .get(
+                OFFERING_PATH,
+                &[
+                    ("sysparm_query", OPERATIONAL.to_owned()),
+                    ("sysparm_fields", "sys_id,name,parent".to_owned()),
+                    ("sysparm_limit", CHOICE_LIMIT.to_owned()),
+                ],
+            )
+            .await?;
+        parse_offering_rows(&body)
     }
 
     async fn choices(&self, path: &str, query: String) -> anyhow::Result<Vec<Choice>> {
