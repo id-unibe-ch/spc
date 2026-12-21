@@ -20,6 +20,7 @@ mod journal;
 mod list_filter;
 mod notifier;
 mod query;
+mod reminder;
 mod resolution;
 mod saved_lists;
 mod seen;

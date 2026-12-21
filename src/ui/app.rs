@@ -251,6 +251,7 @@ pub enum Modal {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Action {
     WorkNote,
+    RemindMe,
     Reply,
     Resolve,
     Categorize,
@@ -1093,6 +1094,7 @@ impl App {
         }
         let label = match action {
             Action::WorkNote => "work note",
+            Action::RemindMe => "remind me",
             Action::Reply => "reply",
             Action::Resolve => "resolve",
             Action::Categorize => "categorize",
@@ -1127,6 +1129,7 @@ impl App {
                     )
                     .await
                 }
+                Action::RemindMe => actions::remind_me(client, kind, &number, None, &mut ui).await,
                 Action::Reply => {
                     actions::add_journal(client, kind, &number, JournalKind::Comment, None, &mut ui)
                         .await
@@ -1717,6 +1720,7 @@ impl App {
             KeyCode::Char('i') => self.open_viewer(),
             KeyCode::Char('o') => self.choose_image_to_open(),
             KeyCode::Char('w') => self.start_action(Action::WorkNote),
+            KeyCode::Char('M') => self.start_action(Action::RemindMe),
             KeyCode::Char('R') => self.start_action(Action::Reply),
             KeyCode::Char('x') => self.start_action(Action::Resolve),
             KeyCode::Char('c') => self.start_action(Action::Categorize),
@@ -2478,7 +2482,7 @@ mod tests {
         ));
         app.lists[app.kind].table.select(Some(0));
         for code in [
-            'w', 'R', 'x', 'c', 'g', 'a', 'A', 'T', 'I', 'C', 't', 'S', 'p', 'd',
+            'w', 'M', 'R', 'x', 'c', 'g', 'a', 'A', 'T', 'I', 'C', 't', 'S', 'p', 'd',
         ] {
             app.handle(key(KeyCode::Char(code)));
             assert_eq!(
@@ -2497,6 +2501,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reminder_key_asks_for_time_and_can_be_cancelled() {
+        let mut server = Server::new_async().await;
+        let _ticket = server
+            .mock("GET", "/api/now/v2/table/incident")
+            .match_query(mockito::Matcher::Any)
+            .with_body(
+                r#"{"result":[{"sys_id":"abc123","number":"INC001","short_description":"Broken"}]}"#,
+            )
+            .create_async()
+            .await;
+        let patch = server
+            .mock("PATCH", mockito::Matcher::Any)
+            .expect(0)
+            .create_async()
+            .await;
+        let (mut app, mut rx) = app(&server);
+        app.kind = kind_index(TicketKind::Incident);
+        app.lists[app.kind].rows.push(ListedTicket::from_summary(
+            TicketKind::Incident,
+            TicketSummary {
+                number: "INC001".into(),
+                ..TicketSummary::default()
+            },
+        ));
+        app.lists[app.kind].table.select(Some(0));
+        app.handle(key(KeyCode::Char('M')));
+        pump(&mut app, &mut rx, |app| {
+            matches!(app.modal, Some(Modal::Input { .. }))
+        })
+        .await;
+        app.handle(key(KeyCode::Esc));
+        pump(&mut app, &mut rx, |app| app.action.is_none()).await;
+        assert_eq!(app.status, Some(Note::Info("Cancelled.".into())));
+        patch.assert_async().await;
+    }
+
+    #[tokio::test]
     async fn outage_rows_refuse_every_action_and_creation() {
         let server = Server::new_async().await;
         let (mut app, _rx) = app(&server);
@@ -2510,7 +2551,7 @@ mod tests {
         ));
         app.lists[app.kind].table.select(Some(0));
         for code in [
-            'w', 'R', 'x', 'c', 'g', 'a', 'A', 'T', 'I', 'C', 't', 'S', 'p', 'd',
+            'w', 'M', 'R', 'x', 'c', 'g', 'a', 'A', 'T', 'I', 'C', 't', 'S', 'p', 'd',
         ] {
             app.handle(key(KeyCode::Char(code)));
             assert_eq!(

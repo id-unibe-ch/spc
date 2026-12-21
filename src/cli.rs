@@ -433,6 +433,40 @@ mod tests {
     }
 
     #[test]
+    fn reminder_is_available_only_for_writable_ticket_commands() {
+        for (command, number) in [
+            ("incident", "INC001"),
+            ("case", "UniBe001"),
+            ("task", "TASK001"),
+            ("change", "CHG001"),
+            ("change-task", "CTASK001"),
+        ] {
+            assert!(
+                Cli::try_parse_from(["spc", command, "remind-me", number]).is_ok(),
+                "{command}"
+            );
+            assert!(
+                Cli::try_parse_from([
+                    "spc",
+                    command,
+                    "remind-me",
+                    number,
+                    "--at",
+                    "2099-01-15 10:30"
+                ])
+                .is_ok(),
+                "{command}"
+            );
+        }
+        for command in ["problem", "outage"] {
+            assert!(
+                Cli::try_parse_from(["spc", command, "remind-me", "NUMBER"]).is_err(),
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
     fn case_command_offers_the_incident_actions() {
         for args in [
             &["spc", "case", "list", "--limit", "5"][..],

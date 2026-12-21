@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::future::Future;
+use std::path::Path;
 use std::path::PathBuf;
 
 use anyhow::{Context, bail};
@@ -33,6 +34,7 @@ use crate::description::description_markdown;
 use crate::editor::CommentStyle;
 use crate::images::{self, ImageRef, collect_images, temp_file_name, write_temp_image};
 use crate::journal::{JournalEntry, JournalKind, quote};
+use crate::reminder::Reminder;
 use crate::resolution::{FieldChoice, Resolution, display};
 use crate::ticket::{Reference, Related, Ticket, TicketKind, TicketSummary, normalize_number};
 
@@ -641,6 +643,88 @@ pub async fn add_journal(
         JournalKind::Comment => "Sent comment on",
     };
     ui.info(format!("{action} {}.", ticket.number));
+    Ok(())
+}
+
+pub async fn remind_me(
+    client: &ServiceNowClient,
+    kind: TicketKind,
+    number: &str,
+    at: Option<&str>,
+    ui: &mut impl Interaction,
+) -> anyhow::Result<()> {
+    remind_me_with_open(client, kind, number, at, ui, |path| {
+        open::that_detached(path).context("failed to launch the calendar handler")
+    })
+    .await
+}
+
+async fn remind_me_with_open(
+    client: &ServiceNowClient,
+    kind: TicketKind,
+    number: &str,
+    at: Option<&str>,
+    ui: &mut impl Interaction,
+    open_file: impl Fn(&Path) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    client.ensure_supported()?;
+    kind.ensure_writable()?;
+    let number = normalize_number(kind, number)?;
+    let ticket = client.ticket(kind, number).await?;
+    let reminder = if let Some(at) = at {
+        Reminder::new(kind, &ticket.number, &ticket.short_description, at)?
+    } else {
+        loop {
+            let Some(input) = ui
+                .input("Remind me at (YYYY-MM-DD HH:MM, local time)", "")
+                .await?
+            else {
+                ui.info("Cancelled.".to_owned());
+                return Ok(());
+            };
+            match Reminder::new(kind, &ticket.number, &ticket.short_description, &input) {
+                Ok(reminder) => break reminder,
+                Err(error) => ui.warn(format!("{error:#}")),
+            }
+        }
+    };
+    let preview = format!(
+        "{}:\n  Calendar event: {}\n  Start: {} (local time)\n  Duration: 30 minutes; alert at start\n  Work note (internal):\n{}",
+        ticket_title(&ticket),
+        reminder.title(),
+        reminder.local_time,
+        quote(&reminder.work_note)
+    );
+    if !ui
+        .confirm(preview, "Write this work note and open the calendar event?")
+        .await?
+    {
+        ui.info("Cancelled.".to_owned());
+        return Ok(());
+    }
+
+    let path = reminder.write_ics()?;
+    let entry = JournalEntry::new(JournalKind::WorkNote, &reminder.work_note)?;
+    client
+        .add_journal(kind, &ticket.sys_id, &entry)
+        .await
+        .with_context(|| {
+            format!(
+                "work note was not added; calendar file remains at {}",
+                path.display()
+            )
+        })?;
+    ui.info(format!(
+        "Added work note to {}. Calendar file: {}",
+        ticket.number,
+        path.display()
+    ));
+    open_file(&path).with_context(|| {
+        format!(
+            "work note was added, but the calendar event could not be opened; open {} manually",
+            path.display()
+        )
+    })?;
     Ok(())
 }
 
@@ -2389,6 +2473,130 @@ mod tests {
         .unwrap();
 
         assert_eq!(ui.shown.last().unwrap(), "Cancelled.");
+        patch.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn reminder_writes_work_note_and_retained_calendar_file() {
+        let mut server = Server::new_async().await;
+        let lookup = mock_ticket(&mut server).await;
+        let patch = server
+            .mock("PATCH", "/api/now/v2/table/incident/abc123")
+            .match_query(Matcher::Any)
+            .match_body(Matcher::Json(serde_json::json!({
+                "work_notes": "Personal calendar reminder requested for 2099-01-15 10:30 (local time) for incident INC001."
+            })))
+            .with_body(r#"{"result":{"number":"INC001"}}"#)
+            .create_async()
+            .await;
+        let mut ui = Scripted {
+            confirms: VecDeque::from([true]),
+            ..Scripted::default()
+        };
+        let opened = std::cell::RefCell::new(None);
+        remind_me_with_open(
+            &client(&server),
+            TicketKind::Incident,
+            "INC001",
+            Some("2099-01-15 10:30"),
+            &mut ui,
+            |path| {
+                *opened.borrow_mut() = Some(path.to_path_buf());
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+        let path = opened.into_inner().unwrap();
+        let event = std::fs::read_to_string(&path).unwrap();
+        assert!(event.starts_with("BEGIN:VCALENDAR\r\n"));
+        assert!(event.contains("SUMMARY:INC001 — Broken\r\n"));
+        assert!(event.contains("DESCRIPTION:incident INC001\r\n"));
+        assert!(event.contains("TRIGGER:PT0S\r\n"));
+        assert!(ui.shown[0].contains("Work note (internal):"));
+        assert!(ui.shown[0].contains("Duration: 30 minutes; alert at start"));
+        assert!(ui.shown[1].contains(&path.display().to_string()));
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_dir(path.parent().unwrap()).unwrap();
+        lookup.assert_async().await;
+        patch.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn reminder_cancellation_and_invalid_time_do_not_write() {
+        let mut server = Server::new_async().await;
+        let _lookup = mock_ticket(&mut server).await;
+        let patch = server
+            .mock("PATCH", Matcher::Any)
+            .expect(0)
+            .create_async()
+            .await;
+        let mut ui = Scripted {
+            inputs: VecDeque::from([
+                Some("2000-01-01 10:00".into()),
+                Some("2099-01-15 10:30".into()),
+            ]),
+            confirms: VecDeque::from([false]),
+            ..Scripted::default()
+        };
+        remind_me_with_open(
+            &client(&server),
+            TicketKind::Incident,
+            "INC001",
+            None,
+            &mut ui,
+            |_| panic!("cancelled reminder must not open"),
+        )
+        .await
+        .unwrap();
+        assert!(
+            ui.shown
+                .iter()
+                .any(|text| text.contains("must be in the future"))
+        );
+        assert_eq!(ui.shown.last().unwrap(), "Cancelled.");
+        patch.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn reminder_reports_open_failure_after_note_is_written() {
+        let mut server = Server::new_async().await;
+        let _lookup = mock_ticket(&mut server).await;
+        let patch = server
+            .mock("PATCH", "/api/now/v2/table/incident/abc123")
+            .match_query(Matcher::Any)
+            .with_body(r#"{"result":{"number":"INC001"}}"#)
+            .create_async()
+            .await;
+        let mut ui = Scripted {
+            confirms: VecDeque::from([true]),
+            ..Scripted::default()
+        };
+        let error = remind_me_with_open(
+            &client(&server),
+            TicketKind::Incident,
+            "INC001",
+            Some("2099-01-15 10:30"),
+            &mut ui,
+            |_| bail!("no calendar handler"),
+        )
+        .await
+        .unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("work note was added"), "{message}");
+        assert!(message.contains("open /"), "{message}");
+        assert!(message.contains("no calendar handler"), "{message}");
+        let path = PathBuf::from(
+            ui.shown
+                .last()
+                .unwrap()
+                .split("Calendar file: ")
+                .nth(1)
+                .unwrap(),
+        );
+        assert!(path.exists());
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_dir(path.parent().unwrap()).unwrap();
         patch.assert_async().await;
     }
 
