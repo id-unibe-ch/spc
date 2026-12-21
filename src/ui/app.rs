@@ -393,7 +393,7 @@ impl App {
         let _ = tx.send(message);
     }
 
-    fn warn(&mut self, text: impl Into<String>) {
+    pub(super) fn warn(&mut self, text: impl Into<String>) {
         self.status = Some(Note::Warning(text.into()));
     }
 
@@ -2113,7 +2113,7 @@ mod tests {
 
     fn page(server: &mut Server, query: &str, offset: &str, body: String) -> mockito::Mock {
         server
-            .mock("GET", "/api/now/table/incident")
+            .mock("GET", "/api/now/v2/table/incident")
             .match_query(Matcher::AllOf(vec![
                 Matcher::UrlEncoded("sysparm_query".into(), query.into()),
                 Matcher::UrlEncoded("sysparm_offset".into(), offset.into()),
@@ -2127,13 +2127,13 @@ mod tests {
         const SYS_ID: &str = "0123456789abcdef0123456789abcdef";
         let mut server = Server::new_async().await;
         let _list = server
-            .mock("GET", "/api/now/table/incident")
+            .mock("GET", "/api/now/v2/table/incident")
             .match_query(Matcher::UrlEncoded("sysparm_offset".into(), "0".into()))
             .with_body(rows(0, 1))
             .create_async()
             .await;
         let _ticket = server
-            .mock("GET", "/api/now/table/incident")
+            .mock("GET", "/api/now/v2/table/incident")
             .match_query(Matcher::UrlEncoded(
                 "sysparm_query".into(),
                 "number=INC0000000".into(),
@@ -2146,7 +2146,7 @@ mod tests {
         let patch = server
             .mock(
                 "PATCH",
-                format!("/api/now/table/incident/{SYS_ID}").as_str(),
+                format!("/api/now/v2/table/incident/{SYS_ID}").as_str(),
             )
             .match_query(Matcher::Any)
             .match_body(Matcher::Json(
@@ -2247,7 +2247,7 @@ mod tests {
     async fn mixed_source_skips_unsupported_and_keeps_stale_pages_out() {
         let mut server = Server::new_async().await;
         let task = server
-            .mock("GET", "/api/now/table/task")
+            .mock("GET", "/api/now/v2/table/task")
             .match_query(Matcher::UrlEncoded(
                 "sysparm_query".into(),
                 "active=true^sys_class_nameINincident,sn_customerservice_unibe_case,incident_task,change_request,change_task,problem^ORDERBYDESCnumber".into(),
@@ -2315,7 +2315,7 @@ mod tests {
     async fn mixed_row_action_uses_its_own_table() {
         let mut server = Server::new_async().await;
         let case = server
-            .mock("GET", "/api/now/table/sn_customerservice_unibe_case")
+            .mock("GET", "/api/now/v2/table/sn_customerservice_unibe_case")
             .match_query(Matcher::UrlEncoded("sysparm_query".into(), "number=UniBe0001".into()))
             .with_body(r#"{"result":[{"sys_id":"0123456789abcdef0123456789abcdef","number":"UniBe0001"}]}"#)
             .create_async()
@@ -2571,13 +2571,13 @@ mod tests {
         use crate::creation::tests::{CASE_FORM, INCIDENT_FORM, id};
         let mut server = Server::new_async().await;
         let _incidents = server
-            .mock("GET", "/api/now/table/incident")
+            .mock("GET", "/api/now/v2/table/incident")
             .match_query(Matcher::Any)
             .with_body(rows(0, 1))
             .create_async()
             .await;
         let _cases = server
-            .mock("GET", "/api/now/table/sn_customerservice_unibe_case")
+            .mock("GET", "/api/now/v2/table/sn_customerservice_unibe_case")
             .match_query(Matcher::Any)
             .with_body(r#"{"result":[{"number":"UniBe0000041"},{"number":"UniBe0000042"}]}"#)
             .create_async()
@@ -2594,7 +2594,7 @@ mod tests {
                 .await;
         }
         let _groups = server
-            .mock("GET", "/api/now/table/sys_user_group")
+            .mock("GET", "/api/now/v2/table/sys_user_group")
             .match_query(Matcher::Any)
             .with_body(format!(
                 r#"{{"result":[{{"sys_id":"{}","name":"Desk"}}]}}"#,
@@ -2603,7 +2603,7 @@ mod tests {
             .create_async()
             .await;
         let post = server
-            .mock("POST", "/api/now/table/sn_customerservice_unibe_case")
+            .mock("POST", "/api/now/v2/table/sn_customerservice_unibe_case")
             .match_query(Matcher::Any)
             .match_body(Matcher::Json(serde_json::json!({
                 "short_description": "Jam",

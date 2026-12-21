@@ -14,6 +14,7 @@ mod credentials;
 mod description;
 mod editor;
 mod images;
+mod instance;
 mod journal;
 mod list_filter;
 mod notifier;
@@ -32,5 +33,6 @@ use crate::cli::Cli;
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
+    instance::set_ignore_version(cli.ignore_version);
     cli.command.run().await
 }

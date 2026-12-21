@@ -16,6 +16,9 @@ use crate::ticket::TicketKind;
 #[derive(Debug, Parser)]
 #[command(version, about = "Service portal CLI")]
 pub struct Cli {
+    /// Allow changes on portal builds spc was not tested against
+    #[arg(long, global = true)]
+    pub ignore_version: bool,
     #[command(subcommand)]
     pub command: Command,
 }
@@ -87,6 +90,32 @@ mod tests {
         assert!(matches!(cli.command, Command::Status(cmd) if cmd.watch == Some(10)));
         for value in ["0", "-1", "abc"] {
             assert!(Cli::try_parse_from(["spc", "status", "--watch", value]).is_err());
+        }
+    }
+
+    #[test]
+    fn ignore_version_is_global() {
+        assert!(
+            !Cli::try_parse_from(["spc", "status"])
+                .unwrap()
+                .ignore_version
+        );
+        for args in [
+            &["spc", "--ignore-version", "status"][..],
+            &[
+                "spc",
+                "incident",
+                "work-note",
+                "INC001",
+                "-m",
+                "x",
+                "--ignore-version",
+            ],
+        ] {
+            assert!(
+                Cli::try_parse_from(args).unwrap().ignore_version,
+                "{args:?}"
+            );
         }
     }
 

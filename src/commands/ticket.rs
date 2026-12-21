@@ -282,8 +282,8 @@ impl TicketAction {
     }
 }
 
-fn client() -> anyhow::Result<ServiceNowClient> {
-    ServiceNowClient::new(&KeyringCredentialStore::load()?)
+async fn client() -> anyhow::Result<ServiceNowClient> {
+    super::connect(&KeyringCredentialStore::load()?).await
 }
 
 fn print_warning(text: String) {
@@ -510,7 +510,7 @@ impl ListArgs {
         let options = self.options();
         // Reject malformed filters before requiring a saved login.
         options.parse()?;
-        let client = client()?;
+        let client = client().await?;
         let query = options.query(&client, kind).await?;
         let tickets = client.list(kind, &query, request).await?;
         let seen = Seen::load_or_warn(&mut print_warning);
@@ -554,7 +554,7 @@ pub struct ShowArgs {
 impl ShowArgs {
     pub async fn run(self, kind: TicketKind) -> anyhow::Result<()> {
         let number = normalize_number(kind, &self.number)?;
-        let client = client()?;
+        let client = client().await?;
         let ticket = client.ticket(kind, number).await?;
         let tracking = ticket.tracking();
         let mut seen = Seen::load_or_warn(&mut print_warning);
@@ -704,7 +704,7 @@ pub struct ImagesArgs {
 impl ImagesArgs {
     pub async fn run(self, kind: TicketKind) -> anyhow::Result<()> {
         let number = normalize_number(kind, &self.number)?;
-        let client = client()?;
+        let client = client().await?;
         let ticket = client.ticket(kind, number).await?;
         let images = load_images(&client, kind, &ticket, &mut print_warning).await;
         if images.is_empty() {
@@ -764,7 +764,7 @@ impl AssignmentGroupArgs {
     pub async fn run(self, kind: TicketKind) -> anyhow::Result<()> {
         require_terminal(interactive_terminal(), "choose an assignment group")?;
         actions::assignment_group(
-            &client()?,
+            &client().await?,
             kind,
             &self.number,
             self.work_note,
@@ -786,7 +786,7 @@ pub struct AssignedToArgs {
 impl AssignedToArgs {
     pub async fn run(self, kind: TicketKind) -> anyhow::Result<()> {
         require_terminal(interactive_terminal(), "choose and confirm an assignee")?;
-        actions::assigned_to(&client()?, kind, &self.number, self.me, &mut Terminal).await
+        actions::assigned_to(&client().await?, kind, &self.number, self.me, &mut Terminal).await
     }
 }
 
@@ -806,7 +806,7 @@ impl CategorizeArgs {
             "choose a service and service offering",
         )?;
         actions::categorize(
-            &client()?,
+            &client().await?,
             kind,
             &self.number,
             self.work_note,
@@ -853,7 +853,15 @@ async fn add_journal(
     message: Option<String>,
 ) -> anyhow::Result<()> {
     require_terminal(interactive_terminal(), "confirm the change")?;
-    actions::add_journal(&client()?, kind, number, journal, message, &mut Terminal).await
+    actions::add_journal(
+        &client().await?,
+        kind,
+        number,
+        journal,
+        message,
+        &mut Terminal,
+    )
+    .await
 }
 
 #[derive(Debug, Args)]
@@ -872,7 +880,7 @@ impl ResolveArgs {
     pub async fn run(self, kind: TicketKind) -> anyhow::Result<()> {
         require_terminal(interactive_terminal(), "confirm the resolution")?;
         actions::resolve(
-            &client()?,
+            &client().await?,
             kind,
             &self.number,
             self.code.as_deref(),
@@ -938,7 +946,7 @@ impl CreateArgs {
             interactive_terminal(),
             &format!("create the {}", kind.noun()),
         )?;
-        actions::create(&client()?, kind, self.input(), &mut Terminal).await?;
+        actions::create(&client().await?, kind, self.input(), &mut Terminal).await?;
         Ok(())
     }
 }
@@ -1003,7 +1011,7 @@ impl CreateChangeArgs {
     pub async fn run(self) -> anyhow::Result<()> {
         require_terminal(interactive_terminal(), "create the change")?;
         let input = self.create.input();
-        actions::create(&client()?, TicketKind::Change, input, &mut Terminal).await?;
+        actions::create(&client().await?, TicketKind::Change, input, &mut Terminal).await?;
         Ok(())
     }
 }
@@ -1020,7 +1028,7 @@ impl CreateChangeFromArgs {
     pub async fn run(self, kind: TicketKind) -> anyhow::Result<()> {
         require_terminal(interactive_terminal(), "create the change")?;
         actions::create_change_from(
-            &client()?,
+            &client().await?,
             kind,
             &self.number,
             self.create.input(),
@@ -1049,7 +1057,7 @@ impl TransitionArgs {
     pub async fn run(self) -> anyhow::Result<()> {
         require_terminal(interactive_terminal(), "confirm the transition")?;
         actions::transition_change(
-            &client()?,
+            &client().await?,
             &self.number,
             self.state.as_deref(),
             self.close_code.as_deref(),
@@ -1073,7 +1081,7 @@ impl WorkTimeArgs {
     pub async fn run(self, which: WorkTime) -> anyhow::Result<()> {
         require_terminal(interactive_terminal(), "confirm the time")?;
         actions::work_time(
-            &client()?,
+            &client().await?,
             &self.number,
             which,
             self.at.as_deref(),
@@ -1099,7 +1107,7 @@ impl PlanArgs {
     pub async fn run(self) -> anyhow::Result<()> {
         require_terminal(interactive_terminal(), "confirm the plan")?;
         actions::edit_plan(
-            &client()?,
+            &client().await?,
             &self.number,
             self.field,
             self.message,
@@ -1125,7 +1133,7 @@ impl ScheduleArgs {
     pub async fn run(self) -> anyhow::Result<()> {
         require_terminal(interactive_terminal(), "confirm the schedule")?;
         actions::schedule(
-            &client()?,
+            &client().await?,
             &self.number,
             self.start.as_deref(),
             self.end.as_deref(),
@@ -1204,7 +1212,7 @@ impl TaskFieldArgs {
             values: values.into_iter().collect(),
             ..actions::CreateInput::default()
         };
-        actions::create_task(&client()?, parent, number, input, &mut Terminal).await?;
+        actions::create_task(&client().await?, parent, number, input, &mut Terminal).await?;
         Ok(())
     }
 }
@@ -1221,7 +1229,7 @@ impl CreateIncidentArgs {
     pub async fn run(self) -> anyhow::Result<()> {
         require_terminal(interactive_terminal(), "create the incident")?;
         actions::create_incident_from_case(
-            &client()?,
+            &client().await?,
             &self.number,
             self.create.input(),
             &mut Terminal,

@@ -96,7 +96,15 @@ impl StatusCommand {
         check_watch(self.watch, stdout().is_terminal())?;
         let profile = KeyringCredentialStore::load()
             .context("cannot show assignments without a saved login; run `spc login` first")?;
-        let client = ServiceNowClient::new(&profile)?;
+        let client = super::connect(&profile).await?;
+        let portal = match client.compatibility() {
+            Some(compatibility) => format!(
+                "{}, {}",
+                profile.service_endpoint(),
+                super::build_label(compatibility)
+            ),
+            None => profile.service_endpoint().to_owned(),
+        };
         loop {
             let mut assignments = load_assignments(&client).await?;
             // Reloaded on every refresh to pick up tickets opened elsewhere meanwhile.
@@ -124,7 +132,7 @@ impl StatusCommand {
             };
             let display = format_status(
                 &assignments,
-                profile.service_endpoint(),
+                &portal,
                 width,
                 height,
                 refreshed_at.as_deref(),
@@ -579,7 +587,7 @@ mod tests {
             .create_async()
             .await;
         let memberships = server
-            .mock("GET", "/api/now/table/sys_user_grmember")
+            .mock("GET", "/api/now/v2/table/sys_user_grmember")
             .match_query(Matcher::Any)
             .with_body(r#"{"result":[]}"#)
             .create_async()
@@ -594,7 +602,7 @@ mod tests {
         ] {
             lists.push(
                 server
-                    .mock("GET", format!("/api/now/table/{table}").as_str())
+                    .mock("GET", format!("/api/now/v2/table/{table}").as_str())
                     .match_query(Matcher::AllOf(vec![
                         Matcher::UrlEncoded(
                             "sysparm_query".into(),
@@ -611,7 +619,7 @@ mod tests {
         for table in ["incident", "sn_customerservice_unibe_case"] {
             lists.push(
                 server
-                    .mock("GET", format!("/api/now/table/{table}").as_str())
+                    .mock("GET", format!("/api/now/v2/table/{table}").as_str())
                     .match_query(Matcher::UrlEncoded(
                         "sysparm_query".into(),
                         "active=true^u_customer_reply_pending=true^assigned_to=abc123\
@@ -650,7 +658,7 @@ mod tests {
             .create_async()
             .await;
         let membership = server
-            .mock("GET", "/api/now/table/sys_user_grmember")
+            .mock("GET", "/api/now/v2/table/sys_user_grmember")
             .match_query(Matcher::UrlEncoded(
                 "sysparm_query".into(),
                 "user=user1^group.active=true^ORDERBYsys_id".into(),
@@ -678,7 +686,7 @@ mod tests {
             ] {
                 requests.push(
                     server
-                        .mock("GET", format!("/api/now/table/{table}").as_str())
+                        .mock("GET", format!("/api/now/v2/table/{table}").as_str())
                         .match_query(Matcher::UrlEncoded("sysparm_query".into(), query.into()))
                         .with_body(format!(r#"{{"result":[{{"number":"{number}"}}]}}"#))
                         .create_async()
@@ -689,7 +697,7 @@ mod tests {
         for table in ["incident", "sn_customerservice_unibe_case"] {
             requests.push(
                 server
-                    .mock("GET", format!("/api/now/table/{table}").as_str())
+                    .mock("GET", format!("/api/now/v2/table/{table}").as_str())
                     .match_query(Matcher::UrlEncoded(
                         "sysparm_query".into(),
                         "active=true^u_customer_reply_pending=true^assigned_to=user1\

@@ -47,7 +47,7 @@ pub async fn run() -> anyhow::Result<()> {
     };
     let profile =
         KeyringCredentialStore::load().context("no saved session; run `spc login` first")?;
-    let client = Arc::new(ServiceNowClient::new(&profile)?);
+    let client = Arc::new(crate::commands::connect(&profile).await?);
     let user = client
         .current_user()
         .await
@@ -75,8 +75,14 @@ async fn run_app(
     let graphics = image_picker();
     let (tx, mut rx) = mpsc::unbounded_channel();
     let input = spawn_input(tx.clone());
+    let build_warning = client
+        .compatibility()
+        .and_then(|compatibility| compatibility.message(crate::instance::ignore_version()));
     let mut app = App::new(client, tx, user, graphics);
     app.start();
+    if let Some(warning) = build_warning {
+        app.warn(warning);
+    }
 
     loop {
         terminal.draw(|frame| render::draw(frame, &mut app, theme))?;

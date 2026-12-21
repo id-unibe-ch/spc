@@ -66,7 +66,7 @@ impl DaemonCommand {
         }
         let profile = KeyringCredentialStore::load()
             .context("cannot watch tickets without a saved login; run `spc login` first")?;
-        let client = ServiceNowClient::new(&profile)?;
+        let client = super::connect(&profile).await?;
         let user = client
             .current_user()
             .await
