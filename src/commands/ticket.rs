@@ -45,6 +45,8 @@ pub enum TicketAction {
     Categorize(CategorizeArgs),
     /// Add an internal work note (opens $VISUAL/$EDITOR)
     WorkNote(WorkNoteArgs),
+    /// Add a reminder work note and open a calendar event
+    RemindMe(RemindMeArgs),
     /// Add an additional comment that is sent to the customer (opens $VISUAL/$EDITOR)
     Reply(ReplyArgs),
     /// Resolve a ticket with a resolution code and notes
@@ -135,6 +137,8 @@ pub enum ChangeAction {
     Transition(TransitionArgs),
     /// Add an internal work note (opens $VISUAL/$EDITOR)
     WorkNote(WorkNoteArgs),
+    /// Add a reminder work note and open a calendar event
+    RemindMe(RemindMeArgs),
     /// Change the assignment group of a change
     AssignmentGroup(AssignmentGroupArgs),
     /// Change the person a change is assigned to
@@ -158,6 +162,7 @@ impl ChangeCommand {
             ChangeAction::List(args) => TicketAction::List(args),
             ChangeAction::Show(args) => TicketAction::Show(args),
             ChangeAction::WorkNote(args) => TicketAction::WorkNote(args),
+            ChangeAction::RemindMe(args) => TicketAction::RemindMe(args),
             ChangeAction::AssignmentGroup(args) => TicketAction::AssignmentGroup(args),
             ChangeAction::AssignedTo(args) => TicketAction::AssignedTo(args),
             ChangeAction::Create(args) => return args.run().await,
@@ -247,6 +252,8 @@ pub enum TaskAction {
     AssignedTo(AssignedToArgs),
     /// Add an internal work note (opens $VISUAL/$EDITOR)
     WorkNote(WorkNoteArgs),
+    /// Add a reminder work note and open a calendar event
+    RemindMe(RemindMeArgs),
     /// Close a task with a closing state or close code and notes
     Resolve(ResolveArgs),
 }
@@ -259,6 +266,7 @@ impl TaskCommand {
             TaskAction::AssignmentGroup(args) => TicketAction::AssignmentGroup(args),
             TaskAction::AssignedTo(args) => TicketAction::AssignedTo(args),
             TaskAction::WorkNote(args) => TicketAction::WorkNote(args),
+            TaskAction::RemindMe(args) => TicketAction::RemindMe(args),
             TaskAction::Resolve(args) => TicketAction::Resolve(args),
         };
         action.run(kind).await
@@ -275,6 +283,7 @@ impl TicketAction {
             TicketAction::AssignedTo(args) => args.run(kind).await,
             TicketAction::Categorize(args) => args.run(kind).await,
             TicketAction::WorkNote(args) => args.run(kind).await,
+            TicketAction::RemindMe(args) => args.run(kind).await,
             TicketAction::Reply(args) => args.run(kind).await,
             TicketAction::Resolve(args) => args.run(kind).await,
             TicketAction::Create(args) => args.run(kind).await,
@@ -828,6 +837,29 @@ pub struct WorkNoteArgs {
 impl WorkNoteArgs {
     pub async fn run(self, kind: TicketKind) -> anyhow::Result<()> {
         add_journal(kind, &self.number, JournalKind::WorkNote, self.message).await
+    }
+}
+
+#[derive(Debug, Args)]
+pub struct RemindMeArgs {
+    /// Ticket number (e.g. INC0012345 or UniBe0003963)
+    pub number: String,
+    /// Future local date/time (YYYY-MM-DD HH:MM; default: asked)
+    #[arg(long, value_name = "TIME")]
+    pub at: Option<String>,
+}
+
+impl RemindMeArgs {
+    pub async fn run(self, kind: TicketKind) -> anyhow::Result<()> {
+        require_terminal(interactive_terminal(), "confirm the reminder")?;
+        actions::remind_me(
+            &client().await?,
+            kind,
+            &self.number,
+            self.at.as_deref(),
+            &mut Terminal,
+        )
+        .await
     }
 }
 

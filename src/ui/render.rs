@@ -40,6 +40,7 @@ const KEY_HELP: &[(&str, &str)] = &[
     ("u", "next ticket needing attention"),
     ("  ● + •", "  customer replied / new / updated by others"),
     ("w", "add a work note"),
+    ("M", "remind me (work note and calendar event)"),
     ("R", "reply to the customer"),
     ("x", "resolve"),
     ("c", "categorize (service, offering, group)"),
