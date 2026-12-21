@@ -29,6 +29,7 @@ use crate::creation::{
 };
 use crate::credentials::LoginProfile;
 use crate::images::{Attachment, is_valid_sys_id};
+use crate::instance::{self, Compatibility, parse_build_date};
 use crate::journal::JournalEntry;
 use crate::query::ListQuery;
 use crate::resolution::{
@@ -45,24 +46,29 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 const CURRENT_USER_PATH: &str = "/api/now/ui/user/current_user";
 const TOKEN_HEADER: &str = "X-UserToken";
 const COOKIE_NAME: &str = "glide_user_activity";
-const TABLE_PATH: &str = "/api/now/table";
+// REST APIs are pinned to explicit versions so a portal upgrade cannot silently switch spc to
+// a newer contract; the UI/portal APIs (`/api/now/ui`, `/api/now/sp`) have no versioned paths.
+const TABLE_PATH: &str = "/api/now/v2/table";
+const TASK_PATH: &str = "/api/now/v2/table/task";
 const AMB_PATH: &str = "/amb";
 const AMB_SESSION_SETUP_PATH: &str = "/amb_session_setup.do";
 /// Longer than the bus's long-poll timeout (30 s) so `/meta/connect` can wait for events.
 const AMB_TIMEOUT: Duration = Duration::from_secs(90);
 /// Error message when ServiceNow rejects the saved credentials.
 pub const SESSION_REJECTED: &str = "session was rejected";
-const ATTACHMENT_PATH: &str = "/api/now/attachment";
+const ATTACHMENT_PATH: &str = "/api/now/v1/attachment";
 const MAX_DOWNLOAD_BYTES: usize = 25 * 1024 * 1024;
 const TICKET_FIELDS: &str = "sys_id,number,short_description,state,priority,impact,urgency,caller_id,u_affected_user,opened_by,company,assigned_to,assignment_group,u_description_html,description,u_technical_service,service_offering,business_service,contact_type,u_competence_center,incident,comments_and_work_notes,u_customer_reply_pending,sys_updated_on,sys_updated_by";
 const OUTAGE_FIELDS: &str = "sys_id,number,short_description,cmdb_ci,begin,end,duration,type,details,message,sys_updated_on,sys_updated_by";
 /// The Change Management API (`sn_chg_rest`): process states, transitions, and creation.
-const CHANGE_API_PATH: &str = "/api/sn_chg_rest/change";
-const CHANGE_CREATE_PATH: &str = "/api/sn_chg_rest/v1/change";
-const CI_PATH: &str = "/api/now/table/cmdb_ci";
+const CHANGE_API_PATH: &str = "/api/sn_chg_rest/v1/change";
+const CI_PATH: &str = "/api/now/v2/table/cmdb_ci";
 /// Upper bound of configuration items returned by the search.
 const CI_SEARCH_LIMIT: &str = "50";
 const PORTAL_PAGE_PATH: &str = "/api/now/sp/page";
+/// Carries `g_builddate` for anonymous and authenticated users alike.
+const BUILD_PAGE_PATH: &str = "/login.do";
+const MAX_BUILD_PAGE_BYTES: usize = 4 * 1024 * 1024;
 const TICKET_PAGE_ID: &str = "ticket";
 const TICKET_LIST_FIELDS: &str = "number,short_description,state,priority,assignment_group,assigned_to,sys_id,u_customer_reply_pending,sys_updated_on,sys_updated_by";
 const OUTAGE_LIST_FIELDS: &str =
@@ -72,15 +78,15 @@ const NEW_RECORD_ID: &str = "-1";
 /// Upper bound of users returned by the type-ahead search.
 const USER_SEARCH_LIMIT: &str = "50";
 const FORM_PAGE_ID: &str = "form";
-const GROUP_PATH: &str = "/api/now/table/sys_user_group";
-const GROUP_MEMBER_PATH: &str = "/api/now/table/sys_user_grmember";
-const USER_PATH: &str = "/api/now/table/sys_user";
-const USER_ROLE_PATH: &str = "/api/now/table/sys_user_has_role";
-const SERVICE_PATH: &str = "/api/now/table/cmdb_ci_service_business";
-const OFFERING_PATH: &str = "/api/now/table/service_offering";
-const COMPETENCE_CENTER_PATH: &str = "/api/now/table/u_competence_center";
+const GROUP_PATH: &str = "/api/now/v2/table/sys_user_group";
+const GROUP_MEMBER_PATH: &str = "/api/now/v2/table/sys_user_grmember";
+const USER_PATH: &str = "/api/now/v2/table/sys_user";
+const USER_ROLE_PATH: &str = "/api/now/v2/table/sys_user_has_role";
+const SERVICE_PATH: &str = "/api/now/v2/table/cmdb_ci_service_business";
+const OFFERING_PATH: &str = "/api/now/v2/table/service_offering";
+const COMPETENCE_CENTER_PATH: &str = "/api/now/v2/table/u_competence_center";
 /// All services; business services are those classified as such.
-const CI_SERVICE_PATH: &str = "/api/now/table/cmdb_ci_service";
+const CI_SERVICE_PATH: &str = "/api/now/v2/table/cmdb_ci_service";
 const BUSINESS_SERVICES: &str = "service_classification=Business Service";
 /// Operational services and offerings only, like the portal's service filters.
 const OPERATIONAL: &str = "operational_status=1^nameISNOTEMPTY^ORDERBYname";
@@ -88,7 +94,7 @@ const CHOICE_LIMIT: &str = "10000";
 const RELATED_LIMIT: &str = "100";
 /// Keeps `sys_idIN` queries well below common URL length limits.
 const USER_ID_CHUNK: usize = 100;
-const MY_LISTS_PATH: &str = "/api/now/table/sys_ux_my_list";
+const MY_LISTS_PATH: &str = "/api/now/v2/table/sys_ux_my_list";
 const MY_LISTS_PAGE_SIZE: usize = 100;
 const GROUP_MEMBERSHIP_PAGE_SIZE: usize = 100;
 const GROUP_ID_CHUNK: usize = 100;
@@ -130,6 +136,9 @@ pub struct ServiceNowClient {
     bus: Client,
     /// Used for URLs outside the portal so credentials never leave its origin.
     anonymous: Client,
+    /// Result of `check_instance`; writes are refused unless it is supported (or
+    /// `--ignore-version`). Unchecked clients allow writes.
+    instance: Option<Compatibility>,
 }
 
 impl ServiceNowClient {
@@ -173,7 +182,68 @@ impl ServiceNowClient {
             client,
             bus,
             anonymous,
+            instance: None,
         })
+    }
+
+    /// Reads the portal build and remembers whether spc supports it.
+    pub async fn check_instance(&mut self) -> &Compatibility {
+        let compatibility = match self.portal_build().await {
+            Ok(Some(build)) => Compatibility::from_build(build),
+            Ok(None) => Compatibility::Unknown("no build date on the portal login page".to_owned()),
+            Err(error) => Compatibility::Unknown(format!("{error:#}")),
+        };
+        self.instance.insert(compatibility)
+    }
+
+    pub fn compatibility(&self) -> Option<&Compatibility> {
+        self.instance.as_ref()
+    }
+
+    /// Fails when the checked portal build is not supported and not overridden.
+    pub fn ensure_supported(&self) -> anyhow::Result<()> {
+        if instance::ignore_version() {
+            return Ok(());
+        }
+        match self
+            .instance
+            .as_ref()
+            .and_then(|instance| instance.message(false))
+        {
+            Some(message) => bail!(message),
+            None => Ok(()),
+        }
+    }
+
+    /// Anonymous on purpose: the login page resets session cookies, which would make the
+    /// authenticated client's REST requests fail with 401.
+    async fn portal_build(&self) -> anyhow::Result<Option<String>> {
+        let response = self
+            .anonymous
+            .get(self.endpoint(BUILD_PAGE_PATH, &[]))
+            .header(ACCEPT, "text/html")
+            .send()
+            .await
+            .context("request to service portal failed")?;
+        if response.url().origin() != self.base_url.origin() {
+            bail!("the portal login page redirected to another site");
+        }
+        let mut response = check_status(response).await?;
+        let mut page = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .context("failed to read the portal login page")?
+        {
+            page.extend_from_slice(&chunk);
+            if let Some(build) = parse_build_date(&String::from_utf8_lossy(&page)) {
+                return Ok(Some(build));
+            }
+            if page.len() > MAX_BUILD_PAGE_BYTES {
+                break;
+            }
+        }
+        Ok(None)
     }
 
     pub fn base_url(&self) -> &Url {
@@ -485,7 +555,7 @@ impl ServiceNowClient {
         request: ListRequest,
     ) -> anyhow::Result<Vec<ListedTicket>> {
         let (path, kind) = match source_kind {
-            SourceKind::Mixed => ("/api/now/table/task".to_owned(), query.ticket_type),
+            SourceKind::Mixed => (TASK_PATH.to_owned(), query.ticket_type),
             SourceKind::Single(kind) => (table_path(kind), Some(kind)),
             SourceKind::Unsupported => bail!("unsupported saved list table"),
         };
@@ -683,7 +753,7 @@ impl ServiceNowClient {
     pub async fn create(&self, request: &CreateRequest) -> anyhow::Result<CreatedTicket> {
         request.kind.ensure_writable()?;
         let path = if request.kind == TicketKind::Change {
-            CHANGE_CREATE_PATH.to_owned()
+            CHANGE_API_PATH.to_owned()
         } else {
             table_path(request.kind)
         };
@@ -1420,6 +1490,9 @@ impl ServiceNowClient {
         json: Option<serde_json::Value>,
     ) -> anyhow::Result<Response> {
         let is_write = method != Method::GET;
+        if is_write {
+            self.ensure_supported()?;
+        }
         let refused = if method == Method::POST {
             "the new record"
         } else {
@@ -1623,12 +1696,13 @@ mod tests {
 
     use reqwest::Url;
 
-    use super::{CurrentUser, ServiceNowClient, SourceKind};
+    use super::{CURRENT_USER_PATH, CurrentUser, ServiceNowClient, SourceKind};
     use crate::assignment::{AssignmentUpdate, Target};
     use crate::categorization::CategorizationUpdate;
     use crate::creation::parse_create_form;
     use crate::creation::tests::{CHANGE_FORM, INCIDENT_FORM, change_draft, id, incident_draft};
     use crate::credentials::LoginProfile;
+    use crate::instance::{self, Compatibility};
     use crate::journal::{JournalEntry, JournalKind};
     use crate::query::ListQuery;
     use crate::resolution::{FieldChoice, Resolution};
@@ -1660,6 +1734,71 @@ mod tests {
         patch.assert_async().await;
     }
 
+    async fn checked_client(server: &mut Server, page: &str) -> ServiceNowClient {
+        server
+            .mock("GET", "/login.do")
+            .with_header("content-type", "text/html")
+            .with_body(page)
+            .create_async()
+            .await;
+        let mut client = client(server);
+        client.check_instance().await;
+        client
+    }
+
+    #[tokio::test]
+    async fn refuses_writes_on_unsupported_portal_builds_but_still_reads() {
+        let mut server = Server::new_async().await;
+        let patch = server
+            .mock("PATCH", Matcher::Any)
+            .expect(0)
+            .create_async()
+            .await;
+        let user = server
+            .mock("GET", CURRENT_USER_PATH)
+            .with_body(r#"{"result":{"user_name":"ann"}}"#)
+            .create_async()
+            .await;
+        let client = checked_client(
+            &mut server,
+            r#"<script>var g_builddate = "01-01-2030_0000";</script>"#,
+        )
+        .await;
+        assert_eq!(
+            client.compatibility(),
+            Some(&Compatibility::Unsupported("01-01-2030_0000".to_owned()))
+        );
+        let error = client
+            .update_fields(TicketKind::Incident, &id(1), &[("work_notes", "x".into())])
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("01-01-2030_0000"), "{error}");
+        assert!(client.ensure_supported().is_err());
+        assert_eq!(client.current_user().await.unwrap().name(), "ann");
+        patch.assert_async().await;
+        user.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn supported_builds_allow_writes_and_missing_builds_do_not() {
+        let mut server = Server::new_async().await;
+        let page = format!(
+            "<script>var g_builddate = \"{}\";</script>",
+            instance::SUPPORTED_BUILDS[0]
+        );
+        let client = checked_client(&mut server, &page).await;
+        assert!(client.compatibility().unwrap().is_supported());
+        client.ensure_supported().unwrap();
+
+        let mut server = Server::new_async().await;
+        let client = checked_client(&mut server, "<html></html>").await;
+        assert!(matches!(
+            client.compatibility(),
+            Some(Compatibility::Unknown(_))
+        ));
+        assert!(client.ensure_supported().is_err());
+    }
+
     #[tokio::test]
     async fn loads_all_active_user_groups_without_truncating_memberships() {
         let mut server = Server::new_async().await;
@@ -1667,7 +1806,7 @@ mod tests {
             .map(|index| serde_json::json!({"group": format!("group{index:03}")}))
             .collect();
         let first = server
-            .mock("GET", "/api/now/table/sys_user_grmember")
+            .mock("GET", "/api/now/v2/table/sys_user_grmember")
             .match_query(Matcher::AllOf(vec![
                 Matcher::UrlEncoded(
                     "sysparm_query".into(),
@@ -1681,7 +1820,7 @@ mod tests {
             .create_async()
             .await;
         let second = server
-            .mock("GET", "/api/now/table/sys_user_grmember")
+            .mock("GET", "/api/now/v2/table/sys_user_grmember")
             .match_query(Matcher::UrlEncoded("sysparm_offset".into(), "100".into()))
             .with_body(r#"{"result":[{"group":{"value":"group099","display_value":"Desk"}},{"group":"group100"}]}"#)
             .create_async()
@@ -1722,7 +1861,7 @@ mod tests {
         ] {
             requests.push(
                 server
-                    .mock("GET", "/api/now/table/incident")
+                    .mock("GET", "/api/now/v2/table/incident")
                     .match_query(Matcher::AllOf(vec![
                         Matcher::UrlEncoded(
                             "sysparm_query".into(),
@@ -1778,7 +1917,7 @@ mod tests {
     async fn watches_tickets_of_user_and_groups() {
         let mut server = Server::new_async().await;
         let mock = server
-            .mock("GET", "/api/now/table/incident_task")
+            .mock("GET", "/api/now/v2/table/incident_task")
             .match_query(Matcher::AllOf(vec![
                 Matcher::UrlEncoded(
                     "sysparm_query".into(),
@@ -1861,7 +2000,7 @@ mod tests {
     async fn lists_incidents_with_reference_query_and_credentials() {
         let mut server = Server::new_async().await;
         let mock = server
-            .mock("GET", "/api/now/table/incident")
+            .mock("GET", "/api/now/v2/table/incident")
             .match_header("x-usertoken", "token")
             .match_header("cookie", "glide_user_activity=activity")
             .match_query(Matcher::AllOf(vec![
@@ -1907,7 +2046,7 @@ mod tests {
     async fn watches_current_and_open_ended_outages_without_assignment_fields() {
         let mut server = Server::new_async().await;
         let mock = server
-            .mock("GET", "/api/now/table/cmdb_ci_outage")
+            .mock("GET", "/api/now/v2/table/cmdb_ci_outage")
             .match_query(Matcher::AllOf(vec![
                 Matcher::UrlEncoded(
                     "sysparm_query".into(),
@@ -1961,7 +2100,7 @@ mod tests {
     async fn loads_my_lists_and_filters_shared_task_by_kind() {
         let mut server = Server::new_async().await;
         let lists = server
-            .mock("GET", "/api/now/table/sys_ux_my_list")
+            .mock("GET", "/api/now/v2/table/sys_ux_my_list")
             .match_header("x-usertoken", "token")
             .match_query(Matcher::AllOf(vec![
                 Matcher::UrlEncoded("sysparm_query".into(), "sys_created_by=test.user^ORDERBYsys_id".into()),
@@ -1971,7 +2110,7 @@ mod tests {
             .create_async()
             .await;
         let page = server
-            .mock("GET", "/api/now/table/task")
+            .mock("GET", "/api/now/v2/table/task")
             .match_query(Matcher::AllOf(vec![
                 Matcher::UrlEncoded(
                     "sysparm_query".into(),
@@ -2009,7 +2148,7 @@ mod tests {
     async fn shows_exact_incident_with_detail_fields() {
         let mut server = Server::new_async().await;
         let mock = server
-            .mock("GET", "/api/now/table/incident")
+            .mock("GET", "/api/now/v2/table/incident")
             .match_query(Matcher::AllOf(vec![
                 Matcher::UrlEncoded("sysparm_query".into(), "number=INC001".into()),
                 Matcher::UrlEncoded("sysparm_limit".into(), "2".into()),
@@ -2072,7 +2211,7 @@ mod tests {
         ] {
             let mut server = Server::new_async().await;
             server
-                .mock("GET", "/api/now/table/incident")
+                .mock("GET", "/api/now/v2/table/incident")
                 .match_query(Matcher::Any)
                 .with_status(status)
                 .with_header("location", "https://example.invalid/")
@@ -2092,7 +2231,7 @@ mod tests {
     async fn lists_image_attachments_and_downloads_files() {
         let mut server = Server::new_async().await;
         let list = server
-            .mock("GET", "/api/now/attachment")
+            .mock("GET", "/api/now/v1/attachment")
             .match_query(Matcher::UrlEncoded(
                 "sysparm_query".into(),
                 "table_name=incident^table_sys_id=abc123^content_typeSTARTSWITHimage/".into(),
@@ -2101,7 +2240,7 @@ mod tests {
             .create_async()
             .await;
         let file = server
-            .mock("GET", "/api/now/attachment/def456/file")
+            .mock("GET", "/api/now/v1/attachment/def456/file")
             .match_header("x-usertoken", "token")
             .with_header("content-type", "image/png")
             .with_body("png-bytes")
@@ -2196,7 +2335,7 @@ mod tests {
             .create_async()
             .await;
         let groups = server
-            .mock("GET", "/api/now/table/sys_user_group")
+            .mock("GET", "/api/now/v2/table/sys_user_group")
             .match_header("x-usertoken", "token")
             .match_query(Matcher::AllOf(vec![
                 Matcher::UrlEncoded("sysparm_query".into(), "active=true^ORDERBYname".into()),
@@ -2232,7 +2371,7 @@ mod tests {
     async fn lists_qualified_members_of_group_only() {
         let mut server = Server::new_async().await;
         let members = server
-            .mock("GET", "/api/now/table/sys_user_grmember")
+            .mock("GET", "/api/now/v2/table/sys_user_grmember")
             .match_query(Matcher::UrlEncoded(
                 "sysparm_query".into(),
                 "group=grp1^user.active=true".into(),
@@ -2243,7 +2382,7 @@ mod tests {
             .create_async()
             .await;
         let roles = server
-            .mock("GET", "/api/now/table/sys_user_has_role")
+            .mock("GET", "/api/now/v2/table/sys_user_has_role")
             .match_query(Matcher::UrlEncoded(
                 "sysparm_query".into(),
                 "role.nameINitil,agent^userINu1,u2,u3^state=active".into(),
@@ -2252,7 +2391,7 @@ mod tests {
             .create_async()
             .await;
         let users = server
-            .mock("GET", "/api/now/table/sys_user")
+            .mock("GET", "/api/now/v2/table/sys_user")
             .match_query(Matcher::UrlEncoded(
                 "sysparm_query".into(),
                 "active=true^sys_idINu1,u2^ORDERBYname".into(),
@@ -2279,7 +2418,7 @@ mod tests {
     async fn failed_reads_report_path_and_servicenow_message() {
         let mut server = Server::new_async().await;
         server
-            .mock("GET", "/api/now/table/incident")
+            .mock("GET", "/api/now/v2/table/incident")
             .match_query(Matcher::Any)
             .with_status(400)
             .with_body(r#"{"error":{"message":"Pagination not supported","detail":"too long"}}"#)
@@ -2297,7 +2436,7 @@ mod tests {
             .to_string();
 
         assert!(
-            error.contains("400 Bad Request for /api/now/table/incident"),
+            error.contains("400 Bad Request for /api/now/v2/table/incident"),
             "{error}"
         );
         assert!(error.contains("Pagination not supported"), "{error}");
@@ -2307,7 +2446,7 @@ mod tests {
     async fn lists_groups_of_user() {
         let mut server = Server::new_async().await;
         let mock = server
-            .mock("GET", "/api/now/table/sys_user_grmember")
+            .mock("GET", "/api/now/v2/table/sys_user_grmember")
             .match_query(Matcher::AllOf(vec![
                 Matcher::UrlEncoded("sysparm_query".into(), "user=u1".into()),
                 Matcher::UrlEncoded("sysparm_fields".into(), "group".into()),
@@ -2328,7 +2467,7 @@ mod tests {
     async fn lists_operational_services_and_offerings_of_service() {
         let mut server = Server::new_async().await;
         let services = server
-            .mock("GET", "/api/now/table/cmdb_ci_service_business")
+            .mock("GET", "/api/now/v2/table/cmdb_ci_service_business")
             .match_query(Matcher::AllOf(vec![
                 Matcher::UrlEncoded(
                     "sysparm_query".into(),
@@ -2340,7 +2479,7 @@ mod tests {
             .create_async()
             .await;
         let offerings = server
-            .mock("GET", "/api/now/table/service_offering")
+            .mock("GET", "/api/now/v2/table/service_offering")
             .match_query(Matcher::UrlEncoded(
                 "sysparm_query".into(),
                 "parent=svc1^operational_status=1^nameISNOTEMPTY^ORDERBYname".into(),
@@ -2367,7 +2506,7 @@ mod tests {
     async fn patches_categorization_fields_with_work_note_in_one_request() {
         let mut server = Server::new_async().await;
         let patch = server
-            .mock("PATCH", "/api/now/table/sn_customerservice_unibe_case/abc123")
+            .mock("PATCH", "/api/now/v2/table/sn_customerservice_unibe_case/abc123")
             .match_query(Matcher::UrlEncoded(
                 "sysparm_fields".into(),
                 "number,business_service,service_offering,assignment_group,assigned_to".into(),
@@ -2433,7 +2572,7 @@ mod tests {
     async fn patches_only_assignment_fields_and_verifies_result() {
         let mut server = Server::new_async().await;
         let patch = server
-            .mock("PATCH", "/api/now/table/incident/abc123")
+            .mock("PATCH", "/api/now/v2/table/incident/abc123")
             .match_header("x-usertoken", "token")
             .match_header("cookie", "glide_user_activity=activity")
             .match_header("content-type", "application/json")
@@ -2502,7 +2641,7 @@ mod tests {
         ] {
             let mut server = Server::new_async().await;
             server
-                .mock("PATCH", "/api/now/table/incident/abc123")
+                .mock("PATCH", "/api/now/v2/table/incident/abc123")
                 .match_query(Matcher::Any)
                 .with_status(status)
                 .with_body(body)
@@ -2535,7 +2674,7 @@ mod tests {
         ] {
             mocks.push(
                 server
-                    .mock("PATCH", "/api/now/table/incident/abc123")
+                    .mock("PATCH", "/api/now/v2/table/incident/abc123")
                     .match_header("x-usertoken", "token")
                     .match_query(Matcher::UrlEncoded(
                         "sysparm_fields".into(),
@@ -2578,7 +2717,7 @@ mod tests {
         .unwrap();
         let mut server = Server::new_async().await;
         let patch = server
-            .mock("PATCH", "/api/now/table/incident/abc123")
+            .mock("PATCH", "/api/now/v2/table/incident/abc123")
             .match_query(Matcher::AllOf(vec![
                 Matcher::UrlEncoded("sysparm_fields".into(), "number,state,close_code".into()),
                 Matcher::UrlEncoded("sysparm_display_value".into(), "all".into()),
@@ -2602,7 +2741,7 @@ mod tests {
 
         let mut server = Server::new_async().await;
         server
-            .mock("PATCH", "/api/now/table/incident/abc123")
+            .mock("PATCH", "/api/now/v2/table/incident/abc123")
             .match_query(Matcher::Any)
             .with_body(r#"{"result":{"state":{"value":"2","display_value":"In Progress"}}}"#)
             .create_async()
@@ -2647,7 +2786,7 @@ mod tests {
             .create_async()
             .await;
         let patch = server
-            .mock("PATCH", "/api/now/table/sn_customerservice_unibe_case/abc123")
+            .mock("PATCH", "/api/now/v2/table/sn_customerservice_unibe_case/abc123")
             .match_query(Matcher::UrlEncoded(
                 "sysparm_fields".into(),
                 "number,state,resolution_code".into(),
@@ -2687,7 +2826,7 @@ mod tests {
     async fn shows_unibe_case_from_its_table() {
         let mut server = Server::new_async().await;
         let mock = server
-            .mock("GET", "/api/now/table/sn_customerservice_unibe_case")
+            .mock("GET", "/api/now/v2/table/sn_customerservice_unibe_case")
             .match_query(Matcher::UrlEncoded(
                 "sysparm_query".into(),
                 "number=UniBe001".into(),
@@ -2709,7 +2848,7 @@ mod tests {
     async fn lists_with_encoded_filter_query() {
         let mut server = Server::new_async().await;
         let mock = server
-            .mock("GET", "/api/now/table/sn_customerservice_unibe_case")
+            .mock("GET", "/api/now/v2/table/sn_customerservice_unibe_case")
             .match_query(Matcher::AllOf(vec![
                 Matcher::UrlEncoded(
                     "sysparm_query".into(),
@@ -2779,7 +2918,7 @@ mod tests {
     async fn loads_active_groups_and_searches_users() {
         let mut server = Server::new_async().await;
         let groups = server
-            .mock("GET", "/api/now/table/sys_user_group")
+            .mock("GET", "/api/now/v2/table/sys_user_group")
             .match_query(Matcher::UrlEncoded(
                 "sysparm_query".into(),
                 "active=true^ORDERBYname".into(),
@@ -2788,7 +2927,7 @@ mod tests {
             .create_async()
             .await;
         let users = server
-            .mock("GET", "/api/now/table/sys_user")
+            .mock("GET", "/api/now/v2/table/sys_user")
             .match_query(Matcher::AllOf(vec![
                 Matcher::UrlEncoded(
                     "sysparm_query".into(),
@@ -2814,7 +2953,7 @@ mod tests {
         let center = server
             .mock(
                 "GET",
-                format!("/api/now/table/u_competence_center/{}", id(2)).as_str(),
+                format!("/api/now/v2/table/u_competence_center/{}", id(2)).as_str(),
             )
             .match_query(Matcher::UrlEncoded(
                 "sysparm_fields".into(),
@@ -2824,7 +2963,7 @@ mod tests {
             .create_async()
             .await;
         let filtered = server
-            .mock("GET", "/api/now/table/cmdb_ci_service")
+            .mock("GET", "/api/now/v2/table/cmdb_ci_service")
             .match_query(Matcher::UrlEncoded(
                 "sysparm_query".into(),
                 "service_classification=Business Service^u_domain=pers^operational_status=1^nameISNOTEMPTY^ORDERBYname".into(),
@@ -2833,7 +2972,7 @@ mod tests {
             .create_async()
             .await;
         let all = server
-            .mock("GET", "/api/now/table/cmdb_ci_service")
+            .mock("GET", "/api/now/v2/table/cmdb_ci_service")
             .match_query(Matcher::UrlEncoded(
                 "sysparm_query".into(),
                 "service_classification=Business Service^operational_status=1^nameISNOTEMPTY^ORDERBYname".into(),
@@ -2866,7 +3005,7 @@ mod tests {
         let states = server
             .mock(
                 "GET",
-                format!("/api/sn_chg_rest/change/{sys_id}/nextstates").as_str(),
+                format!("/api/sn_chg_rest/v1/change/{sys_id}/nextstates").as_str(),
             )
             .match_header("x-usertoken", "token")
             .with_body(NEXT_STATES)
@@ -2883,7 +3022,7 @@ mod tests {
         let patch = server
             .mock(
                 "PATCH",
-                format!("/api/sn_chg_rest/change/{sys_id}").as_str(),
+                format!("/api/sn_chg_rest/v1/change/{sys_id}").as_str(),
             )
             .match_body(Matcher::Json(serde_json::json!({"state": "canceled"})))
             .with_body(r#"{"result":{}}"#)
@@ -2892,7 +3031,7 @@ mod tests {
         let read_back = server
             .mock(
                 "GET",
-                format!("/api/now/table/change_request/{sys_id}").as_str(),
+                format!("/api/now/v2/table/change_request/{sys_id}").as_str(),
             )
             .match_query(Matcher::UrlEncoded("sysparm_fields".into(), "state".into()))
             .with_body(r#"{"result":{"state":{"value":"4","display_value":"Canceled"}}}"#)
@@ -2907,7 +3046,7 @@ mod tests {
         let _patch = server
             .mock(
                 "PATCH",
-                format!("/api/sn_chg_rest/change/{sys_id}").as_str(),
+                format!("/api/sn_chg_rest/v1/change/{sys_id}").as_str(),
             )
             .with_body(r#"{"result":{}}"#)
             .create_async()
@@ -2915,7 +3054,7 @@ mod tests {
         let _read_back = server
             .mock(
                 "GET",
-                format!("/api/now/table/change_request/{sys_id}").as_str(),
+                format!("/api/now/v2/table/change_request/{sys_id}").as_str(),
             )
             .match_query(Matcher::Any)
             .with_body(r#"{"result":{"state":{"value":"0","display_value":"Review"}}}"#)
@@ -2934,7 +3073,7 @@ mod tests {
         let mut server = Server::new_async().await;
         let sys_id = id(1);
         let patch = server
-            .mock("PATCH", format!("/api/now/table/change_request/{sys_id}").as_str())
+            .mock("PATCH", format!("/api/now/v2/table/change_request/{sys_id}").as_str())
             .match_query(Matcher::AllOf(vec![
                 Matcher::UrlEncoded("sysparm_fields".into(), "number,work_start".into()),
                 Matcher::UrlEncoded("sysparm_display_value".into(), "all".into()),
@@ -2965,7 +3104,7 @@ mod tests {
     async fn searches_operational_configuration_items() {
         let mut server = Server::new_async().await;
         let search = server
-            .mock("GET", "/api/now/table/cmdb_ci")
+            .mock("GET", "/api/now/v2/table/cmdb_ci")
             .match_query(Matcher::UrlEncoded(
                 "sysparm_query".into(),
                 "nameLIKEweb^operational_status=1^ORDERBYname".into(),
@@ -3017,7 +3156,7 @@ mod tests {
         let link = server
             .mock(
                 "PATCH",
-                format!("/api/now/table/sn_customerservice_unibe_case/{case}").as_str(),
+                format!("/api/now/v2/table/sn_customerservice_unibe_case/{case}").as_str(),
             )
             .match_query(Matcher::UrlEncoded(
                 "sysparm_fields".into(),
@@ -3049,7 +3188,7 @@ mod tests {
         let form = parse_create_form(INCIDENT_FORM.as_bytes(), TicketKind::Incident).unwrap();
         let request = incident_draft().request(&form).unwrap();
         let created = server
-            .mock("POST", "/api/now/table/incident")
+            .mock("POST", "/api/now/v2/table/incident")
             .match_query(Matcher::AllOf(vec![
                 Matcher::UrlEncoded("sysparm_display_value".into(), "all".into()),
                 Matcher::UrlEncoded(
@@ -3089,7 +3228,7 @@ mod tests {
 
         server.reset();
         let _refused = server
-            .mock("POST", "/api/now/table/incident")
+            .mock("POST", "/api/now/v2/table/incident")
             .match_query(Matcher::Any)
             .with_status(403)
             .with_body(r#"{"error":{"message":"Operation Failed","detail":"ACL denied"}}"#)

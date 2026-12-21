@@ -112,7 +112,7 @@ impl NextStates {
     }
 }
 
-/// Parses `GET /api/sn_chg_rest/change/{sys_id}/nextstates`. The current state is the
+/// Parses `GET /api/sn_chg_rest/v1/change/{sys_id}/nextstates`. The current state is the
 /// `from_state` of the transitions; it is also part of `available_states` and dropped.
 pub fn parse_next_states(body: &[u8]) -> anyhow::Result<NextStates> {
     let value: Value =

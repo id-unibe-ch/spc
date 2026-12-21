@@ -95,6 +95,7 @@ impl LoginCommand {
             let user = validate_profile(&profile).await?;
             KeyringCredentialStore::save(&profile)?;
             println!("Login saved for {}.", user.name());
+            super::connect(&profile).await?;
             return Ok(());
         }
 
@@ -107,6 +108,7 @@ impl LoginCommand {
         let profile = LoginProfile::new(self.url, session.token, session.cookie);
         KeyringCredentialStore::save(&profile)?;
         println!("Login saved.");
+        super::connect(&profile).await?;
         Ok(())
     }
 }

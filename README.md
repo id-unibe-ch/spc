@@ -342,6 +342,23 @@ the outage type, affected configuration item, begin/end times, duration,
 details, and message. Outages appear in the TUI and can be watched by the
 daemon, but are not part of `spc status`.
 
+#### Portal build check
+
+ServiceNow does not tell regular users which release it runs, so `spc` reads
+the build date the portal embeds in its login page (`g_builddate`) on every
+run. Only builds `spc` was tested against accept changes; on any other build
+`spc` warns, keeps reading, and refuses every create and update. `spc info`
+and `spc status` show the build. If you are sure the new build behaves the
+same, allow changes once with `--ignore-version`:
+
+```sh
+spc --ignore-version incident work-note INC0012345
+```
+
+To see the build yourself, open the portal's `/login.do` page source and
+search for `g_builddate`. The REST APIs `spc` uses are pinned to fixed versions
+(`/api/now/v2/table`, `/api/now/v1/attachment`, `/api/sn_chg_rest/v1/change`).
+
 ### Work on changes
 
 Change requests (`CHG…`) follow a process (New → Assess → Authorize →

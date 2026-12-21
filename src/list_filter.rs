@@ -630,7 +630,7 @@ mod tests {
             .create_async()
             .await;
         let groups = server
-            .mock("GET", "/api/now/table/sys_user_grmember")
+            .mock("GET", "/api/now/v2/table/sys_user_grmember")
             .match_query(Matcher::UrlEncoded(
                 "sysparm_query".into(),
                 "user=u1".into(),

@@ -267,6 +267,7 @@ pub async fn assignment_group(
     work_note: Option<String>,
     ui: &mut impl Interaction,
 ) -> anyhow::Result<()> {
+    client.ensure_supported()?;
     kind.ensure_writable()?;
     let form = load_assignment_form(client, kind, number).await?;
     ensure_editable(
@@ -329,6 +330,7 @@ pub async fn assigned_to(
     me: bool,
     ui: &mut impl Interaction,
 ) -> anyhow::Result<()> {
+    client.ensure_supported()?;
     kind.ensure_writable()?;
     let form = load_assignment_form(client, kind, number).await?;
     ensure_editable(&form.number, form.assigned_to.readonly, "assignee")?;
@@ -373,6 +375,7 @@ pub async fn categorize(
     work_note: Option<String>,
     ui: &mut impl Interaction,
 ) -> anyhow::Result<()> {
+    client.ensure_supported()?;
     kind.ensure_writable()?;
     if !kind.supports_categorize() {
         bail!("{} cannot be categorized", kind.plural());
@@ -605,6 +608,7 @@ pub async fn add_journal(
     message: Option<String>,
     ui: &mut impl Interaction,
 ) -> anyhow::Result<()> {
+    client.ensure_supported()?;
     kind.ensure_writable()?;
     if journal == JournalKind::Comment && !kind.supports_reply() {
         bail!("{} have no customer-visible comments", kind.plural());
@@ -647,6 +651,7 @@ pub async fn resolve(
     message: Option<String>,
     ui: &mut impl Interaction,
 ) -> anyhow::Result<()> {
+    client.ensure_supported()?;
     kind.ensure_writable()?;
     if !kind.supports_resolve() {
         bail!(
@@ -726,6 +731,7 @@ pub async fn transition_change(
     message: Option<String>,
     ui: &mut impl Interaction,
 ) -> anyhow::Result<()> {
+    client.ensure_supported()?;
     let kind = TicketKind::Change;
     let number = normalize_number(kind, number)?;
     let ticket = client.ticket(kind, number).await?;
@@ -875,6 +881,7 @@ pub async fn work_time(
     at: Option<&str>,
     ui: &mut impl Interaction,
 ) -> anyhow::Result<()> {
+    client.ensure_supported()?;
     let kind = TicketKind::Change;
     let number = normalize_number(kind, number)?;
     let ticket = client.ticket(kind, number).await?;
@@ -936,6 +943,7 @@ pub async fn edit_plan(
     message: Option<String>,
     ui: &mut impl Interaction,
 ) -> anyhow::Result<()> {
+    client.ensure_supported()?;
     let kind = TicketKind::Change;
     let number = normalize_number(kind, number)?;
     let ticket = client.ticket(kind, number).await?;
@@ -998,6 +1006,7 @@ pub async fn schedule(
     end: Option<&str>,
     ui: &mut impl Interaction,
 ) -> anyhow::Result<()> {
+    client.ensure_supported()?;
     let kind = TicketKind::Change;
     let number = normalize_number(kind, number)?;
     let ticket = client.ticket(kind, number).await?;
@@ -1089,6 +1098,7 @@ pub async fn create_change_from(
     mut input: CreateInput,
     ui: &mut impl Interaction,
 ) -> anyhow::Result<Option<CreatedTicket>> {
+    client.ensure_supported()?;
     kind.ensure_writable()?;
     if !kind.supports_create_change() {
         bail!("{} do not support creating a change", kind.plural());
@@ -1241,6 +1251,7 @@ pub async fn create(
     input: CreateInput,
     ui: &mut impl Interaction,
 ) -> anyhow::Result<Option<CreatedTicket>> {
+    client.ensure_supported()?;
     kind.ensure_writable()?;
     if let Some((parent, _)) = kind.parent() {
         bail!(
@@ -1264,6 +1275,7 @@ pub async fn create_task(
     input: CreateInput,
     ui: &mut impl Interaction,
 ) -> anyhow::Result<Option<CreatedTicket>> {
+    client.ensure_supported()?;
     parent.ensure_writable()?;
     let task_kind = parent
         .task_kind()
@@ -1292,6 +1304,7 @@ pub async fn create_incident_from_case(
     mut input: CreateInput,
     ui: &mut impl Interaction,
 ) -> anyhow::Result<Option<CreatedTicket>> {
+    client.ensure_supported()?;
     let kind = TicketKind::UniBeCase;
     let number = normalize_number(kind, case_number)?;
     let case = client.ticket(kind, number).await?;
@@ -1485,6 +1498,7 @@ pub async fn submit_create(
     request: &CreateRequest,
     ui: &mut impl Interaction,
 ) -> anyhow::Result<Option<CreatedTicket>> {
+    client.ensure_supported()?;
     request.kind.ensure_writable()?;
     let prompt = format!("Create this {}?", request.kind.noun());
     if !ui.confirm(request.describe(), &prompt).await? {
@@ -2054,7 +2068,7 @@ mod tests {
 
     async fn mock_ticket(server: &mut Server) -> mockito::Mock {
         server
-            .mock("GET", "/api/now/table/incident")
+            .mock("GET", "/api/now/v2/table/incident")
             .match_query(Matcher::Any)
             .with_body(r#"{"result":[{"sys_id":"abc123","number":"INC001","short_description":"Broken"}]}"#)
             .create_async()
@@ -2070,7 +2084,7 @@ mod tests {
         let mut server = Server::new_async().await;
         let sys_id = id(1);
         let lookup = server
-            .mock("GET", "/api/now/table/change_request")
+            .mock("GET", "/api/now/v2/table/change_request")
             .match_query(Matcher::Any)
             .with_body(format!(
                 r#"{{"result":[{{"sys_id":"{sys_id}","number":"CHG001","short_description":"Patch"}}]}}"#
@@ -2082,7 +2096,7 @@ mod tests {
         let states = server
             .mock(
                 "GET",
-                format!("/api/sn_chg_rest/change/{sys_id}/nextstates").as_str(),
+                format!("/api/sn_chg_rest/v1/change/{sys_id}/nextstates").as_str(),
             )
             .with_body_from_request(move |_| {
                 let passed = counter.fetch_add(1, Ordering::SeqCst) > 0;
@@ -2106,7 +2120,7 @@ mod tests {
         let close = server
             .mock(
                 "PATCH",
-                format!("/api/now/table/change_request/{sys_id}").as_str(),
+                format!("/api/now/v2/table/change_request/{sys_id}").as_str(),
             )
             .match_query(Matcher::Any)
             .match_body(Matcher::Json(serde_json::json!({
@@ -2119,7 +2133,7 @@ mod tests {
         let transition = server
             .mock(
                 "PATCH",
-                format!("/api/sn_chg_rest/change/{sys_id}").as_str(),
+                format!("/api/sn_chg_rest/v1/change/{sys_id}").as_str(),
             )
             .match_body(Matcher::Json(serde_json::json!({"state": "closed"})))
             .with_body(r#"{"result":{}}"#)
@@ -2128,7 +2142,7 @@ mod tests {
         let read_back = server
             .mock(
                 "GET",
-                format!("/api/now/table/change_request/{sys_id}").as_str(),
+                format!("/api/now/v2/table/change_request/{sys_id}").as_str(),
             )
             .match_query(Matcher::Any)
             .with_body(r#"{"result":{"state":{"value":"3","display_value":"Closed"}}}"#)
@@ -2183,7 +2197,7 @@ mod tests {
         let mut server = Server::new_async().await;
         let lookup = mock_ticket(&mut server).await;
         let patch = server
-            .mock("PATCH", "/api/now/table/incident/abc123")
+            .mock("PATCH", "/api/now/v2/table/incident/abc123")
             .match_query(Matcher::Any)
             .match_body(Matcher::Json(serde_json::json!({"comments": "Hello"})))
             .with_body(r#"{"result":{"number":"INC001"}}"#)
@@ -2340,7 +2354,7 @@ mod tests {
         );
         let _services = table(
             &mut server,
-            "/api/now/table/cmdb_ci_service_business",
+            "/api/now/v2/table/cmdb_ci_service_business",
             services,
         )
         .create_async()
@@ -2352,15 +2366,15 @@ mod tests {
             id(4),
             id(3)
         );
-        let _offerings = table(&mut server, "/api/now/table/service_offering", offerings)
+        let _offerings = table(&mut server, "/api/now/v2/table/service_offering", offerings)
             .create_async()
             .await;
         let group = format!(r#"{{"sys_id":"{}","name":"Git"}}"#, id(9));
-        let _groups = table(&mut server, "/api/now/table/sys_user_group", group)
+        let _groups = table(&mut server, "/api/now/v2/table/sys_user_group", group)
             .create_async()
             .await;
         let patch = server
-            .mock("PATCH", "/api/now/table/incident/abc123")
+            .mock("PATCH", "/api/now/v2/table/incident/abc123")
             .match_query(Matcher::Any)
             .match_body(Matcher::Json(serde_json::json!({
                 "business_service": id(3),
@@ -2413,24 +2427,24 @@ mod tests {
             .create_async()
             .await;
         let user = format!(r#"{{"sys_id":"{}","name":"Ann Muster"}}"#, id(1));
-        let _users = table(&mut server, "/api/now/table/sys_user", user)
+        let _users = table(&mut server, "/api/now/v2/table/sys_user", user)
             .create_async()
             .await;
         let center = format!(r#"{{"sys_id":"{}","name":"ID"}}"#, id(2));
-        let _centers = table(&mut server, "/api/now/table/u_competence_center", center)
+        let _centers = table(&mut server, "/api/now/v2/table/u_competence_center", center)
             .create_async()
             .await;
         let _domain = server
             .mock(
                 "GET",
-                format!("/api/now/table/u_competence_center/{}", id(2)).as_str(),
+                format!("/api/now/v2/table/u_competence_center/{}", id(2)).as_str(),
             )
             .match_query(Matcher::Any)
             .with_body(r#"{"result":{"u_domain":"id"}}"#)
             .create_async()
             .await;
         let _services = server
-            .mock("GET", "/api/now/table/cmdb_ci_service")
+            .mock("GET", "/api/now/v2/table/cmdb_ci_service")
             .match_query(Matcher::UrlEncoded(
                 "sysparm_query".into(),
                 "service_classification=Business Service^u_domain=id^operational_status=1^nameISNOTEMPTY^ORDERBYname".into(),
@@ -2443,7 +2457,7 @@ mod tests {
             .create_async()
             .await;
         let _offerings = server
-            .mock("GET", "/api/now/table/service_offering")
+            .mock("GET", "/api/now/v2/table/service_offering")
             .match_query(Matcher::AllOf(vec![
                 Matcher::UrlEncoded(
                     "sysparm_query".into(),
@@ -2462,11 +2476,11 @@ mod tests {
             .create_async()
             .await;
         let group = format!(r#"{{"sys_id":"{}","name":"Desk"}}"#, id(6));
-        let _groups = table(&mut server, "/api/now/table/sys_user_group", group)
+        let _groups = table(&mut server, "/api/now/v2/table/sys_user_group", group)
             .create_async()
             .await;
         let post = server
-            .mock("POST", "/api/now/table/sn_customerservice_unibe_case")
+            .mock("POST", "/api/now/v2/table/sn_customerservice_unibe_case")
             .match_query(Matcher::Any)
             .match_body(Matcher::Json(serde_json::json!({
                 "short_description": "Printer jam",
@@ -2628,7 +2642,7 @@ mod tests {
         use crate::creation::tests::id;
         let mut server = Server::new_async().await;
         let _incident = server
-            .mock("GET", "/api/now/table/incident")
+            .mock("GET", "/api/now/v2/table/incident")
             .match_query(Matcher::Any)
             .with_body(format!(
                 r#"{{"result":[{{"sys_id":"{}","number":"INC001","short_description":"Broken"}}]}}"#,
@@ -2646,7 +2660,7 @@ mod tests {
             .create_async()
             .await;
         let _groups = server
-            .mock("GET", "/api/now/table/sys_user_group")
+            .mock("GET", "/api/now/v2/table/sys_user_group")
             .match_query(Matcher::UrlEncoded(
                 "sysparm_query".into(),
                 "active=true^ORDERBYname".into(),
@@ -2658,13 +2672,13 @@ mod tests {
             .create_async()
             .await;
         let _members = server
-            .mock("GET", "/api/now/table/sys_user_grmember")
+            .mock("GET", "/api/now/v2/table/sys_user_grmember")
             .match_query(Matcher::Any)
             .with_body(format!(r#"{{"result":[{{"user":"{}"}}]}}"#, id(3)))
             .create_async()
             .await;
         let _users = server
-            .mock("GET", "/api/now/table/sys_user")
+            .mock("GET", "/api/now/v2/table/sys_user")
             .match_query(Matcher::UrlEncoded(
                 "sysparm_query".into(),
                 format!("active=true^sys_idIN{}^ORDERBYname", id(3)),
@@ -2676,7 +2690,7 @@ mod tests {
             .create_async()
             .await;
         let post = server
-            .mock("POST", "/api/now/table/incident_task")
+            .mock("POST", "/api/now/v2/table/incident_task")
             .match_query(Matcher::Any)
             .match_body(Matcher::Json(serde_json::json!({
                 "short_description": "Check switch",
@@ -2738,7 +2752,7 @@ mod tests {
         use crate::creation::tests::id;
         let mut server = Server::new_async().await;
         let _change = server
-            .mock("GET", "/api/now/table/change_request")
+            .mock("GET", "/api/now/v2/table/change_request")
             .match_query(Matcher::Any)
             .with_body(format!(
                 r#"{{"result":[{{"sys_id":"{}","number":"CHG001","short_description":"Upgrade"}}]}}"#,
@@ -2764,7 +2778,7 @@ mod tests {
             .create_async()
             .await;
         let _groups = server
-            .mock("GET", "/api/now/table/sys_user_group")
+            .mock("GET", "/api/now/v2/table/sys_user_group")
             .match_query(Matcher::Any)
             .with_body(format!(
                 r#"{{"result":[{{"sys_id":"{}","name":"Network"}}]}}"#,
@@ -2773,7 +2787,7 @@ mod tests {
             .create_async()
             .await;
         let post = server
-            .mock("POST", "/api/now/table/change_task")
+            .mock("POST", "/api/now/v2/table/change_task")
             .match_query(Matcher::Any)
             .match_body(Matcher::Json(serde_json::json!({
                 "short_description": "Swap switch",
@@ -2877,7 +2891,7 @@ mod tests {
         );
         let mut mocks = vec![
             server
-                .mock("GET", "/api/now/table/sn_customerservice_unibe_case")
+                .mock("GET", "/api/now/v2/table/sn_customerservice_unibe_case")
                 .match_query(Matcher::Any)
                 .with_body(case)
                 .create_async()
@@ -2891,14 +2905,14 @@ mod tests {
             // Without options the competence center prompt is skipped.
             table(
                 &mut server,
-                "/api/now/table/u_competence_center",
+                "/api/now/v2/table/u_competence_center",
                 String::new(),
             )
             .create_async()
             .await,
             table(
                 &mut server,
-                "/api/now/table/sys_user_group",
+                "/api/now/v2/table/sys_user_group",
                 format!(
                     r#"{{"sys_id":"{}","name":"Alpha"}},{{"sys_id":"{}","name":"Desk"}}"#,
                     id(5),
@@ -2908,7 +2922,7 @@ mod tests {
             .create_async()
             .await,
             server
-                .mock("POST", "/api/now/table/incident")
+                .mock("POST", "/api/now/v2/table/incident")
                 .match_query(Matcher::Any)
                 .match_body(Matcher::Json(serde_json::json!({
                     "short_description": "Printer",
@@ -2937,7 +2951,7 @@ mod tests {
             server
                 .mock(
                     "PATCH",
-                    format!("/api/now/table/sn_customerservice_unibe_case/{}", id(8)).as_str(),
+                    format!("/api/now/v2/table/sn_customerservice_unibe_case/{}", id(8)).as_str(),
                 )
                 .match_query(Matcher::Any)
                 .match_body(Matcher::Json(serde_json::json!({ "incident": id(9) })))
@@ -2959,7 +2973,7 @@ mod tests {
         for status in [200, 403] {
             let mut server = Server::new_async().await;
             let _post = server
-                .mock("POST", "/api/now/table/incident")
+                .mock("POST", "/api/now/v2/table/incident")
                 .match_query(Matcher::Any)
                 .with_body(format!(
                     r#"{{"result":{{"sys_id":"{}","number":"INC0000042","assignment_group":{{"value":"{}","display_value":"Workplace Support"}}}}}}"#,
@@ -2977,7 +2991,7 @@ mod tests {
                 r#"{"error":{"message":"denied"}}"#.to_owned()
             };
             let patch = server
-                .mock("PATCH", format!("/api/now/table/incident/{}", id(9)).as_str())
+                .mock("PATCH", format!("/api/now/v2/table/incident/{}", id(9)).as_str())
                 .match_query(Matcher::Any)
                 .match_body(Matcher::Json(serde_json::json!({
                     "assignment_group": id(6),
@@ -3079,7 +3093,7 @@ mod tests {
         use crate::creation::tests::id;
         let mut server = Server::new_async().await;
         let incident = server
-            .mock("GET", "/api/now/table/incident")
+            .mock("GET", "/api/now/v2/table/incident")
             .match_query(Matcher::Any)
             .with_body(format!(
                 r#"{{"result":[{{"sys_id":"{}","number":"INC001","short_description":"VPN down",
@@ -3116,7 +3130,7 @@ mod tests {
         // Without options the competence center prompt is skipped.
         let _centers = table(
             &mut server,
-            "/api/now/table/u_competence_center",
+            "/api/now/v2/table/u_competence_center",
             String::new(),
         )
         .create_async()
@@ -3174,7 +3188,7 @@ mod tests {
         let client = client(&server);
         let mut warnings = Vec::new();
         let incidents = server
-            .mock("GET", "/api/now/table/incident")
+            .mock("GET", "/api/now/v2/table/incident")
             .match_query(Matcher::UrlEncoded(
                 "sysparm_query".into(),
                 format!("problem_id={}^ORDERBYnumber", id(5)),
@@ -3212,7 +3226,7 @@ mod tests {
         ] {
             others.push(
                 server
-                    .mock("GET", format!("/api/now/table/{table}").as_str())
+                    .mock("GET", format!("/api/now/v2/table/{table}").as_str())
                     .match_query(Matcher::Any)
                     .with_body(empty)
                     .create_async()
@@ -3220,7 +3234,7 @@ mod tests {
             );
         }
         let parent = server
-            .mock("GET", "/api/now/table/problem")
+            .mock("GET", "/api/now/v2/table/problem")
             .match_query(Matcher::UrlEncoded(
                 "sysparm_query".into(),
                 format!("sys_id={}", id(5)),
@@ -3263,19 +3277,19 @@ mod tests {
         let mut server = Server::new_async().await;
         let query = format!("incident={}^ORDERBYnumber", id(7));
         let tasks = server
-            .mock("GET", "/api/now/table/incident_task")
+            .mock("GET", "/api/now/v2/table/incident_task")
             .match_query(Matcher::UrlEncoded("sysparm_query".into(), query.clone()))
             .with_body(r#"{"result":[{"number":"TASK001"},{"number":"TASK002"}]}"#)
             .create_async()
             .await;
         let cases = server
-            .mock("GET", "/api/now/table/sn_customerservice_unibe_case")
+            .mock("GET", "/api/now/v2/table/sn_customerservice_unibe_case")
             .match_query(Matcher::UrlEncoded("sysparm_query".into(), query))
             .with_body(r#"{"result":[{"number":"UniBe001"},{"number":"UniBe002"}]}"#)
             .create_async()
             .await;
         let changes = server
-            .mock("GET", "/api/now/table/change_request")
+            .mock("GET", "/api/now/v2/table/change_request")
             .match_query(Matcher::UrlEncoded(
                 "sysparm_query".into(),
                 format!("u_incident_chg={}^ORDERBYnumber", id(7)),
@@ -3284,7 +3298,7 @@ mod tests {
             .create_async()
             .await;
         let parent = server
-            .mock("GET", "/api/now/table/incident")
+            .mock("GET", "/api/now/v2/table/incident")
             .match_query(Matcher::UrlEncoded(
                 "sysparm_query".into(),
                 format!("sys_id={}", id(7)),
@@ -3328,7 +3342,7 @@ mod tests {
         assert_eq!(warnings.len(), 1);
 
         let change_cases = server
-            .mock("GET", "/api/now/table/sn_customerservice_unibe_case")
+            .mock("GET", "/api/now/v2/table/sn_customerservice_unibe_case")
             .match_query(Matcher::UrlEncoded(
                 "sysparm_query".into(),
                 format!("change={}^ORDERBYnumber", id(8)),
@@ -3337,7 +3351,7 @@ mod tests {
             .create_async()
             .await;
         let change_tasks = server
-            .mock("GET", "/api/now/table/change_task")
+            .mock("GET", "/api/now/v2/table/change_task")
             .match_query(Matcher::UrlEncoded(
                 "sysparm_query".into(),
                 format!("change_request={}^ORDERBYnumber", id(8)),
@@ -3361,7 +3375,7 @@ mod tests {
         assert_eq!(warnings.len(), 1);
 
         let parent_change = server
-            .mock("GET", "/api/now/table/change_request")
+            .mock("GET", "/api/now/v2/table/change_request")
             .match_query(Matcher::UrlEncoded(
                 "sysparm_query".into(),
                 format!("sys_id={}", id(8)),

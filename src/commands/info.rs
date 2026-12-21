@@ -1,6 +1,5 @@
 use clap::Args;
 
-use crate::client::ServiceNowClient;
 use crate::credentials::KeyringCredentialStore;
 
 #[derive(Debug, Args)]
@@ -13,18 +12,24 @@ impl InfoCommand {
             return Ok(());
         };
 
-        let user = match ServiceNowClient::new(&profile) {
-            Ok(client) => client.current_user().await,
-            Err(error) => Err(error),
+        let client = match super::connect(&profile).await {
+            Ok(client) => client,
+            Err(error) => {
+                println!("Not logged in ({error:#})");
+                return Ok(());
+            }
         };
 
-        match user {
+        match client.current_user().await {
             Ok(user) => println!(
                 "Logged in as {} ({})",
                 user.name(),
                 profile.service_endpoint()
             ),
             Err(error) => println!("Not logged in ({error:#})"),
+        }
+        if let Some(compatibility) = client.compatibility() {
+            println!("Portal {}", super::build_label(compatibility));
         }
         Ok(())
     }
