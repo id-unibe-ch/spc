@@ -906,7 +906,8 @@ pub struct CreateArgs {
     /// Service offering of the service (name or sys_id)
     #[arg(long, value_name = "NAME")]
     pub offering: Option<String>,
-    /// Assignment group (name or sys_id)
+    /// Assignment group (name or sys_id), or "automatic" to keep the group ServiceNow derives
+    /// from the service; an explicit group is restored if ServiceNow routes the ticket elsewhere
     #[arg(long, value_name = "NAME")]
     pub group: Option<String>,
 }

@@ -6,7 +6,7 @@ use crossterm::event::{KeyCode, KeyEvent};
 use super::picker::{Item, Picker, PickerOutcome, TextInput};
 use crate::actions::{choice_labels, chosen, searched_noun, time_choice};
 use crate::change::TIME_INPUT_HINT;
-use crate::creation::{CreateDraft, CreateField, CreateForm};
+use crate::creation::{CreateDraft, CreateField, CreateForm, automatic_group_choice};
 use crate::resolution::FieldChoice;
 use crate::ticket::TicketKind;
 
@@ -86,12 +86,20 @@ impl CreateDialog {
             .unwrap_or_default()
     }
 
-    /// Sets the loaded form and preselects its defaults (e.g. the channel of cases).
+    /// Sets the loaded form and preselects its defaults (e.g. the channel of cases, the
+    /// automatic assignment group of incidents and cases).
     pub fn form_loaded(&mut self, form: CreateForm) {
         for field in form.offered() {
-            if self.draft.get(field).is_none()
-                && let Some(default) = form.default_choice(field)
-            {
+            if self.draft.get(field).is_some() {
+                continue;
+            }
+            let default =
+                if field == CreateField::AssignmentGroup && form.kind.routes_group_by_service() {
+                    Some(automatic_group_choice())
+                } else {
+                    form.default_choice(field)
+                };
+            if let Some(default) = default {
                 self.draft.set(field, Some(default));
             }
         }

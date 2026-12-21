@@ -435,6 +435,28 @@ pub fn default_work_note(kind: TicketKind, group: &Target) -> String {
     format!("Moving {} to {}", kind.noun(), group.label)
 }
 
+/// Picker label of the assignment group ServiceNow derives from the service.
+pub const AUTOMATIC_GROUP_LABEL: &str = "Automatic (from service)";
+
+/// Preview line announcing that an explicitly chosen group is restored after routing.
+pub fn enforced_group_notice(kind: TicketKind) -> String {
+    format!(
+        "If ServiceNow routes the {} to another group, spc moves it back with an automatic work note.",
+        kind.noun()
+    )
+}
+
+/// Work note sent with the update that restores the requested group after ServiceNow routed
+/// the record to `routed` (the group-change business rule requires one).
+pub fn rerouted_work_note(kind: TicketKind, routed: &FieldValue, requested: &Target) -> String {
+    format!(
+        "ServiceNow routed this {} to {} based on its service; moving it to {} as requested.",
+        kind.noun(),
+        routed.display(),
+        requested.label
+    )
+}
+
 /// Trims the note and rejects empty text, which the group-change business rule would refuse.
 pub fn normalize_work_note(note: &str) -> anyhow::Result<String> {
     let note = note.trim();

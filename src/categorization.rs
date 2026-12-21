@@ -3,8 +3,8 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::assignment::{
-    AssignmentField, AssignmentForm, AssignmentUpdate, FieldValue, Target, field_value, find_form,
-    parse_field, plain_value, text,
+    AUTOMATIC_GROUP_LABEL, AssignmentField, AssignmentForm, AssignmentUpdate, FieldValue, Target,
+    field_value, find_form, parse_field, plain_value, text,
 };
 use crate::ticket::TicketKind;
 
@@ -23,6 +23,10 @@ pub struct CategorizationUpdate {
     pub offering: Option<Target>,
     /// Assignment group, assignee, and the (always required) work note.
     pub assignment: AssignmentUpdate,
+    /// The group ServiceNow derives from the new service is accepted ("Automatic").
+    pub automatic_group: bool,
+    /// Explicitly chosen group to restore if ServiceNow routes the record elsewhere.
+    pub enforced_group: Option<Target>,
 }
 
 impl CategorizationUpdate {
@@ -37,7 +41,13 @@ impl CategorizationUpdate {
             service: (service.sys_id != form.service.value).then_some(service),
             offering: (offering.sys_id != form.offering.value).then_some(offering),
             assignment,
+            ..Self::default()
         }
+    }
+
+    /// Whether the service or offering changes, which lets ServiceNow route the group.
+    pub fn changes_service(&self) -> bool {
+        self.service.is_some() || self.offering.is_some()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -74,6 +84,17 @@ impl CategorizationUpdate {
                 form.offering.display(),
                 offering.label
             ));
+        }
+        if self.automatic_group {
+            lines.push(format!(
+                "Assignment group: {} → {AUTOMATIC_GROUP_LABEL}",
+                form.assignment.assignment_group.display()
+            ));
+        } else if let Some(group) = &self.enforced_group
+            && self.assignment.assignment_group.is_none()
+            && self.changes_service()
+        {
+            lines.push(format!("Assignment group: {} (kept)", group.label));
         }
         lines.extend(self.assignment.describe(&form.assignment));
         lines
@@ -263,6 +284,40 @@ mod tests {
             ]
         );
         assert!(normalize_work_note(" \n").is_err());
+    }
+
+    #[test]
+    fn describes_automatic_and_kept_groups_without_sending_them() {
+        let form = form();
+        let mut update = CategorizationUpdate::new(
+            &form,
+            target(SERVICE, "Cloud platforms"),
+            target(OTHER, "SWITCH Cloud"),
+            AssignmentUpdate::default(),
+        );
+        update.automatic_group = true;
+        assert_eq!(
+            update.describe(&form),
+            vec![
+                "Service offering: Microsoft Azure → SWITCH Cloud",
+                "Assignment group: ID - Git Support → Automatic (from service)",
+            ]
+        );
+        assert_eq!(
+            update.body(),
+            serde_json::json!({"service_offering": OTHER})
+        );
+
+        update.automatic_group = false;
+        update.enforced_group = Some(target(GROUP, "ID - Git Support"));
+        assert_eq!(
+            update.describe(&form)[1],
+            "Assignment group: ID - Git Support (kept)"
+        );
+        assert_eq!(
+            update.body(),
+            serde_json::json!({"service_offering": OTHER})
+        );
     }
 
     #[test]
