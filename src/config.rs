@@ -77,6 +77,37 @@ impl Default for DaemonConfig {
 #[serde(default)]
 struct File {
     daemon: DaemonSection,
+    update: UpdateConfig,
+}
+
+/// `[update]`: the check for newer spc releases.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default)]
+pub struct UpdateConfig {
+    pub check: bool,
+}
+
+impl Default for UpdateConfig {
+    fn default() -> Self {
+        Self { check: true }
+    }
+}
+
+impl UpdateConfig {
+    pub fn load() -> anyhow::Result<Self> {
+        Ok(load_file(&path()?)?.update)
+    }
+}
+
+fn load_file(path: &Path) -> anyhow::Result<File> {
+    if !path
+        .try_exists()
+        .with_context(|| format!("could not check configuration file {}", path.display()))?
+    {
+        return Ok(File::default());
+    }
+    confy::load_path(path)
+        .with_context(|| format!("could not load configuration file {}", path.display()))
 }
 
 #[derive(Debug, Default, Deserialize, Serialize)]
@@ -94,15 +125,7 @@ impl DaemonConfig {
     }
 
     fn load_from(path: &Path) -> anyhow::Result<Self> {
-        if !path
-            .try_exists()
-            .with_context(|| format!("could not check configuration file {}", path.display()))?
-        {
-            return Ok(Self::default());
-        }
-        let file: File = confy::load_path(path)
-            .with_context(|| format!("could not load configuration file {}", path.display()))?;
-        Self::from_section(file.daemon)
+        Self::from_section(load_file(path)?.daemon)
     }
 
     fn from_section(section: DaemonSection) -> anyhow::Result<Self> {
@@ -176,6 +199,17 @@ mod tests {
         );
         assert!(!config.notify.updated && !config.notify.watched);
         assert!(config.notify.reply && config.notify.new_in_group && config.notify.assigned_to_me);
+    }
+
+    #[test]
+    fn reads_update_section() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        assert!(load_file(&path).unwrap().update.check);
+        std::fs::write(&path, "[daemon]\npoll_interval = 5\n").unwrap();
+        assert!(load_file(&path).unwrap().update.check);
+        std::fs::write(&path, "[update]\ncheck = false\n").unwrap();
+        assert!(!load_file(&path).unwrap().update.check);
     }
 
     #[test]

@@ -114,6 +114,8 @@ pub enum Message {
         result: anyhow::Result<()>,
         notes: Vec<Note>,
     },
+    /// A newer spc release exists.
+    UpdateAvailable(String),
 }
 
 pub fn kind_label(kind: TicketKind) -> String {
@@ -1648,6 +1650,18 @@ impl App {
                 result,
                 notes,
             } => self.action_done(kind, number, result, notes),
+            Message::UpdateAvailable(text) => self.update_available(text),
+        }
+    }
+
+    /// Joins an existing warning (e.g. the portal build) instead of replacing it.
+    fn update_available(&mut self, text: String) {
+        match &mut self.status {
+            Some(Note::Warning(warning)) => {
+                warning.push_str("; ");
+                warning.push_str(&text);
+            }
+            _ => self.warn(text),
         }
     }
 

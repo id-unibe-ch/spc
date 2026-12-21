@@ -25,6 +25,8 @@ const BUS_RESYNC: Duration = Duration::from_secs(300);
 /// Events often come in bursts (several fields saved one after another).
 const DEBOUNCE: Duration = Duration::from_secs(2);
 const MAX_RETRY: Duration = Duration::from_secs(300);
+/// How often the release check runs; it queries GitHub at most once a day (cached).
+const UPDATE_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 
 #[derive(Debug, Args)]
 pub struct DaemonCommand {
@@ -105,6 +107,7 @@ impl DaemonCommand {
             user.name(),
             daemon.groups.len()
         ));
+        let updates = tokio::spawn(watch_updates());
         daemon.refresh(&daemon.config.kinds.clone()).await?;
 
         let result = daemon.watch().await;
@@ -117,7 +120,23 @@ impl DaemonCommand {
             )
             .await;
         }
+        updates.abort();
         result
+    }
+}
+
+/// Logs and notifies once per newer spc release.
+async fn watch_updates() {
+    let mut notified = None;
+    loop {
+        if let Some(update) = crate::update::check().await
+            && notified.as_ref() != Some(&update.latest)
+        {
+            log(&format!("warning: {update}"));
+            let _ = notifier::show("spc update available".to_owned(), update.to_string()).await;
+            notified = Some(update.latest);
+        }
+        tokio::time::sleep(UPDATE_INTERVAL).await;
     }
 }
 

@@ -24,15 +24,28 @@ mod saved_lists;
 mod seen;
 mod ticket;
 mod ui;
+mod update;
 mod watch;
+
+use std::io::IsTerminal;
 
 use clap::Parser;
 
-use crate::cli::Cli;
+use crate::cli::{Cli, Command};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     instance::set_ignore_version(cli.ignore_version);
-    cli.command.run().await
+    // The TUI and the daemon report newer releases themselves.
+    let update = (!matches!(cli.command, Command::Ui(_) | Command::Daemon(_))
+        && std::io::stderr().is_terminal())
+    .then(update::spawn);
+    let result = cli.command.run().await;
+    if let Some(handle) = update
+        && let Some(update) = update::finish(handle).await
+    {
+        eprintln!("warning: {update}");
+    }
+    result
 }

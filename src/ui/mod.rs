@@ -78,11 +78,17 @@ async fn run_app(
     let build_warning = client
         .compatibility()
         .and_then(|compatibility| compatibility.message(crate::instance::ignore_version()));
+    let update_tx = tx.clone();
     let mut app = App::new(client, tx, user, graphics);
     app.start();
     if let Some(warning) = build_warning {
         app.warn(warning);
     }
+    tokio::spawn(async move {
+        if let Some(update) = crate::update::check().await {
+            let _ = update_tx.send(Message::UpdateAvailable(update.to_string()));
+        }
+    });
 
     loop {
         terminal.draw(|frame| render::draw(frame, &mut app, theme))?;

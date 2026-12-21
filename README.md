@@ -359,6 +359,20 @@ To see the build yourself, open the portal's `/login.do` page source and
 search for `g_builddate`. The REST APIs `spc` uses are pinned to fixed versions
 (`/api/now/v2/table`, `/api/now/v1/attachment`, `/api/sn_chg_rest/v1/change`).
 
+#### Update check
+
+`spc` asks GitHub at most once a day for the latest
+[release](https://github.com/id-unibe-ch/spc/releases) (cached in
+`$XDG_STATE_HOME/spc/update.json`) and, when a newer one exists, warns on
+stderr after the command (only in a terminal), in the TUI's status bar, and
+with one desktop notification from `spc daemon`. A failed check is silent.
+Turn it off in `spc/config.toml`:
+
+```toml
+[update]
+check = false
+```
+
 ### Work on changes
 
 Change requests (`CHG…`) follow a process (New → Assess → Authorize →
