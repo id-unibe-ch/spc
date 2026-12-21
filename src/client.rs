@@ -2379,6 +2379,7 @@ mod tests {
                 work_note: Some("Recategorized".into()),
                 ..AssignmentUpdate::default()
             },
+            ..CategorizationUpdate::default()
         };
         let client = client(&server);
 

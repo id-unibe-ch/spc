@@ -297,6 +297,12 @@ spc incident resolve INC0012345
 
 Before an update is sent, `spc` shows you a preview and asks you to confirm. Work notes are internal; replies are visible to the customer. For notes and replies, your editor opens so you can write comfortably.
 
+ServiceNow assigns incidents and cases to a group based on their service. When
+you `categorize` or `create` one, pick **Automatic (from service)** (the default
+when the service changes) to accept that group. If you pick a group yourself,
+`spc` moves the ticket back to it when ServiceNow routes it elsewhere, adding an
+automatic work note. ServiceNow may still email the group it routed to.
+
 Incident tasks (`TASK…`) hand part of an incident to another group. `spc task`
 offers `list`, `show`, `work-note`, `assignment-group`, `assigned-to`, and
 `resolve`; resolving a task asks for a closing state (Closed Complete,

@@ -2629,6 +2629,8 @@ mod tests {
             _ => false,
         })
         .await;
+        // "Automatic (from service)" is preselected; pick the explicit group below it.
+        app.handle(key(KeyCode::Down));
         app.handle(key(KeyCode::Enter));
         for _ in group..rows.len() {
             app.handle(key(KeyCode::Down));

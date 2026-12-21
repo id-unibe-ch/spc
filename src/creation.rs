@@ -8,7 +8,10 @@ use pulldown_cmark::{Event, Options, Parser, html};
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::assignment::{FieldValue, field_value, find_new_form, literal_qualifier, text};
+use crate::assignment::{
+    AUTOMATIC_GROUP_LABEL, FieldValue, Target, enforced_group_notice, field_value, find_new_form,
+    literal_qualifier, text,
+};
 use crate::change::{CHANGE_TYPES, ensure_order, is_api_time};
 use crate::images::is_valid_sys_id;
 use crate::journal::quote;
@@ -376,6 +379,7 @@ impl CreateDraft {
 
         let mut missing = Vec::new();
         let mut fields = Vec::new();
+        let mut automatic_group = false;
         for field in form.offered() {
             let value = match field {
                 CreateField::ShortDescription => {
@@ -388,6 +392,20 @@ impl CreateDraft {
                         plain(description)
                     }
                 }),
+                CreateField::AssignmentGroup
+                    if self
+                        .get(field)
+                        .is_some_and(|value| value.value == AUTOMATIC_GROUP) =>
+                {
+                    if !form.kind.routes_group_by_service() {
+                        bail!(
+                            "{}s do not derive the assignment group from the service",
+                            form.kind.noun()
+                        );
+                    }
+                    automatic_group = true;
+                    continue;
+                }
                 _ => self.get(field).cloned(),
             };
             match value {
@@ -436,7 +454,19 @@ impl CreateDraft {
                 })
                 .collect(),
             links: Vec::new(),
+            automatic_group,
         })
+    }
+}
+
+/// Value of the assignment group choice that leaves the group to ServiceNow's service routing.
+pub const AUTOMATIC_GROUP: &str = "automatic";
+
+/// The "Automatic (from service)" assignment group choice.
+pub fn automatic_group_choice() -> FieldChoice {
+    FieldChoice {
+        value: AUTOMATIC_GROUP.to_owned(),
+        label: AUTOMATIC_GROUP_LABEL.to_owned(),
     }
 }
 
@@ -506,9 +536,25 @@ pub struct CreateRequest {
     defaults: Vec<(String, FieldChoice)>,
     /// Reference fields set by `spc` itself (e.g. the incident of a new task), with a label.
     links: Vec<(&'static str, String, FieldChoice)>,
+    /// No group is sent; ServiceNow derives it from the service.
+    automatic_group: bool,
 }
 
 impl CreateRequest {
+    /// The explicitly chosen group ServiceNow may route away from based on the service.
+    pub fn enforced_group(&self) -> Option<Target> {
+        if !self.kind.routes_group_by_service() {
+            return None;
+        }
+        self.fields
+            .iter()
+            .find(|(field, _)| *field == CreateField::AssignmentGroup)
+            .map(|(_, value)| Target {
+                sys_id: value.value.clone(),
+                label: value.label().to_owned(),
+            })
+    }
+
     /// Sets reference field `name` (shown as `label`) to the record `sys_id` (shown as `display`).
     pub fn link(
         &mut self,
@@ -592,8 +638,17 @@ impl CreateRequest {
                 _ => lines.push(format!("  {}: {}", self.label(*field), value.label())),
             }
         }
+        if self.automatic_group {
+            lines.push(format!(
+                "  {}: {AUTOMATIC_GROUP_LABEL}",
+                self.label(CreateField::AssignmentGroup)
+            ));
+        }
         for (_, value) in &self.defaults {
             lines.push(format!("  {}", value.label));
+        }
+        if self.enforced_group().is_some() {
+            lines.push(format!("  {}", enforced_group_notice(self.kind)));
         }
         if let Some(description) = &self.description_preview {
             lines.push(format!("  {}:", self.label(CreateField::Description)));
@@ -612,6 +667,16 @@ pub struct CreatedTicket {
 }
 
 impl CreatedTicket {
+    /// A stored field returned in the creation response.
+    pub fn field(&self, name: &str) -> Option<&FieldValue> {
+        self.fields.get(name)
+    }
+
+    /// Replaces a stored value after a follow-up update changed it.
+    pub fn set_field(&mut self, name: &str, value: FieldValue) {
+        self.fields.insert(name.to_owned(), value);
+    }
+
     /// Requested values that ServiceNow stored differently (e.g. reset by a business rule).
     pub fn differences(&self, request: &CreateRequest) -> Vec<String> {
         request
@@ -885,6 +950,27 @@ pub(crate) mod tests {
         draft.set(CreateField::Offering, Some(choice(&id(5), "Printing")));
         draft.set(CreateField::AssignmentGroup, Some(choice(&id(6), "Desk")));
         draft
+    }
+
+    #[test]
+    fn automatic_group_is_not_sent_and_explicit_groups_are_enforced() {
+        let form = parse_create_form(INCIDENT_FORM.as_bytes(), TicketKind::Incident).unwrap();
+        assert!(form.required(CreateField::AssignmentGroup));
+        let mut draft = incident_draft();
+        let explicit = draft.request(&form).unwrap();
+        assert_eq!(
+            explicit.enforced_group().map(|group| group.sys_id),
+            Some(id(6))
+        );
+        assert!(explicit.describe().contains("spc moves it back"));
+
+        draft.set(CreateField::AssignmentGroup, Some(automatic_group_choice()));
+        let automatic = draft.request(&form).unwrap();
+        assert!(automatic.body().get("assignment_group").is_none());
+        assert_eq!(automatic.enforced_group(), None);
+        let preview = automatic.describe();
+        assert!(preview.contains("Assignment group: Automatic (from service)"));
+        assert!(!preview.contains("spc moves it back"));
     }
 
     #[test]

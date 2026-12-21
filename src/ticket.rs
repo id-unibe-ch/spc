@@ -221,6 +221,12 @@ impl TicketKind {
         matches!(self, Self::Incident | Self::UniBeCase)
     }
 
+    /// Whether ServiceNow routes the record to an assignment group derived from its service, so
+    /// "Automatic" is offered and an explicitly chosen group is restored if it is overridden.
+    pub fn routes_group_by_service(self) -> bool {
+        matches!(self, Self::Incident | Self::UniBeCase)
+    }
+
     /// Whether description images and attachments are shown.
     pub fn supports_images(self) -> bool {
         matches!(

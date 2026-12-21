@@ -10,9 +10,10 @@ use anyhow::{Context, bail};
 
 use crate::activity::{ActivityEntry, parse_journal};
 use crate::assignment::{
-    AssignmentForm, AssignmentUpdate, Choice, Target, assignee_update, default_work_note, find_me,
-    group_update, normalize_work_note, picker_items, required_picker_items, selected_target,
-    with_current,
+    AUTOMATIC_GROUP_LABEL, AssignmentForm, AssignmentUpdate, Choice, FieldValue, Target,
+    UpdatedAssignment, assignee_update, default_work_note, enforced_group_notice, find_me,
+    group_update, normalize_work_note, picker_items, required_picker_items, rerouted_work_note,
+    selected_target, with_current,
 };
 use crate::categorization::{self, CategorizationUpdate};
 use crate::change::{
@@ -21,7 +22,8 @@ use crate::change::{
 };
 use crate::client::ServiceNowClient;
 use crate::creation::{
-    CreateDraft, CreateField, CreateForm, CreateRequest, CreatedTicket, find_choice,
+    AUTOMATIC_GROUP, CreateDraft, CreateField, CreateForm, CreateRequest, CreatedTicket,
+    automatic_group_choice, find_choice,
 };
 use crate::description::description_markdown;
 use crate::editor::CommentStyle;
@@ -423,27 +425,55 @@ pub async fn categorize(
         .await
         .context("could not load assignment groups")?;
     let groups = with_current(groups, group_field);
-    let Some(group) = pick_required(ui, "Assignment group", &groups, &group_field.value).await?
-    else {
+    // A new service lets ServiceNow route the record; "Automatic" accepts that group.
+    let automatic_offered = kind.routes_group_by_service()
+        && (service.sys_id != form.service.value || offering.sys_id != form.offering.value);
+    if groups.is_empty() && !automatic_offered {
+        bail!("there is no assignment group to choose from");
+    }
+    let (mut labels, mut default) = required_picker_items(&groups, &group_field.value);
+    if automatic_offered {
+        labels.insert(0, AUTOMATIC_GROUP_LABEL.to_owned());
+        default = 0;
+    }
+    let Some(index) = ui.pick("Assignment group", labels, default).await? else {
         return Ok(());
     };
-    let valid_users =
-        if group.sys_id == group_field.value || form.assignment.assigned_to.value.is_empty() {
-            None
-        } else {
-            Some(
-                client
-                    .assignable_users(&form.assignment.assigned_to.qualifier, &group.sys_id)
-                    .await
-                    .context("could not check the assignee against the new group")?,
-            )
-        };
-    let assignment = group_update(&form.assignment, group, valid_users.as_deref());
+    let group = match index.checked_sub(usize::from(automatic_offered)) {
+        None => None,
+        Some(index) => Some(
+            groups
+                .get(index)
+                .map(Target::from_choice)
+                .context("invalid selection")?,
+        ),
+    };
+    let enforced_group = group.clone().filter(|_| automatic_offered);
+    let assignment = match group {
+        None => AssignmentUpdate::default(),
+        Some(group) => {
+            let valid_users = if group.sys_id == group_field.value
+                || form.assignment.assigned_to.value.is_empty()
+            {
+                None
+            } else {
+                Some(
+                    client
+                        .assignable_users(&form.assignment.assigned_to.qualifier, &group.sys_id)
+                        .await
+                        .context("could not check the assignee against the new group")?,
+                )
+            };
+            group_update(&form.assignment, group, valid_users.as_deref())
+        }
+    };
     if assignment.assigned_to.is_some() {
         ensure_editable(&number, form.assignment.assigned_to.readonly, "assignee")?;
     }
 
     let mut update = CategorizationUpdate::new(&form, service, offering, assignment);
+    update.automatic_group = enforced_group.is_none() && automatic_offered;
+    update.enforced_group = enforced_group;
     if update.is_empty() {
         ui.info("No change.".to_owned());
         return Ok(());
@@ -471,18 +501,45 @@ pub async fn categorize(
     for line in update.describe(&form) {
         preview.push_str(&format!("\n  {line}"));
     }
+    if update.enforced_group.is_some() {
+        preview.push_str(&format!("\n  {}", enforced_group_notice(kind)));
+    }
     if !ui.confirm(preview, "Apply this change?").await? {
         ui.info("Cancelled.".to_owned());
         return Ok(());
     }
-    let updated = client
+    let mut updated = client
         .update_categorization(kind, &form.assignment.sys_id, &update)
         .await?;
     let number = if updated.number.is_empty() {
-        &number
+        number
     } else {
-        &updated.number
+        updated.number.clone()
     };
+    if let Some(group) = &update.enforced_group
+        && updated.assignment_group.value != group.sys_id
+    {
+        let assignee = update.assignment.assigned_to.clone().unwrap_or(Target {
+            sys_id: form.assignment.assigned_to.value.clone(),
+            label: form.assignment.assigned_to.display().to_owned(),
+        });
+        let assignee = (assignee.sys_id != updated.assigned_to.value).then_some(assignee);
+        if let Some(restored) = enforce_group(
+            client,
+            kind,
+            &form.assignment.sys_id,
+            &number,
+            group,
+            assignee,
+            &updated.assignment_group,
+            ui,
+        )
+        .await
+        {
+            updated.assignment_group = restored.assignment_group;
+            updated.assigned_to = restored.assigned_to;
+        }
+    }
     ui.info(
         [
             format!("Updated {number}:"),
@@ -499,6 +556,45 @@ pub async fn categorize(
         ));
     }
     Ok(())
+}
+
+/// Moves a record back to `group` (and `assignee`) after ServiceNow routed it to `routed`
+/// because of its service, with a generated work note. Failures only warn: the main change
+/// already succeeded.
+#[allow(clippy::too_many_arguments)]
+async fn enforce_group(
+    client: &ServiceNowClient,
+    kind: TicketKind,
+    sys_id: &str,
+    number: &str,
+    group: &Target,
+    assignee: Option<Target>,
+    routed: &FieldValue,
+    ui: &mut impl Interaction,
+) -> Option<UpdatedAssignment> {
+    let update = AssignmentUpdate {
+        assignment_group: Some(group.clone()),
+        assigned_to: assignee,
+        work_note: Some(rerouted_work_note(kind, routed, group)),
+    };
+    match client.update_assignment(kind, sys_id, &update).await {
+        Ok(updated) => {
+            ui.info(format!(
+                "ServiceNow routed {number} to {}; moved it back to {} with a work note.",
+                routed.display(),
+                group.label
+            ));
+            Some(updated)
+        }
+        Err(error) => {
+            ui.warn(format!(
+                "ServiceNow routed {number} to {}; could not move it back to {}: {error:#}",
+                routed.display(),
+                group.label
+            ));
+            None
+        }
+    }
 }
 
 pub async fn add_journal(
@@ -1311,7 +1407,11 @@ async fn prepare_create(
                 choose_time(ui, &label, required, argument.as_deref(), start.as_deref()).await?
             }
             CreateField::Offering if draft.get(CreateField::Service).is_none() => continue,
-            CreateField::AssignedTo if draft.get(CreateField::AssignmentGroup).is_none() => {
+            CreateField::AssignedTo
+                if draft
+                    .get(CreateField::AssignmentGroup)
+                    .is_none_or(|group| group.value == AUTOMATIC_GROUP) =>
+            {
                 continue;
             }
             _ => {
@@ -1319,6 +1419,10 @@ async fn prepare_create(
                 let default = input
                     .prefill
                     .default_for(field, &options)
+                    .or_else(|| {
+                        (field == CreateField::AssignmentGroup && kind.routes_group_by_service())
+                            .then(|| AUTOMATIC_GROUP.to_owned())
+                    })
                     .or_else(|| form.default_choice(field).map(|choice| choice.value));
                 choose(
                     ui,
@@ -1362,12 +1466,32 @@ pub async fn submit_create(
     if !ui.confirm(request.describe(), &prompt).await? {
         return cancelled(ui);
     }
-    let created = client.create(request).await?;
+    let mut created = client.create(request).await?;
     ui.info(format!(
         "Created {} {}.",
         request.kind.noun(),
         created.number
     ));
+    if let Some(group) = request.enforced_group()
+        && let Some(routed) = created.field(CreateField::AssignmentGroup.name()).cloned()
+        && routed.value != group.sys_id
+        && let Some(restored) = enforce_group(
+            client,
+            request.kind,
+            &created.sys_id,
+            &created.number,
+            &group,
+            None,
+            &routed,
+            ui,
+        )
+        .await
+    {
+        created.set_field(
+            CreateField::AssignmentGroup.name(),
+            restored.assignment_group,
+        );
+    }
     for difference in created.differences(request) {
         ui.warn(format!(
             "ServiceNow changed the requested value. {difference}"
@@ -1401,10 +1525,24 @@ pub async fn field_options(
                 .context("choose a service first")?;
             client.service_offerings(&service.value).await
         }
-        CreateField::AssignmentGroup => client.assignment_groups(form.group_qualifier()).await,
+        CreateField::AssignmentGroup => {
+            let groups = client
+                .assignment_groups(form.group_qualifier())
+                .await
+                .with_context(|| format!("could not load the {label} list"))?;
+            let automatic = form
+                .kind
+                .routes_group_by_service()
+                .then(automatic_group_choice);
+            return Ok(automatic
+                .into_iter()
+                .chain(groups.iter().map(field_choice))
+                .collect());
+        }
         CreateField::AssignedTo => {
             let group = draft
                 .get(CreateField::AssignmentGroup)
+                .filter(|group| group.value != AUTOMATIC_GROUP)
                 .context("choose an assignment group first")?;
             client
                 .assignable_users(form.user_qualifier(), &group.value)
@@ -2171,7 +2309,7 @@ mod tests {
         // Short description typed, service left empty, group picked, preview declined.
         let mut ui = Scripted {
             inputs: [Some("Printer jam".to_owned())].into(),
-            picks: [Some(0), Some(0)].into(),
+            picks: [Some(0), Some(1)].into(),
             confirms: [false].into(),
             ..Scripted::default()
         };
@@ -2212,7 +2350,7 @@ mod tests {
 
         let mut ui = Scripted {
             inputs: [Some("Printer jam".to_owned())].into(),
-            picks: [Some(0), Some(0)].into(),
+            picks: [Some(0), Some(1)].into(),
             confirms: [true].into(),
             ..Scripted::default()
         };
@@ -2595,6 +2733,83 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn submit_create_moves_a_rerouted_ticket_back_with_a_work_note() {
+        use crate::creation::parse_create_form;
+        use crate::creation::tests::{INCIDENT_FORM, id, incident_draft};
+        let form = parse_create_form(INCIDENT_FORM.as_bytes(), TicketKind::Incident).unwrap();
+        let request = incident_draft().request(&form).unwrap();
+        for status in [200, 403] {
+            let mut server = Server::new_async().await;
+            let _post = server
+                .mock("POST", "/api/now/table/incident")
+                .match_query(Matcher::Any)
+                .with_body(format!(
+                    r#"{{"result":{{"sys_id":"{}","number":"INC0000042","assignment_group":{{"value":"{}","display_value":"Workplace Support"}}}}}}"#,
+                    id(9),
+                    id(7)
+                ))
+                .create_async()
+                .await;
+            let patch_body = if status == 200 {
+                format!(
+                    r#"{{"result":{{"number":"INC0000042","assignment_group":{{"value":"{}","display_value":"Desk"}}}}}}"#,
+                    id(6)
+                )
+            } else {
+                r#"{"error":{"message":"denied"}}"#.to_owned()
+            };
+            let patch = server
+                .mock("PATCH", format!("/api/now/table/incident/{}", id(9)).as_str())
+                .match_query(Matcher::Any)
+                .match_body(Matcher::Json(serde_json::json!({
+                    "assignment_group": id(6),
+                    "work_notes": "ServiceNow routed this incident to Workplace Support based on its service; moving it to Desk as requested.",
+                })))
+                .with_status(status)
+                .with_body(patch_body)
+                .expect(1)
+                .create_async()
+                .await;
+            let mut ui = Scripted {
+                confirms: [true].into(),
+                ..Scripted::default()
+            };
+
+            let created = submit_create(&client(&server), &request, &mut ui)
+                .await
+                .unwrap()
+                .unwrap();
+
+            patch.assert_async().await;
+            let stored = created.field("assignment_group").unwrap();
+            let changed = ui
+                .shown
+                .iter()
+                .any(|s| s.contains("ServiceNow changed the requested value"));
+            if status == 200 {
+                assert_eq!(stored.value, id(6));
+                assert!(!changed, "{:?}", ui.shown);
+                assert!(
+                    ui.shown.iter().any(|s| s
+                        .contains("routed INC0000042 to Workplace Support; moved it back to Desk")),
+                    "{:?}",
+                    ui.shown
+                );
+            } else {
+                assert_eq!(stored.value, id(7));
+                assert!(changed, "{:?}", ui.shown);
+                assert!(
+                    ui.shown
+                        .iter()
+                        .any(|s| s.contains("could not move it back to Desk")),
+                    "{:?}",
+                    ui.shown
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn create_incident_from_case_prefills_posts_and_links_the_case() {
         for status in [200, 403] {
             let (server, mocks) = case_server(status).await;
@@ -2602,7 +2817,7 @@ mod tests {
             let mut ui = Scripted {
                 inputs: [Some("Printer".to_owned())].into(),
                 texts: [Some("Tray 2".to_owned())].into(),
-                picks: [Some(0), Some(1)].into(),
+                picks: [Some(0), Some(2)].into(),
                 confirms: [true].into(),
                 ..Scripted::default()
             };
@@ -2619,7 +2834,8 @@ mod tests {
             assert!(
                 ui.shown
                     .iter()
-                    .any(|s| s.contains(r#"["Alpha", "Desk"] default 1"#)),
+                    .any(|s| s
+                        .contains(r#"["Automatic (from service)", "Alpha", "Desk"] default 2"#)),
                 "{:?}",
                 ui.shown
             );
