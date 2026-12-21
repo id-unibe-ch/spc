@@ -17,6 +17,8 @@ pub enum TicketKind {
     Change,
     /// A task of a change request (`CTASK…`), assigned to another group.
     ChangeTask,
+    /// A problem (`PRB…`); read-only in `spc` (see [`TicketKind::read_only`]).
+    Problem,
 }
 
 /// How a kind is resolved.
@@ -57,12 +59,13 @@ impl ListedTicket {
 pub const WATCHER_FIELDS: [&str; 2] = ["watch_list", "work_notes_list"];
 
 impl TicketKind {
-    pub const ALL: [TicketKind; 5] = [
+    pub const ALL: [TicketKind; 6] = [
         Self::Incident,
         Self::UniBeCase,
         Self::IncidentTask,
         Self::Change,
         Self::ChangeTask,
+        Self::Problem,
     ];
 
     pub fn table(self) -> &'static str {
@@ -72,6 +75,7 @@ impl TicketKind {
             Self::IncidentTask => "incident_task",
             Self::Change => "change_request",
             Self::ChangeTask => "change_task",
+            Self::Problem => "problem",
         }
     }
 
@@ -96,6 +100,7 @@ impl TicketKind {
             Self::IncidentTask => "incident task",
             Self::Change => "change",
             Self::ChangeTask => "change task",
+            Self::Problem => "problem",
         }
     }
 
@@ -106,6 +111,7 @@ impl TicketKind {
             Self::IncidentTask => "incident tasks",
             Self::Change => "changes",
             Self::ChangeTask => "change tasks",
+            Self::Problem => "problems",
         }
     }
 
@@ -117,6 +123,7 @@ impl TicketKind {
             Self::IncidentTask => "task",
             Self::Change => "change",
             Self::ChangeTask => "change-task",
+            Self::Problem => "problem",
         }
     }
 
@@ -139,6 +146,30 @@ impl TicketKind {
                 field: "close_code",
                 state: "3",
             },
+            // Never used: problems are read-only.
+            Self::Problem => ResolutionStyle::CloseState(&[]),
+        }
+    }
+
+    /// Whether `spc` refuses every create and update of the kind. Problems are only listed and
+    /// shown: wrong changes notify many people.
+    pub fn read_only(self) -> bool {
+        matches!(self, Self::Problem)
+    }
+
+    /// Fails for read-only kinds; every create and update goes through this check.
+    pub fn ensure_writable(self) -> anyhow::Result<()> {
+        if self.read_only() {
+            bail!("{} are read-only in spc", self.plural());
+        }
+        Ok(())
+    }
+
+    /// Raw `state` value of a new record.
+    pub fn new_state(self) -> &'static str {
+        match self {
+            Self::Problem => "101",
+            _ => "1",
         }
     }
 
@@ -162,12 +193,12 @@ impl TicketKind {
 
     /// Whether description images and attachments are shown.
     pub fn supports_images(self) -> bool {
-        matches!(self, Self::Incident | Self::UniBeCase)
+        matches!(self, Self::Incident | Self::UniBeCase | Self::Problem)
     }
 
     /// Whether records are resolved or closed with `resolve` (changes use transitions).
     pub fn supports_resolve(self) -> bool {
-        !matches!(self, Self::Change)
+        !matches!(self, Self::Change | Self::Problem)
     }
 
     /// Whether the record follows the change process: state transitions, actual start and
@@ -183,7 +214,7 @@ impl TicketKind {
 
     /// Whether records are created on their own (tasks are created from their parent).
     pub fn supports_create(self) -> bool {
-        self.parent().is_none()
+        self.parent().is_none() && !self.read_only()
     }
 
     /// Final states besides the resolved one that the resolution form does not mark as
@@ -200,7 +231,7 @@ impl TicketKind {
         match self {
             Self::IncidentTask => Some((Self::Incident, "incident")),
             Self::ChangeTask => Some((Self::Change, "change_request")),
-            Self::Incident | Self::UniBeCase | Self::Change => None,
+            Self::Incident | Self::UniBeCase | Self::Change | Self::Problem => None,
         }
     }
 
@@ -209,13 +240,14 @@ impl TicketKind {
         match self {
             Self::Incident => Some(Self::IncidentTask),
             Self::Change => Some(Self::ChangeTask),
-            Self::UniBeCase | Self::IncidentTask | Self::ChangeTask => None,
+            Self::UniBeCase | Self::IncidentTask | Self::ChangeTask | Self::Problem => None,
         }
     }
 
-    /// Whether `show` adds the close notes (and for changes the plans) as sections.
+    /// Whether `show` adds the close notes (for changes the plans, for problems the cause,
+    /// workaround, and fix) as sections.
     pub fn shows_close_sections(self) -> bool {
-        matches!(self, Self::Change | Self::ChangeTask)
+        matches!(self, Self::Change | Self::ChangeTask | Self::Problem)
     }
 
     /// Fields asked for when creating a record, in prompt order.
@@ -254,6 +286,7 @@ impl TicketKind {
                 CreateField::PlannedStart,
                 CreateField::PlannedEnd,
             ],
+            Self::Problem => &[],
         }
     }
 
@@ -276,13 +309,14 @@ impl TicketKind {
                 field,
                 CreateField::ChangeType | CreateField::ShortDescription | CreateField::Description
             ),
+            Self::Problem => false,
         }
     }
 
     /// Reference field linking a record to its incident (task parent, case and change link).
     pub fn incident_field(self) -> Option<&'static str> {
         match self {
-            Self::Incident | Self::ChangeTask => None,
+            Self::Incident | Self::ChangeTask | Self::Problem => None,
             Self::UniBeCase | Self::IncidentTask => Some("incident"),
             Self::Change => Some("u_incident_chg"),
         }
@@ -293,16 +327,25 @@ impl TicketKind {
         matches!(self, Self::UniBeCase).then_some("change")
     }
 
+    /// Reference field linking a record to a problem (only incidents have one).
+    pub fn problem_field(self) -> Option<&'static str> {
+        matches!(self, Self::Incident).then_some("problem_id")
+    }
+
     /// Fields loaded for `show` in addition to the common ones.
     pub fn detail_fields(self) -> &'static str {
         match self {
-            Self::Incident | Self::IncidentTask => "",
+            Self::Incident => "problem_id",
+            Self::IncidentTask => "",
             Self::UniBeCase => "change",
             Self::Change => {
                 "type,phase,approval,risk,cmdb_ci,requested_by,u_change_manager,start_date,end_date,work_start,work_end,justification,implementation_plan,backout_plan,test_plan,risk_impact_analysis,close_code,close_notes,conflict_status,u_incident_chg"
             }
             Self::ChangeTask => {
                 "change_request,change_task_type,planned_start_date,planned_end_date,on_hold,on_hold_reason,close_code,close_notes"
+            }
+            Self::Problem => {
+                "cmdb_ci,known_error,resolution_code,cause_notes,workaround,fix_notes,close_notes"
             }
         }
     }
@@ -314,7 +357,7 @@ impl TicketKind {
 
     pub fn create_description_field(self) -> &'static str {
         match self {
-            Self::Incident | Self::UniBeCase | Self::Change => "u_description_html",
+            Self::Incident | Self::UniBeCase | Self::Change | Self::Problem => "u_description_html",
             Self::IncidentTask | Self::ChangeTask => "description",
         }
     }
@@ -464,12 +507,23 @@ pub struct Ticket {
         skip_serializing_if = "Option::is_none"
     )]
     pub change_request: Option<Reference>,
-    /// Change request fields (close code and notes also of change tasks); empty otherwise.
+    /// The problem of an incident.
+    #[serde(
+        default,
+        deserialize_with = "optional_reference",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub problem_id: Option<Reference>,
+    /// Change request fields (close code and notes also of change tasks, configuration item
+    /// and close notes also of problems); empty otherwise.
     #[serde(flatten)]
     pub change_details: ChangeDetails,
     /// Change task fields; empty for other kinds.
     #[serde(flatten)]
     pub change_task: ChangeTaskDetails,
+    /// Problem fields; empty for other kinds.
+    #[serde(flatten)]
+    pub problem: ProblemDetails,
     /// Journal text, only used as a fallback source for the activity timeline.
     #[serde(default, deserialize_with = "nullable_string", skip_serializing)]
     pub comments_and_work_notes: String,
@@ -676,12 +730,52 @@ pub struct ChangeTaskDetails {
     pub on_hold_reason: String,
 }
 
+/// Fields only problems have (display values); empty ones are omitted from JSON.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ProblemDetails {
+    #[serde(
+        default,
+        deserialize_with = "flag",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub known_error: bool,
+    #[serde(
+        default,
+        deserialize_with = "nullable_string",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub resolution_code: String,
+    #[serde(
+        default,
+        deserialize_with = "nullable_string",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub cause_notes: String,
+    #[serde(
+        default,
+        deserialize_with = "nullable_string",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub workaround: String,
+    #[serde(
+        default,
+        deserialize_with = "nullable_string",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub fix_notes: String,
+}
+
 /// Records linked to a ticket: an incident's tasks, case, and changes; the incident of a
-/// task, case, or change; the change of a case or change task; the cases and tasks of a change.
+/// task, case, or change; the change of a case or change task; the cases and tasks of a change;
+/// the problem of an incident and the incidents of a problem.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
 pub struct Related {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub incident: Option<TicketSummary>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub incidents: Vec<TicketSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub problem: Option<TicketSummary>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub case: Option<TicketSummary>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -705,6 +799,8 @@ impl Related {
     pub fn rows(&self) -> Vec<(TicketKind, &TicketSummary)> {
         let mut rows = Vec::new();
         rows.extend(self.incident.iter().map(|row| (TicketKind::Incident, row)));
+        rows.extend(self.incidents.iter().map(|row| (TicketKind::Incident, row)));
+        rows.extend(self.problem.iter().map(|row| (TicketKind::Problem, row)));
         rows.extend(self.case.iter().map(|row| (TicketKind::UniBeCase, row)));
         rows.extend(self.cases.iter().map(|row| (TicketKind::UniBeCase, row)));
         rows.extend(self.change.iter().map(|row| (TicketKind::Change, row)));
@@ -746,15 +842,16 @@ pub fn normalize_number(kind: TicketKind, number: &str) -> anyhow::Result<&str> 
 }
 
 /// Fields whose raw value is kept when a record is requested with `sysparm_display_value=all`.
-const RAW_FIELDS: [&str; 4] = [
+const RAW_FIELDS: [&str; 5] = [
     "sys_updated_on",
     "sys_updated_by",
     "u_customer_reply_pending",
     "on_hold",
+    "known_error",
 ];
 
 /// Reference fields of [`Ticket`] and [`TicketSummary`]; other objects with a `link` are too.
-const REFERENCE_FIELDS: [&str; 12] = [
+const REFERENCE_FIELDS: [&str; 13] = [
     "assignment_group",
     "assigned_to",
     "caller_id",
@@ -767,6 +864,7 @@ const REFERENCE_FIELDS: [&str; 12] = [
     "u_competence_center",
     "incident",
     "change_request",
+    "problem_id",
 ];
 
 /// Flattens a record requested with `sysparm_display_value=all` (`{display_value, value}` per

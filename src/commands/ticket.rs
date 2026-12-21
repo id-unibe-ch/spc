@@ -172,6 +172,34 @@ impl ChangeCommand {
     }
 }
 
+/// `spc problem`: problems are only listed and shown (`spc` never changes them).
+#[derive(Debug, Args)]
+pub struct ProblemCommand {
+    #[command(subcommand)]
+    pub action: ProblemAction,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ProblemAction {
+    /// List active problems, newest first; filter, search, and sort with options
+    List(ListArgs),
+    /// Show a single problem, its cause, workaround, fix, and linked incidents
+    Show(ShowArgs),
+    /// List images of a problem and open one in the browser
+    Images(ImagesArgs),
+}
+
+impl ProblemCommand {
+    pub async fn run(self) -> anyhow::Result<()> {
+        let action = match self.action {
+            ProblemAction::List(args) => TicketAction::List(args),
+            ProblemAction::Show(args) => TicketAction::Show(args),
+            ProblemAction::Images(args) => TicketAction::Images(args),
+        };
+        action.run(TicketKind::Problem).await
+    }
+}
+
 /// `spc task` and `spc change-task`: the actions incident and change tasks support.
 #[derive(Debug, Args)]
 pub struct TaskCommand {
@@ -568,7 +596,7 @@ impl ShowArgs {
                 println!();
                 print!("{}", format_description(&ticket, &images, styled));
                 if kind.shows_close_sections() {
-                    print!("{}", render_markdown(&change_sections(&ticket), styled));
+                    print!("{}", render_markdown(&close_sections(&ticket), styled));
                     if let Some(states) = &next_states {
                         print!("{}", render_markdown(&next_states_section(states), styled));
                         println!("Move on: spc change transition {} [STATE]", ticket.number);
@@ -1312,6 +1340,9 @@ fn metadata_rows(
         if kind == TicketKind::ChangeTask {
             rows.extend(change_task_rows(ticket));
         }
+        if kind == TicketKind::Problem {
+            rows.extend(problem_rows(ticket));
+        }
     }
     if let Some(attention) = attention {
         let after_state = rows
@@ -1380,16 +1411,38 @@ fn change_task_rows(ticket: &Ticket) -> Vec<(&'static str, String)> {
     rows
 }
 
-/// The plans and close notes of a change (or change task) as Markdown sections (empty ones
-/// are left out).
-pub fn change_sections(ticket: &Ticket) -> String {
+/// Detail fields only problems have, appended to the common rows.
+fn problem_rows(ticket: &Ticket) -> Vec<(&'static str, String)> {
+    let problem = &ticket.problem;
+    let mut rows = vec![
+        (
+            "Configuration item",
+            reference(&ticket.change_details.cmdb_ci, "-"),
+        ),
+        (
+            "Known error",
+            if problem.known_error { "Yes" } else { "No" }.to_owned(),
+        ),
+    ];
+    if !problem.resolution_code.is_empty() {
+        rows.push(("Resolution code", problem.resolution_code.clone()));
+    }
+    rows
+}
+
+/// The plans of a change, the cause, workaround, and fix of a problem, and the close notes of
+/// a change, change task, or problem as Markdown sections (empty ones are left out).
+pub fn close_sections(ticket: &Ticket) -> String {
     let change = &ticket.change_details;
+    let problem = &ticket.problem;
     let mut markdown = String::new();
     let plans = PlanField::ALL.map(|field| (field.label(), field.current(change)));
-    for (label, text) in plans
-        .into_iter()
-        .chain([("Close notes", change.close_notes.as_str())])
-    {
+    for (label, text) in plans.into_iter().chain([
+        ("Cause notes", problem.cause_notes.as_str()),
+        ("Workaround", problem.workaround.as_str()),
+        ("Fix notes", problem.fix_notes.as_str()),
+        ("Close notes", change.close_notes.as_str()),
+    ]) {
         if !text.trim().is_empty() {
             markdown.push_str(&format!("\n## {label}\n\n{}\n", text.trim()));
         }
@@ -1659,7 +1712,7 @@ mod tests {
         assert_eq!(row("Caller"), None);
         assert_eq!(row("Close code"), None);
 
-        let sections = change_sections(&ticket);
+        let sections = close_sections(&ticket);
         assert!(
             sections.contains("## Backout plan\n\nRoll back"),
             "{sections}"
@@ -1704,7 +1757,38 @@ mod tests {
             ticket.change_request.as_ref().unwrap().display_value,
             "CHG001"
         );
-        assert!(change_sections(&ticket).contains("## Close notes\n\nSwapped"));
+        assert!(close_sections(&ticket).contains("## Close notes\n\nSwapped"));
+    }
+
+    #[test]
+    fn problem_shows_known_error_resolution_code_and_analysis_sections() {
+        let ticket: Ticket = serde_json::from_str(
+            r#"{"number":"PRB001","short_description":"Mail down","state":"Resolved",
+                "known_error":"true","resolution_code":"Fix Applied",
+                "cmdb_ci":{"display_value":"Exchange","link":""},
+                "cause_notes":"Certificate expired","workaround":"Use webmail",
+                "fix_notes":"Renewed","close_notes":"Done"}"#,
+        )
+        .unwrap();
+        let rows = metadata_rows(TicketKind::Problem, &ticket, None);
+        let find = |label| {
+            rows.iter()
+                .find(|(l, _)| *l == label)
+                .map(|(_, v)| v.as_str())
+        };
+        assert_eq!(find("Configuration item"), Some("Exchange"));
+        assert_eq!(find("Known error"), Some("Yes"));
+        assert_eq!(find("Resolution code"), Some("Fix Applied"));
+        let sections = close_sections(&ticket);
+        let order: Vec<_> = ["Cause notes", "Workaround", "Fix notes", "Close notes"]
+            .iter()
+            .map(|label| sections.find(&format!("## {label}\n\n")).unwrap())
+            .collect();
+        assert!(order.is_sorted(), "{sections}");
+        assert!(
+            sections.contains("## Workaround\n\nUse webmail"),
+            "{sections}"
+        );
     }
 
     #[test]

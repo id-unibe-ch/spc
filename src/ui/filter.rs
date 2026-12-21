@@ -208,7 +208,8 @@ impl FilterDialog {
                         Some(TicketKind::UniBeCase) => Some(TicketKind::IncidentTask),
                         Some(TicketKind::IncidentTask) => Some(TicketKind::Change),
                         Some(TicketKind::Change) => Some(TicketKind::ChangeTask),
-                        Some(TicketKind::ChangeTask) => None,
+                        Some(TicketKind::ChangeTask) => Some(TicketKind::Problem),
+                        Some(TicketKind::Problem) => None,
                     };
                     self.query.filters.remove(&Column::State);
                     FilterOutcome::None
@@ -365,7 +366,7 @@ mod tests {
         dialog.handle(key(KeyCode::Enter));
         assert_eq!(
             dialog.query().encode().unwrap(),
-            "active=true^state=1^ORDERBYDESCnumber"
+            "active=true^stateIN1,101^ORDERBYDESCnumber"
         );
         dialog.handle(key(KeyCode::Enter));
         assert_eq!(dialog.attention(), None);
@@ -444,6 +445,8 @@ mod tests {
         assert_eq!(dialog.ticket_type(), Some(TicketKind::Change));
         dialog.handle(key(KeyCode::Enter));
         assert_eq!(dialog.ticket_type(), Some(TicketKind::ChangeTask));
+        dialog.handle(key(KeyCode::Enter));
+        assert_eq!(dialog.ticket_type(), Some(TicketKind::Problem));
         dialog.handle(key(KeyCode::Enter));
         assert_eq!(dialog.ticket_type(), None);
         assert!(!dialog.state_enabled());

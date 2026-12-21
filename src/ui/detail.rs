@@ -8,7 +8,7 @@ use termimad::MadSkin;
 
 use super::app::Detail;
 use crate::commands::ticket::{
-    activity_section, change_sections, description_section, image_label, metadata_table,
+    activity_section, close_sections, description_section, image_label, metadata_table,
     next_states_section, related_table,
 };
 
@@ -41,7 +41,7 @@ pub fn render(content: &Detail, width: u16, graphics: bool) -> Text<'static> {
 
     let mut markdown = description_section(&content.ticket, &content.images);
     if content.kind.shows_close_sections() {
-        markdown.push_str(&change_sections(&content.ticket));
+        markdown.push_str(&close_sections(&content.ticket));
         if let Some(states) = &content.next_states {
             markdown.push_str(&next_states_section(states));
             markdown.push_str("\n*Press `t` to move the change on.*\n");

@@ -6,7 +6,6 @@ use std::collections::{HashMap, HashSet};
 use crate::config::NotifySettings;
 use crate::ticket::{TicketKind, TicketSummary};
 
-const NEW_STATE: &str = "1";
 const SYSTEM_USER: &str = "system";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -111,7 +110,7 @@ impl Watcher {
                 continue;
             }
             if let Some(event) = self
-                .event(ticket, &entry, previous.as_ref())
+                .event(kind, ticket, &entry, previous.as_ref())
                 .filter(|event| event.enabled(&self.settings))
             {
                 notifications.push(Notification {
@@ -128,6 +127,7 @@ impl Watcher {
 
     fn event(
         &self,
+        kind: TicketKind,
         ticket: &TicketSummary,
         entry: &Entry,
         previous: Option<&Entry>,
@@ -155,7 +155,7 @@ impl Watcher {
         {
             return Some(Event::AssignedToMe);
         }
-        if previous.is_none() && in_group && ticket.tracking.state_value == NEW_STATE {
+        if previous.is_none() && in_group && ticket.tracking.state_value == kind.new_state() {
             return Some(Event::NewInGroup);
         }
         (previous.is_some() && by_other).then_some(Event::Updated)
@@ -248,7 +248,7 @@ mod tests {
         let mut changed = updated;
         changed.tracking.updated_on = "2026-01-01 11:00:00".into();
         let mut new = ticket("4", "", "2026-01-01 11:00:00", "other");
-        new.tracking.state_value = NEW_STATE.into();
+        new.tracking.state_value = TicketKind::Incident.new_state().into();
 
         assert_eq!(
             events(watcher.update(TicketKind::Incident, &[reply, assigned, changed, new])),
@@ -292,7 +292,7 @@ mod tests {
         replied.tracking.updated_on = "2026-01-01 11:00:00".into();
         let mut added = ticket("2", "", "2026-01-01 11:00:00", "other");
         added.assignment_group = reference("sys_user_group", OTHER);
-        added.tracking.state_value = NEW_STATE.into();
+        added.tracking.state_value = TicketKind::Incident.new_state().into();
         let mut own = added.clone();
         own.tracking.sys_id = "3".into();
         own.number = "INC3".into();

@@ -138,6 +138,8 @@ spc task show TASK0012345
 spc change list
 spc change show CHG0012345 --timeline
 spc change-task show CTASK0012345
+spc problem list
+spc problem show PRB0012345
 ```
 
 Add `--open` to `show` to open the ticket in your system browser without
@@ -194,7 +196,7 @@ Settings live in the `[daemon]` section of `spc/config.toml` (all optional):
 [daemon]
 transport = "auto"      # auto (message bus, polling as fallback) | amb | poll
 poll_interval = 60      # seconds between polls when not using the message bus
-kinds = ["incident", "case", "task", "change", "change-task"]
+kinds = ["incident", "case", "task", "change", "change-task", "problem"]
 
 [daemon.notify]
 reply = true            # customer replied
@@ -302,6 +304,12 @@ same actions. Resolving a change task sets it to Closed with a close code
 tasks cannot be closed. `show` adds the task type, planned start and end, hold
 reason, close code, and close notes.
 
+Problems (`PRB…`) are read-only: `spc problem` offers only `list`, `show`, and
+`images`, and the TUI refuses every action on them, because a wrong update
+sends a lot of mail. `show` adds the configuration item, known error,
+resolution code, cause notes, workaround, fix notes, and close notes; an
+incident lists its problem and a problem its incidents under "Related".
+
 ### Work on changes
 
 Change requests (`CHG…`) follow a process (New → Assess → Authorize →
@@ -367,6 +375,7 @@ spc case --help
 spc task --help
 spc change --help
 spc change-task --help
+spc problem --help
 ```
 
 ## Made with AI

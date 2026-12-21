@@ -128,11 +128,14 @@ pub async fn load_related(
             if !valid {
                 return related;
             }
-            let (tasks, cases, changes) = tokio::join!(
+            let problem = ticket.problem_id.as_ref();
+            let (tasks, cases, changes, problem) = tokio::join!(
                 client.tasks_of(TicketKind::IncidentTask, &ticket.sys_id),
                 client.linked_to_incident(TicketKind::UniBeCase, &ticket.sys_id),
                 client.linked_to_incident(TicketKind::Change, &ticket.sys_id),
+                load_reference(client, TicketKind::Problem, problem, &mut *warn),
             );
+            related.problem = problem;
             match tasks {
                 Ok(tasks) => related.tasks = tasks,
                 Err(error) => warn(format!("could not load incident tasks: {error:#}")),
@@ -171,6 +174,17 @@ pub async fn load_related(
                 match tasks {
                     Ok(tasks) => related.change_tasks = tasks,
                     Err(error) => warn(format!("could not load change tasks: {error:#}")),
+                }
+            }
+        }
+        TicketKind::Problem => {
+            if valid {
+                match client
+                    .linked_to_problem(TicketKind::Incident, &ticket.sys_id)
+                    .await
+                {
+                    Ok(incidents) => related.incidents = incidents,
+                    Err(error) => warn(format!("could not load linked incidents: {error:#}")),
                 }
             }
         }
@@ -243,6 +257,7 @@ pub async fn assignment_group(
     work_note: Option<String>,
     ui: &mut impl Interaction,
 ) -> anyhow::Result<()> {
+    kind.ensure_writable()?;
     let form = load_assignment_form(client, kind, number).await?;
     ensure_editable(
         &form.number,
@@ -304,6 +319,7 @@ pub async fn assigned_to(
     me: bool,
     ui: &mut impl Interaction,
 ) -> anyhow::Result<()> {
+    kind.ensure_writable()?;
     let form = load_assignment_form(client, kind, number).await?;
     ensure_editable(&form.number, form.assigned_to.readonly, "assignee")?;
     if form.assignment_group.value.is_empty() {
@@ -347,6 +363,7 @@ pub async fn categorize(
     work_note: Option<String>,
     ui: &mut impl Interaction,
 ) -> anyhow::Result<()> {
+    kind.ensure_writable()?;
     if !kind.supports_categorize() {
         bail!("{} cannot be categorized", kind.plural());
     }
@@ -487,6 +504,7 @@ pub async fn add_journal(
     message: Option<String>,
     ui: &mut impl Interaction,
 ) -> anyhow::Result<()> {
+    kind.ensure_writable()?;
     if journal == JournalKind::Comment && !kind.supports_reply() {
         bail!("{} have no customer-visible comments", kind.plural());
     }
@@ -528,6 +546,7 @@ pub async fn resolve(
     message: Option<String>,
     ui: &mut impl Interaction,
 ) -> anyhow::Result<()> {
+    kind.ensure_writable()?;
     if !kind.supports_resolve() {
         bail!(
             "{} are closed through their process (`spc {} transition`)",
@@ -969,6 +988,7 @@ pub async fn create_change_from(
     mut input: CreateInput,
     ui: &mut impl Interaction,
 ) -> anyhow::Result<Option<CreatedTicket>> {
+    kind.ensure_writable()?;
     if !kind.supports_create_change() {
         bail!("{} do not support creating a change", kind.plural());
     }
@@ -1118,6 +1138,7 @@ pub async fn create(
     input: CreateInput,
     ui: &mut impl Interaction,
 ) -> anyhow::Result<Option<CreatedTicket>> {
+    kind.ensure_writable()?;
     if let Some((parent, _)) = kind.parent() {
         bail!(
             "{} are created from their {} (`spc {} create-task`)",
@@ -1140,6 +1161,7 @@ pub async fn create_task(
     input: CreateInput,
     ui: &mut impl Interaction,
 ) -> anyhow::Result<Option<CreatedTicket>> {
+    parent.ensure_writable()?;
     let task_kind = parent
         .task_kind()
         .with_context(|| format!("{} have no tasks", parent.plural()))?;
@@ -1330,6 +1352,7 @@ pub async fn submit_create(
     request: &CreateRequest,
     ui: &mut impl Interaction,
 ) -> anyhow::Result<Option<CreatedTicket>> {
+    request.kind.ensure_writable()?;
     let prompt = format!("Create this {}?", request.kind.noun());
     if !ui.confirm(request.describe(), &prompt).await? {
         return cancelled(ui);
@@ -2703,6 +2726,96 @@ mod tests {
             .await
             .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn links_incidents_and_problems_both_ways() {
+        use crate::creation::tests::id;
+        let mut server = Server::new_async().await;
+        let client = client(&server);
+        let mut warnings = Vec::new();
+        let incidents = server
+            .mock("GET", "/api/now/table/incident")
+            .match_query(Matcher::UrlEncoded(
+                "sysparm_query".into(),
+                format!("problem_id={}^ORDERBYnumber", id(5)),
+            ))
+            .with_body(r#"{"result":[{"number":"INC001"},{"number":"INC002"}]}"#)
+            .create_async()
+            .await;
+        let problem: Ticket =
+            serde_json::from_str(&format!(r#"{{"sys_id":"{}","number":"PRB001"}}"#, id(5)))
+                .unwrap();
+        let related = load_related(&client, TicketKind::Problem, &problem, &mut |w| {
+            warnings.push(w)
+        })
+        .await;
+        let rows: Vec<_> = related
+            .rows()
+            .into_iter()
+            .map(|(kind, row)| (kind, row.number.clone()))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                (TicketKind::Incident, "INC001".to_owned()),
+                (TicketKind::Incident, "INC002".to_owned())
+            ]
+        );
+        assert!(warnings.is_empty(), "{warnings:?}");
+
+        let empty = r#"{"result":[]}"#;
+        let mut others = Vec::new();
+        for table in [
+            "incident_task",
+            "sn_customerservice_unibe_case",
+            "change_request",
+        ] {
+            others.push(
+                server
+                    .mock("GET", format!("/api/now/table/{table}").as_str())
+                    .match_query(Matcher::Any)
+                    .with_body(empty)
+                    .create_async()
+                    .await,
+            );
+        }
+        let parent = server
+            .mock("GET", "/api/now/table/problem")
+            .match_query(Matcher::UrlEncoded(
+                "sysparm_query".into(),
+                format!("sys_id={}", id(5)),
+            ))
+            .with_body(r#"{"result":[{"number":"PRB001","state":"Assess"}]}"#)
+            .create_async()
+            .await;
+        let incident: Ticket = serde_json::from_str(&format!(
+            r#"{{"sys_id":"{}","number":"INC001","problem_id":{{"display_value":"PRB001",
+            "link":"https://x/api/now/table/problem/{}"}}}}"#,
+            id(7),
+            id(5)
+        ))
+        .unwrap();
+        let related = load_related(&client, TicketKind::Incident, &incident, &mut |w| {
+            warnings.push(w)
+        })
+        .await;
+        let rows = related.rows();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            (
+                rows[0].0,
+                rows[0].1.number.as_str(),
+                rows[0].1.state.as_str()
+            ),
+            (TicketKind::Problem, "PRB001", "Assess")
+        );
+        assert!(warnings.is_empty(), "{warnings:?}");
+        incidents.assert_async().await;
+        parent.assert_async().await;
+        for mock in others {
+            mock.assert_async().await;
+        }
     }
 
     #[tokio::test]
