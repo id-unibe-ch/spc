@@ -4801,7 +4801,7 @@ dependencies = [
 
 [[package]]
 name = "spc"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "ansi-to-tui",
  "anyhow",
