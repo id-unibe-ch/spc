@@ -6,7 +6,27 @@
 
 Browse tickets, find the details that matter, and take action without hopping between screens. Prefer a visual workflow? Open the built-in terminal interface and work through your queue there.
 
+**Highlights**
+
+- Browse incidents, UniBe cases, changes, tasks, problems, and outages.
+- Search, filter, and sort tickets; spot replies, new tickets, and updates.
+- Take supported actions: assign tickets, add work notes or customer replies,
+  categorize, and resolve.
+- Create linked tickets and set calendar reminders.
+- Get desktop notifications for important updates, including tickets you watch.
+- Choose quick commands or the interactive terminal interface.
+
+![spc in action](assets/spc.gif)
+
 ## Get started
+
+### Requirements
+
+On Linux, release archives need GTK3 and WebKitGTK 4.1 to open the sign-in
+window; install your distribution's runtime packages (for example,
+`libgtk-3-0`, `libwebkit2gtk-4.1-0`, and `glib-networking` on Ubuntu). macOS
+provides its own webview. Chrome and ChromeDriver are only needed if you choose
+the optional `--chrome` sign-in mode.
 
 ### Install with Nix
 
@@ -15,15 +35,6 @@ If you have [Nix](https://nixos.org/download/) installed, add `spc` to your user
 ```sh
 nix profile install github:id-unibe-ch/spc
 ```
-
-`spc login` uses a native webview: GTK3 and WebKitGTK 4.1 on Linux, and
-WKWebView on macOS. Nix supplies the Linux webview libraries; no browser or
-driver is needed for the default login.
-
-For special cases where the native window cannot complete sign-in, opt in to
-Chrome with `spc login --chrome https://your-service-portal.example`. This mode
-requires Google Chrome and a compatible `chromedriver` on your `PATH`; set
-`SPC_CHROME_BINARY` if Chrome is installed at a nonstandard location.
 
 Or try it without installing:
 
@@ -52,23 +63,6 @@ Download the archive for your system from [GitHub Releases](https://github.com/i
 
 Extract the archive, then put the `spc` program somewhere on your `PATH`, such as `/usr/local/bin`.
 
-## Requirements for release archives
-
-Standalone Linux release archives dynamically link against **GTK3** and
-**WebKitGTK 4.1**. Install your distribution's GTK3 and WebKitGTK 4.1 runtime
-packages (for example, `libgtk-3-0` and `libwebkit2gtk-4.1-0` on Ubuntu 22.04)
-plus `glib-networking`, which WebKitGTK needs to load HTTPS pages, and run
-`spc login` in a graphical desktop session. Chrome and ChromeDriver are only
-needed if you use the optional `--chrome` login mode; install both and make
-`chromedriver` available on your `PATH`. On macOS, WKWebView is provided by the
-operating system; no additional browser or driver is needed for the default
-login.
-
-To build from source on Linux, install the GTK3 and WebKitGTK 4.1 development
-packages (on Ubuntu: `libgtk-3-dev` and `libwebkit2gtk-4.1-dev`) and
-`pkg-config`. On macOS, build with the Apple SDK, which provides the WebKit
-framework.
-
 ## Your first steps
 
 Sign in to your University of Bern ServiceNow portal. Replace the example URL with your portal address:
@@ -79,36 +73,67 @@ spc info
 spc status
 ```
 
-The sign-in opens a native webview window. Once you finish signing in, `spc` saves your session securely in your system keychain.
+`spc info` checks your sign-in. `spc status` shows recent active tickets
+assigned to you and your groups, with a **Needs Attention** section for
+customer replies and other tickets that need a look. Refresh it every 30
+seconds with `spc status --watch`, or choose an interval with
+`spc status --watch 10`; press Ctrl-C to stop.
 
-Passkeys do not work in that window. You can instead sign in with your
-normal browser and copy the session into `spc`:
+If the sign-in window does not work for you, try Chrome:
 
-1. Sign in to the portal in your browser.
-2. Open the developer tools console on a portal page, enter `g_ck`, and copy the result (the token).
-3. Under Storage (Firefox) or Application → Cookies (Chrome, Safari), copy the
-   value of the `glide_user_activity` cookie for the portal.
-4. Run `spc login --manual https://your-service-portal.example` and paste both
-   values at the hidden prompts.
+```sh
+spc login --chrome https://your-service-portal.example
+```
 
-`--token <G_CK>` and `--cookie <VALUE>` pass the values directly and imply
-`--manual`, but they stay in your shell history. `spc` checks the values with
-the portal before saving them.
-
-`spc info` checks the saved login. `spc status` shows your 20 newest active
-incidents, UniBe cases, incident tasks, changes, and change tasks assigned directly to you, plus 20 per
-type assigned to your groups (without repeating your own tickets). A **Needs
-Attention** section on top collects the tickets that need you (see
-[See what needs you](#see-what-needs-you)), including every incident and case of
-yours or your groups with an unanswered customer reply. Sections appear side by
-side where the terminal is wide enough. Refresh the dashboard every 30 seconds
-with `spc status --watch`, or choose an interval with `spc status --watch 10`.
-Watch mode shows the local time of the last successful refresh. Press Ctrl-C
-to stop watching.
+This option requires Chrome and ChromeDriver.
 
 ## Work your way
 
-### Browse in the terminal
+### Configuration
+
+Settings are optional and live in `spc/config.toml` in your config directory
+(`$XDG_CONFIG_HOME`, or `~/.config` by default). Add only the options you want
+to change; these are all available settings:
+
+```toml
+[theme]
+focused_border = "#f3a932"
+unfocused_border = "dark_gray"
+accent = "light_blue"
+disabled = "dark_gray"
+warning = "yellow"
+error = "red"
+selection_foreground = "white"
+selection_background = "#303030"
+
+[debug]
+http_log_file = "/path/to/spc-http.log"
+
+[daemon]
+transport = "auto"      # auto, amb (push updates), or poll
+poll_interval = 60      # seconds between checks
+kinds = ["incident", "case", "task", "change", "change-task", "problem", "outage"]
+
+[daemon.notify]
+reply = true            # a customer replied
+assigned_to_me = true   # a ticket was assigned to you
+new_in_group = true     # a new ticket arrived in one of your groups
+updated = true          # someone else changed a ticket
+watched = true          # a ticket you watch changed
+
+[ui]
+start_daemon = true     # start notifications while the TUI is open
+
+[update]
+check = true            # check for newer releases
+```
+
+Theme colors accept terminal color names or `#RRGGBB`. `http_log_file` is
+optional and intended for troubleshooting. The daemon watches the listed ticket
+types and sends the selected notifications; `poll_interval` controls its
+periodic checks. Remove an option to use its default.
+
+### TUI
 
 ```sh
 spc ui
@@ -116,38 +141,14 @@ spc ui
 
 Use the arrow keys to move around. Press `?` for the in-app guide; press `q` to leave.
 
-The TUI optionally reads `spc/config.toml` from the XDG config directory
-(`$XDG_CONFIG_HOME`, or `~/.config` by default). No file is needed; the built-in
-colors are used when it is absent. For example:
+The source pane separates **Built-in** views from ServiceNow **My lists**. A
+saved task list can show incidents, UniBe cases, incident tasks, changes, and
+change tasks together. Press `f` to filter by ticket type; filters, search, and
+sort refine the view without changing the saved list in ServiceNow.
 
-```toml
-[theme]
-focused_border = "#f3a932"
-accent = "light_blue"
-selection_background = "#303030"
-```
+Press `u` to jump to the next ticket needing attention. Opening a ticket marks
+it as seen; press `W` in its details to manage its watch lists.
 
-Theme colors accept terminal color names or `#RRGGBB`. Available roles are
-`focused_border`, `unfocused_border`, `accent`, `disabled`, `warning`, `error`,
-`selection_foreground`, and `selection_background`. Invalid settings produce a
-warning and leave the built-in theme in use.
-
-For HTTP troubleshooting in either the CLI or TUI, optionally add a log file
-path to the same config:
-
-```toml
-[debug]
-http_log_file = "/path/to/spc-http.log"
-```
-
-Requests append their method and path, followed by the response status or a
-transport-error marker. Query values, headers, cookies, credentials, request and
-response bodies, and ticket text are never logged; record IDs in paths are
-redacted. New log files are private on Unix. Remove the setting to disable
-logging. If the file cannot be opened, spc warns and continues without logging.
-Review logs before sharing them.
-
-The source pane separates **Built-in** views from ServiceNow **My lists**. A saved task list shows incidents, UniBe cases, incident tasks, changes, and change tasks together, with a type beside each ticket; other task types are excluded. Press `f` to filter a mixed list by ticket type (All, Incidents, UniBe cases, Incident tasks, Changes, or Change tasks). State filtering is available after choosing one type. Outages are a separate built-in view; saved lists for `cmdb_ci_outage` are supported individually, not as task-list types. Other-table lists are shown but unavailable. Filters, search, and sort refine a saved list without changing it in ServiceNow. Saved grouping appears as a flat list with a notice; OR/NQ conditions show an error rather than unrestricted results.
 
 ### Use quick commands
 
@@ -171,10 +172,8 @@ spc outage show OUT0001072
 Add `--open` to `show` to open the ticket in your system browser without
 printing its details.
 
-`show` lists related records: an incident shows its incident tasks and the
-UniBe case and changes linked to it; a case shows its incident and change; a
-task shows its incident; a change shows its incident, case, and change tasks; a
-change task shows its change. The web portal does not show these links.
+`show` also displays linked records when available: for example, an incident's
+tasks, case, and changes, or a change's related incident and tasks.
 
 ### See what needs you
 
@@ -187,16 +186,9 @@ most important first:
 | `New` | `+` | The ticket is still in its initial state (New, or Open for tasks) |
 | `Updated` | `•` | Someone else changed the ticket since you last opened it |
 
-`reply` and `new` come from ServiceNow (`u_customer_reply_pending` and the
-state), so they need no extra requests and can be filtered with
-`-f attention:reply,new` or the TUI filter's **Attention** row. `updated` is
-tracked on this computer: opening a ticket with `show` or in the TUI detail pane
-marks it as seen in `spc/seen.json` in your state directory
-(`$XDG_STATE_HOME`, or `~/.local/state` by default). Changes by you or by
-ServiceNow background jobs (`system`) are ignored, tickets you never opened only
-count as updated when they changed after `spc` first created that file, and
-entries are forgotten after 180 days. In the TUI, press `u` to jump to the next
-ticket that needs attention.
+`Updated` is tracked on this computer; opening a ticket with `show` or in the
+TUI marks it as seen. Use `attention:reply` or `attention:new` in a list filter
+to find those types of tickets.
 
 ### Get desktop notifications
 
@@ -207,47 +199,9 @@ spc daemon --test-notification   # check that notifications appear
 
 The daemon watches the active tickets assigned to you or your groups and shows a
 desktop notification when a customer replies, a ticket is assigned to you, a new
-ticket arrives in one of your groups, or someone else updates a ticket. Tickets
-listing you as a watcher or work notes watcher (by user, not by e-mail address)
-are watched too: any change by someone else, including adding you, is reported. It
-listens on ServiceNow's message bus (the push channel the portal uses), so
-changes arrive within seconds; while the bus is unavailable it polls instead.
-Starting the daemon is silent: only changes after the start are reported. When
-the login expires it shows a notification and exits; run `spc login` and start
-it again.
-Outages are monitored separately from assigned tickets; current and open-ended
-outages produce update notifications.
-
-Settings live in the `[daemon]` section of `spc/config.toml` (all optional):
-
-```toml
-[daemon]
-transport = "auto"      # auto (message bus, polling as fallback) | amb | poll
-poll_interval = 60      # seconds between polls when not using the message bus
-kinds = ["incident", "case", "task", "change", "change-task", "problem", "outage"]
-
-[daemon.notify]
-reply = true            # customer replied
-assigned_to_me = true   # someone assigned a ticket to you
-new_in_group = true     # new ticket in one of your groups
-updated = true          # someone else changed a ticket
-watched = true          # someone else changed a ticket you watch (false: ignore watched tickets)
-```
-
-`--transport` and `--interval` override the file.
-
-Only one daemon runs at a time: it holds a lock on `spc/daemon.lock` in the state
-directory, and a second `spc daemon` exits with "already running". `spc ui`
-starts the daemon along and stops it again when the TUI exits; its output goes to
-`spc/daemon.log` in the state directory. If a daemon is already running (started
-manually or by another `spc ui`), the TUI leaves it alone and checks every minute
-whether it has to take over. A daemon that stops with an error is reported in the
-TUI's status bar. Disable this with:
-
-```toml
-[ui]
-start_daemon = false
-```
+ticket arrives in one of your groups, or someone else updates a ticket.
+Tickets that list you as a watcher are included too. The first load is quiet;
+notifications report changes that happen after the daemon starts.
 
 To run it in the background without the TUI,
 use a systemd user unit on Linux (`~/.config/systemd/user/spc-daemon.service`,
@@ -332,15 +286,29 @@ spc incident categorize INC0012345
 spc incident work-note INC0012345
 spc incident reply INC0012345
 spc incident resolve INC0012345
+spc incident remind-me INC0012345
 ```
 
-Before an update is sent, `spc` shows you a preview and asks you to confirm. Work notes are internal; replies are visible to the customer. For notes and replies, your editor opens so you can write comfortably. The top of the file shows the ticket (state, priority, caller, assignee, group, description) and its conversation, newest first, between two `---` lines; that block is removed before sending, so everything you write below it, including `#` headings, is kept.
+Before an update is sent, `spc` shows you a preview and asks you to confirm.
+Work notes are internal; replies are visible to the customer. For notes and
+replies, your editor opens so you can write comfortably.
 
-#### Watch lists
+`remind-me` asks when to remind you (local time), adds a work note, creates a
+calendar event, and opens it in your calendar app. Supply `--at` to skip the
+time prompt:
 
-People on a ticket's **watch list** get mail about replies; people on its
-**work notes list** also get mail about work notes. `show` (and the TUI detail
-pane, key `W`) lists both. Add or remove people with `watch` and `unwatch`:
+```sh
+spc incident remind-me INC0012345 --at "2026-12-23 10:30"
+spc case remind-me UniBe0003963
+spc change remind-me CHG0012345
+```
+
+The `.ics` event is 30 minutes long with an alert at its start. If your
+calendar app cannot open it, `spc` tells you where to find the file.
+
+### Watch lists
+
+Add or remove people with `watch` and `unwatch` to watch lists:
 
 ```sh
 spc incident watch INC0012345 --me                     # asks which list
@@ -354,11 +322,15 @@ Only lists the portal lets you edit can be changed: both on incidents, cases,
 and changes; only the work notes list on change tasks. Incident tasks and
 problems show their lists read-only; outages have none.
 
+### Service navigation
+
 `categorize` and `create` ask for the service and its offering in one list of
 `Service › Offering` entries; type part of either name to narrow it down, so
 you do not need to know which service an offering belongs to. `--offering` on
 `create` works the same way: without `--service`, the offering's service is
 chosen too (add `--service` if the offering name exists in several services).
+
+### Assignment group routing
 
 ServiceNow assigns incidents and cases to a group based on their service. When
 you `categorize` or `create` one, pick **Automatic (from service)** (the default
@@ -366,48 +338,28 @@ when the service changes) to accept that group. If you pick a group yourself,
 `spc` moves the ticket back to it when ServiceNow routes it elsewhere, adding an
 automatic work note. ServiceNow may still email the group it routed to.
 
-Incident tasks (`TASK…`) hand part of an incident to another group. `spc task`
-offers `list`, `show`, `work-note`, `assignment-group`, `assigned-to`, and
-`resolve`; resolving a task asks for a closing state (Closed Complete,
-Incomplete, or Skipped) and close notes.
+Incident tasks (`TASK…`) are assigned parts of incidents and support listing,
+viewing, work notes, assignment changes, and resolution. Change tasks
+(`CTASK…`) offer similar actions for changes. Problems (`PRB…`) and outages
+(`OUT…`) can only be listed and viewed; they cannot be changed in `spc`.
+Outages that have ended are hidden unless you use `--all`.
 
-Change tasks (`CTASK…`) do the same for a change: `spc change-task` offers the
-same actions. Resolving a change task sets it to Closed with a close code
-(Successful, Successful with issues, or Unsuccessful) and close notes; canceled
-tasks cannot be closed. `show` adds the task type, planned start and end, hold
-reason, close code, and close notes.
-
-Problems (`PRB…`) are read-only: `spc problem` offers only `list`, `show`, and
-`images`, and the TUI refuses every action on them, because a wrong update
-sends a lot of mail. `show` adds the configuration item, known error,
-resolution code, cause notes, workaround, fix notes, and close notes; an
-incident lists its problem and a problem its incidents under "Related".
-
-Outages (`OUT…`, table `cmdb_ci_outage`) are read-only too: `spc outage` offers
-only `list`, `show`, and `images`. The default list includes outages whose end
-time is in the future or unset; `--all` includes ended outages. `show` includes
-the outage type, affected configuration item, begin/end times, duration,
-details, and message. Outages appear in the TUI and can be watched by the
-daemon, but are not part of `spc status`.
-
-#### Portal build check
+### Portal build check
 
 ServiceNow does not tell regular users which release it runs, so `spc` reads
-the build date the portal embeds in its login page (`g_builddate`) on every
-run. Only builds `spc` was tested against accept changes; on any other build
+the build date the portal embeds in its login page on every run. Only builds
+`spc` was tested against accept changes; on any other build
 `spc` warns, keeps reading, and refuses every create and update. `spc info`
-and `spc status` show the build. If you are sure the new build behaves the
+and `spc status` show the build.
+
+If you are sure the new build behaves the
 same, allow changes once with `--ignore-version`:
 
 ```sh
 spc --ignore-version incident work-note INC0012345
 ```
 
-To see the build yourself, open the portal's `/login.do` page source and
-search for `g_builddate`. The REST APIs `spc` uses are pinned to fixed versions
-(`/api/now/v2/table`, `/api/now/v1/attachment`, `/api/sn_chg_rest/v1/change`).
-
-#### Update check
+### Update check
 
 `spc` asks GitHub at most once a day for the latest
 [release](https://github.com/id-unibe-ch/spc/releases) (cached in
@@ -482,7 +434,12 @@ prefilled from the case, then links the case to the new incident (one incident
 per case). If linking fails, `spc` warns and names both records so you can link
 them in ServiceNow.
 
-`create` asks for everything the new-record form needs: affected user, channel (how the user contacted the service desk), short description, description (write Markdown in your editor; it is saved as HTML for incidents and cases), competence center, business service and service offering (picked together from one `Service › Offering` list; only services of the competence center's domain, all if no competence center is chosen), and assignment group. Any value given as an option skips its prompt; the record is always previewed before it is created. In `spc ui`, press `n` to fill in the same fields in a form; submitting shows the preview, and only `y` creates the ticket. Press `T` on an incident or change to create a task, or `I` on a case to create its incident.
+`create` asks for everything the new-record form needs: affected user, channel (how the user contacted the service desk), short description, description (write Markdown in your editor; it is saved as HTML for incidents and cases), competence center, business service and service offering (picked together from one `Service › Offering` list; only services of the competence center's domain, all if no competence center is chosen), and assignment group. Any value given as an option skips its prompt; the record is always previewed before it is created.
+
+In `spc ui`, press `n` to fill in the same fields in a form; submitting shows the preview, and only `y` creates the ticket. Press `T` on an incident or change to create a task, or `I` on a case to create its incident.
+
+
+### Help
 
 To see all options for any command, add `--help`:
 
