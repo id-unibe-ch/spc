@@ -9,9 +9,27 @@ use std::{
 };
 
 use anyhow::Context;
-use reqwest::{Method, RequestBuilder, Response, Url};
+use reqwest::{Method, RequestBuilder, Response, Url, header::SET_COOKIE};
 
 use crate::config;
+
+/// Which of the client's HTTP clients sent a request; each has its own cookie jar.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Channel {
+    Rest,
+    Bus,
+    Anonymous,
+}
+
+impl Channel {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Rest => "rest",
+            Self::Bus => "bus",
+            Self::Anonymous => "anonymous",
+        }
+    }
+}
 
 static HTTP_DEBUG: OnceLock<Arc<HttpDebug>> = OnceLock::new();
 
@@ -38,14 +56,19 @@ impl HttpDebug {
         })
     }
 
-    fn record(&self, method: &Method, path: &str, outcome: &str) {
+    /// Appends `<local time> [<pid>] <channel> <method> <path> <outcome>`.
+    fn record(&self, channel: Channel, method: &Method, path: &str, outcome: &str) {
+        let line = format!(
+            "{} [{}] {} {method} {path} {outcome}",
+            timestamp(),
+            std::process::id(),
+            channel.label()
+        );
         let result = self
             .file
             .lock()
             .map_err(|error| error.to_string())
-            .and_then(|mut file| {
-                writeln!(file, "{method} {path} {outcome}").map_err(|error| error.to_string())
-            });
+            .and_then(|mut file| writeln!(file, "{line}").map_err(|error| error.to_string()));
         if let Err(error) = result
             && !self.warned.swap(true, Ordering::Relaxed)
         {
@@ -55,6 +78,7 @@ impl HttpDebug {
 
     pub async fn send(
         &self,
+        channel: Channel,
         request: RequestBuilder,
         method: &Method,
         url: &Url,
@@ -65,14 +89,57 @@ impl HttpDebug {
         } else {
             sanitized_path(url.path())
         };
-        self.record(method, &path, "request");
+        self.record(channel, method, &path, "request");
         let result = request.send().await;
         match &result {
-            Ok(response) => self.record(method, &path, &response.status().to_string()),
-            Err(_) => self.record(method, &path, "transport error"),
+            Ok(response) => self.record(channel, method, &path, &outcome(response)),
+            Err(_) => self.record(channel, method, &path, "transport error"),
         }
         result
     }
+}
+
+/// Status plus the names (never the values) of cookies the response sets, which show when
+/// ServiceNow starts a new session.
+fn outcome(response: &Response) -> String {
+    let names: Vec<&str> = response
+        .headers()
+        .get_all(SET_COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .filter_map(|value| value.split_once('=').map(|(name, _)| name.trim()))
+        .collect();
+    if names.is_empty() {
+        response.status().to_string()
+    } else {
+        format!("{} set-cookie={}", response.status(), names.join(","))
+    }
+}
+
+fn timestamp() -> String {
+    let now = time::OffsetDateTime::now_local().unwrap_or_else(|_| time::OffsetDateTime::now_utc());
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:03}",
+        now.year(),
+        u8::from(now.month()),
+        now.day(),
+        now.hour(),
+        now.minute(),
+        now.second(),
+        now.millisecond()
+    )
+}
+
+/// The log without the time and pid of each line.
+#[cfg(test)]
+pub(crate) fn without_prefix(log: &str) -> String {
+    log.lines()
+        .map(|line| {
+            let (prefix, rest) = line.split_once("] ").expect("log line prefix");
+            assert!(prefix.contains(" ["), "{line}");
+            format!("{rest}\n")
+        })
+        .collect()
 }
 
 fn sanitized_path(path: &str) -> String {
@@ -164,18 +231,31 @@ mod tests {
             "https://portal.example/api/now/v2/table/incident/0123456789abcdef0123456789abcdef?token=secret",
         )
         .unwrap();
-        logger.record(&Method::PATCH, &sanitized_path(url.path()), "403 Forbidden");
-        logger.record(&Method::GET, "[external]", "transport error");
+        logger.record(
+            Channel::Rest,
+            &Method::PATCH,
+            &sanitized_path(url.path()),
+            "403 Forbidden",
+        );
+        logger.record(
+            Channel::Anonymous,
+            &Method::GET,
+            "[external]",
+            "transport error",
+        );
         drop(logger);
-        HttpDebug::open(&path)
-            .unwrap()
-            .record(&Method::GET, "/login.do", "200 OK");
+        HttpDebug::open(&path).unwrap().record(
+            Channel::Bus,
+            &Method::POST,
+            "/amb",
+            "200 OK set-cookie=JSESSIONID",
+        );
         let log = std::fs::read_to_string(path).unwrap();
         assert_eq!(
-            log,
-            "PATCH /api/now/v2/table/incident/{sys_id} 403 Forbidden\n\
-             GET [external] transport error\n\
-             GET /login.do 200 OK\n"
+            without_prefix(&log),
+            "rest PATCH /api/now/v2/table/incident/{sys_id} 403 Forbidden\n\
+             anonymous GET [external] transport error\n\
+             bus POST /amb 200 OK set-cookie=JSESSIONID\n"
         );
         assert!(!log.contains("secret"));
         assert!(!log.contains("0123456789abcdef"));

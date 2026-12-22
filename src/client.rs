@@ -1,13 +1,13 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::Arc,
+    sync::{Arc, RwLock},
     time::Duration,
 };
 
 use anyhow::{Context, bail};
 use reqwest::{
     Client, Method, RequestBuilder, Response, StatusCode, Url,
-    cookie::Jar,
+    cookie::{CookieStore, Jar},
     header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderValue},
     redirect::Policy,
 };
@@ -28,7 +28,7 @@ use crate::creation::{
     CreateForm, CreateRequest, CreatedTicket, parse_create_form, parse_create_response,
 };
 use crate::credentials::LoginProfile;
-use crate::http_debug::{self, HttpDebug};
+use crate::http_debug::{self, Channel, HttpDebug};
 use crate::images::{Attachment, is_valid_sys_id};
 use crate::instance::{self, Compatibility, parse_build_date};
 use crate::journal::JournalEntry;
@@ -59,8 +59,28 @@ const AMB_PATH: &str = "/amb";
 const AMB_SESSION_SETUP_PATH: &str = "/amb_session_setup.do";
 /// Longer than the bus's long-poll timeout (30 s) so `/meta/connect` can wait for events.
 const AMB_TIMEOUT: Duration = Duration::from_secs(90);
-/// Error message when ServiceNow rejects the saved credentials.
-pub const SESSION_REJECTED: &str = "session was rejected";
+/// ServiceNow rejected the request's session (401/403), even after a fresh session.
+#[derive(Debug)]
+pub struct SessionRejected {
+    pub status: StatusCode,
+    pub path: String,
+}
+
+impl std::fmt::Display for SessionRejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "session was rejected ({} for {})",
+            self.status, self.path
+        )
+    }
+}
+
+impl std::error::Error for SessionRejected {}
+
+pub fn is_session_rejected(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| cause.is::<SessionRejected>())
+}
 const ATTACHMENT_PATH: &str = "/api/now/v1/attachment";
 const MAX_DOWNLOAD_BYTES: usize = 25 * 1024 * 1024;
 const TICKET_FIELDS: &str = "sys_id,number,short_description,state,priority,impact,urgency,caller_id,u_affected_user,opened_by,company,assigned_to,assignment_group,u_description_html,description,u_technical_service,service_offering,business_service,contact_type,u_competence_center,incident,watch_list,work_notes_list,comments_and_work_notes,u_customer_reply_pending,sys_updated_on,sys_updated_by";
@@ -134,11 +154,66 @@ pub struct Download {
     pub content_type: Option<String>,
 }
 
+/// Cookie jar seeded with the saved `glide_user_activity` cookie; ServiceNow adds the
+/// session cookies (`JSESSIONID`, load balancer route) on the first request.
+///
+/// A long-running process (`spc daemon`, `spc ui`) can outlive its glide session: requests
+/// with the stale session cookies are rejected (401) although the saved login is still valid.
+/// [`SessionJar::reset`] drops them, so the next request starts a new session.
+struct SessionJar {
+    url: Url,
+    cookie: String,
+    jar: RwLock<Jar>,
+}
+
+impl SessionJar {
+    fn new(url: &Url, user_activity: &str) -> Self {
+        let cookie = format!("{COOKIE_NAME}={user_activity}");
+        Self {
+            jar: RwLock::new(seeded_jar(&cookie, url)),
+            url: url.clone(),
+            cookie,
+        }
+    }
+
+    fn reset(&self) {
+        let fresh = seeded_jar(&self.cookie, &self.url);
+        match self.jar.write() {
+            Ok(mut jar) => *jar = fresh,
+            Err(poisoned) => *poisoned.into_inner() = fresh,
+        }
+    }
+
+    fn read(&self) -> std::sync::RwLockReadGuard<'_, Jar> {
+        self.jar
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+fn seeded_jar(cookie: &str, url: &Url) -> Jar {
+    let jar = Jar::default();
+    jar.add_cookie_str(cookie, url);
+    jar
+}
+
+impl CookieStore for SessionJar {
+    fn set_cookies(&self, cookie_headers: &mut dyn Iterator<Item = &HeaderValue>, url: &Url) {
+        self.read().set_cookies(cookie_headers, url);
+    }
+
+    fn cookies(&self, url: &Url) -> Option<HeaderValue> {
+        self.read().cookies(url)
+    }
+}
+
 pub struct ServiceNowClient {
     base_url: Url,
     client: Client,
+    session: Arc<SessionJar>,
     /// Message bus requests only (separate cookie jar).
     bus: Client,
+    bus_session: Arc<SessionJar>,
     /// Used for URLs outside the portal so credentials never leave its origin.
     anonymous: Client,
     debug: Option<Arc<HttpDebug>>,
@@ -160,23 +235,20 @@ impl ServiceNowClient {
         headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
 
         let authenticated = || {
-            let jar = Jar::default();
-            jar.add_cookie_str(
-                &format!("{COOKIE_NAME}={}", profile.user_activity()),
-                &base_url,
-            );
+            let session = Arc::new(SessionJar::new(&base_url, profile.user_activity()));
             Client::builder()
                 .default_headers(headers.clone())
-                .cookie_provider(Arc::new(jar))
+                .cookie_provider(Arc::clone(&session))
                 .redirect(Policy::none())
                 .timeout(REQUEST_TIMEOUT)
                 .build()
                 .context("failed to build HTTP client")
+                .map(|client| (client, session))
         };
-        let client = authenticated()?;
+        let (client, session) = authenticated()?;
         // The message bus sets load balancer and Bayeux cookies that make REST requests fail
         // with 401, so it gets its own cookie jar.
-        let bus = authenticated()?;
+        let (bus, bus_session) = authenticated()?;
         let anonymous = Client::builder()
             .redirect(Policy::limited(5))
             .timeout(REQUEST_TIMEOUT)
@@ -186,7 +258,9 @@ impl ServiceNowClient {
         Ok(Self {
             base_url,
             client,
+            session,
             bus,
+            bus_session,
             anonymous,
             debug: http_debug::configured(),
             instance: None,
@@ -228,6 +302,7 @@ impl ServiceNowClient {
         let url = self.endpoint(BUILD_PAGE_PATH, &[]);
         let response = self
             .send_logged(
+                Channel::Anonymous,
                 self.anonymous.get(url.clone()).header(ACCEPT, "text/html"),
                 Method::GET,
                 &url,
@@ -470,18 +545,18 @@ impl ServiceNowClient {
     ) -> anyhow::Result<Vec<serde_json::Value>> {
         let url = self.endpoint(AMB_PATH, &[]);
         let response = self
-            .send_logged(
+            .send_renewing(Channel::Bus, Method::POST, &url, || {
                 self.bus
                     .post(url.clone())
                     .header(ACCEPT, "application/json")
                     .timeout(AMB_TIMEOUT)
-                    .json(messages),
-                Method::POST,
-                &url,
-            )
+                    .json(messages)
+            })
             .await
             .context("request to the message bus failed")?;
-        let response = check_status(response).await?;
+        let response = check_status(response)
+            .await
+            .context("message bus request failed")?;
         let body = response
             .bytes()
             .await
@@ -500,19 +575,18 @@ impl ServiceNowClient {
         let id = HeaderValue::from_str(client_id).context("invalid message bus client id")?;
         let url = self.endpoint(AMB_SESSION_SETUP_PATH, &[]);
         let response = self
-            .send_logged(
+            .send_renewing(Channel::Bus, Method::POST, &url, || {
                 self.bus
                     .post(url.clone())
                     .header(ACCEPT, "application/json")
                     .header(CONTENT_TYPE, "application/json;charset=UTF-8")
-                    .header("X-CometD-SessionID", id),
-                Method::POST,
-                &url,
-            )
+                    .header("X-CometD-SessionID", id.clone())
+            })
             .await
             .context("message bus session setup failed")?;
         let body = check_status(response)
-            .await?
+            .await
+            .context("message bus session setup failed")?
             .bytes()
             .await
             .context("failed to read message bus session setup response")?;
@@ -1525,7 +1599,12 @@ impl ServiceNowClient {
             self.send(url.clone(), "*/*").await?
         } else {
             let response = self
-                .send_logged(self.anonymous.get(url.clone()), Method::GET, url)
+                .send_logged(
+                    Channel::Anonymous,
+                    self.anonymous.get(url.clone()),
+                    Method::GET,
+                    url,
+                )
                 .await
                 .with_context(|| {
                     format!("request to {} failed", url.host_str().unwrap_or("host"))
@@ -1570,6 +1649,7 @@ impl ServiceNowClient {
 
     async fn send_logged(
         &self,
+        channel: Channel,
         request: RequestBuilder,
         method: Method,
         url: &Url,
@@ -1578,6 +1658,7 @@ impl ServiceNowClient {
             Some(debug) => {
                 debug
                     .send(
+                        channel,
                         request,
                         &method,
                         url,
@@ -1587,6 +1668,29 @@ impl ServiceNowClient {
             }
             None => request.send().await,
         }
+    }
+
+    /// Sends a request that may safely be repeated; when it is rejected, drops the session
+    /// cookies of its channel (see [`SessionJar`]) and sends it once more.
+    async fn send_renewing(
+        &self,
+        channel: Channel,
+        method: Method,
+        url: &Url,
+        build: impl Fn() -> RequestBuilder,
+    ) -> reqwest::Result<Response> {
+        let response = self
+            .send_logged(channel, build(), method.clone(), url)
+            .await?;
+        if !is_rejection(response.status()) {
+            return Ok(response);
+        }
+        match channel {
+            Channel::Rest => self.session.reset(),
+            Channel::Bus => self.bus_session.reset(),
+            Channel::Anonymous => return Ok(response),
+        }
+        self.send_logged(channel, build(), method, url).await
     }
 
     async fn request(
@@ -1605,17 +1709,25 @@ impl ServiceNowClient {
         } else {
             "the update"
         };
-        let mut request = self
-            .client
-            .request(method.clone(), url.clone())
-            .header(ACCEPT, accept);
-        if let Some(json) = json {
-            request = request.json(&json);
+        let build = || {
+            let request = self
+                .client
+                .request(method.clone(), url.clone())
+                .header(ACCEPT, accept);
+            match &json {
+                Some(json) => request.json(json),
+                None => request,
+            }
+        };
+        // Writes are never sent twice.
+        let response = if is_write {
+            self.send_logged(Channel::Rest, build(), method.clone(), &url)
+                .await
+        } else {
+            self.send_renewing(Channel::Rest, method.clone(), &url, build)
+                .await
         }
-        let response = self
-            .send_logged(request, method, &url)
-            .await
-            .context("request to service portal failed")?;
+        .context("request to service portal failed")?;
 
         let status = response.status();
         if is_write && (status.is_client_error() || status.is_server_error()) {
@@ -1629,10 +1741,18 @@ impl ServiceNowClient {
     }
 }
 
+fn is_rejection(status: StatusCode) -> bool {
+    matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
+}
+
 /// Turns rejected sessions, redirects, and other non-success statuses into errors.
 async fn check_status(response: Response) -> anyhow::Result<Response> {
     match response.status() {
-        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => bail!(SESSION_REJECTED),
+        status if is_rejection(status) => Err(SessionRejected {
+            status,
+            path: response.url().path().to_owned(),
+        }
+        .into()),
         status if status.is_redirection() => bail!("session was redirected (expired?)"),
         status if !status.is_success() => {
             let path = response.url().path().to_owned();
@@ -2080,8 +2200,17 @@ mod tests {
             .with_body(r#"{"bind":true,"glide.session.status":"session.logged.in"}"#)
             .create_async()
             .await;
+        // A rejected bus request is repeated once without the bus session cookies.
         let rejected = server
             .mock("POST", "/amb")
+            .match_header("cookie", Matcher::Regex("BAYEUX_BROWSER=bus".into()))
+            .match_body(Matcher::Json(serde_json::json!([])))
+            .with_status(401)
+            .create_async()
+            .await;
+        let rejected_fresh = server
+            .mock("POST", "/amb")
+            .match_header("cookie", "glide_user_activity=activity")
             .match_body(Matcher::Json(serde_json::json!([])))
             .with_status(401)
             .create_async()
@@ -2103,9 +2232,80 @@ mod tests {
             .amb_exchange(&serde_json::json!([]))
             .await
             .unwrap_err();
-        assert!(format!("{error:#}").contains(super::SESSION_REJECTED));
+        assert!(super::is_session_rejected(&error));
         bus.assert_async().await;
         setup.assert_async().await;
+        rejected.assert_async().await;
+        rejected_fresh.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn renews_a_rejected_session_once_for_reads_but_not_for_writes() {
+        let mut server = Server::new_async().await;
+        let sys_id = "0123456789abcdef0123456789abcdef";
+        server
+            .mock("GET", "/api/now/ui/user/current_user")
+            .with_header("set-cookie", "JSESSIONID=stale; Path=/")
+            .with_body(r#"{"result":{"user_name":"me"}}"#)
+            .create_async()
+            .await;
+        let stale = server
+            .mock("GET", "/api/now/v2/table/incident")
+            .match_query(Matcher::Any)
+            .match_header("cookie", Matcher::Regex("JSESSIONID=stale".into()))
+            .with_status(401)
+            .expect(1)
+            .create_async()
+            .await;
+        let fresh = server
+            .mock("GET", "/api/now/v2/table/incident")
+            .match_query(Matcher::Any)
+            .match_header("cookie", "glide_user_activity=activity")
+            .with_header("set-cookie", "JSESSIONID=new; Path=/")
+            .with_body(r#"{"result":[]}"#)
+            .expect(1)
+            .create_async()
+            .await;
+        let client = client(&server);
+        client.current_user().await.unwrap();
+        client.get("/api/now/v2/table/incident", &[]).await.unwrap();
+        stale.assert_async().await;
+        fresh.assert_async().await;
+
+        let patch = server
+            .mock(
+                "PATCH",
+                format!("/api/now/v2/table/incident/{sys_id}").as_str(),
+            )
+            .match_query(Matcher::Any)
+            .with_status(401)
+            .expect(1)
+            .create_async()
+            .await;
+        assert!(
+            client
+                .update_fields(TicketKind::Incident, sys_id, &[("work_notes", "x".into())])
+                .await
+                .is_err()
+        );
+        patch.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn reports_sessions_rejected_again_after_renewal() {
+        let mut server = Server::new_async().await;
+        let rejected = server
+            .mock("GET", "/api/now/v2/table/incident")
+            .with_status(403)
+            .expect(2)
+            .create_async()
+            .await;
+        let error = client(&server)
+            .get("/api/now/v2/table/incident", &[])
+            .await
+            .unwrap_err();
+        assert!(super::is_session_rejected(&error));
+        assert!(format!("{error:#}").contains("403 Forbidden for /api/now/v2/table/incident"));
         rejected.assert_async().await;
     }
 
@@ -2866,11 +3066,13 @@ mod tests {
         );
         let log = std::fs::read_to_string(log_file).unwrap();
         assert_eq!(
-            log,
-            "GET /api/now/v2/table/sn_customerservice_unibe_case request\n\
-                 GET /api/now/v2/table/sn_customerservice_unibe_case 401 Unauthorized\n\
-                 PATCH /api/now/v2/table/sn_customerservice_unibe_case/{sys_id} request\n\
-                 PATCH /api/now/v2/table/sn_customerservice_unibe_case/{sys_id} 403 Forbidden\n"
+            crate::http_debug::without_prefix(&log),
+            "rest GET /api/now/v2/table/sn_customerservice_unibe_case request\n\
+                 rest GET /api/now/v2/table/sn_customerservice_unibe_case 401 Unauthorized\n\
+                 rest GET /api/now/v2/table/sn_customerservice_unibe_case request\n\
+                 rest GET /api/now/v2/table/sn_customerservice_unibe_case 401 Unauthorized\n\
+                 rest PATCH /api/now/v2/table/sn_customerservice_unibe_case/{sys_id} request\n\
+                 rest PATCH /api/now/v2/table/sn_customerservice_unibe_case/{sys_id} 403 Forbidden\n"
         );
         for secret in ["token", "activity", "private", sys_id] {
             assert!(!log.contains(secret), "{secret} appeared in debug log");
