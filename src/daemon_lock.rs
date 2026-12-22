@@ -21,7 +21,13 @@ pub fn path() -> anyhow::Result<PathBuf> {
 /// Held while alive; dropping it releases the lock.
 #[derive(Debug)]
 pub struct Lock {
-    _file: File,
+    file: File,
+}
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        let _ = File::unlock(&self.file);
+    }
 }
 
 /// Takes the lock; `None` while another process holds it.
@@ -34,7 +40,7 @@ pub fn acquire(path: &Path) -> anyhow::Result<Option<Lock>> {
         .and_then(|()| write!(file, "{}", std::process::id()))
         .and_then(|()| file.flush())
         .with_context(|| format!("could not write {}", path.display()))?;
-    Ok(Some(Lock { _file: file }))
+    Ok(Some(Lock { file }))
 }
 
 /// Whether another process holds the lock.
@@ -87,6 +93,8 @@ mod tests {
 
         drop(lock);
         assert!(!is_held(&path).unwrap());
-        assert!(acquire(&path).unwrap().is_some());
+        let reacquired = acquire(&path).unwrap().expect("lock after drop");
+        drop(reacquired);
+        assert!(!is_held(&path).unwrap());
     }
 }
