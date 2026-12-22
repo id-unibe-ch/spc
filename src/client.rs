@@ -42,6 +42,10 @@ use crate::ticket::TicketKind;
 use crate::ticket::{
     ListRequest, ListedTicket, Ticket, TicketSummary, parse_list_response, parse_lookup_response,
 };
+use crate::watchers::{
+    UpdatedWatchers, WatcherForm, WatcherUpdate, parse_update_response as parse_watchers_update,
+    parse_watcher_form,
+};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 const CURRENT_USER_PATH: &str = "/api/now/ui/user/current_user";
@@ -59,7 +63,7 @@ const AMB_TIMEOUT: Duration = Duration::from_secs(90);
 pub const SESSION_REJECTED: &str = "session was rejected";
 const ATTACHMENT_PATH: &str = "/api/now/v1/attachment";
 const MAX_DOWNLOAD_BYTES: usize = 25 * 1024 * 1024;
-const TICKET_FIELDS: &str = "sys_id,number,short_description,state,priority,impact,urgency,caller_id,u_affected_user,opened_by,company,assigned_to,assignment_group,u_description_html,description,u_technical_service,service_offering,business_service,contact_type,u_competence_center,incident,comments_and_work_notes,u_customer_reply_pending,sys_updated_on,sys_updated_by";
+const TICKET_FIELDS: &str = "sys_id,number,short_description,state,priority,impact,urgency,caller_id,u_affected_user,opened_by,company,assigned_to,assignment_group,u_description_html,description,u_technical_service,service_offering,business_service,contact_type,u_competence_center,incident,watch_list,work_notes_list,comments_and_work_notes,u_customer_reply_pending,sys_updated_on,sys_updated_by";
 const OUTAGE_FIELDS: &str = "sys_id,number,short_description,cmdb_ci,begin,end,duration,type,details,message,sys_updated_on,sys_updated_by";
 /// The Change Management API (`sn_chg_rest`): process states, transitions, and creation.
 const CHANGE_API_PATH: &str = "/api/sn_chg_rest/v1/change";
@@ -655,6 +659,16 @@ impl ServiceNowClient {
         parse_assignment_form(&body, kind, sys_id)
     }
 
+    /// Loads the watch lists the portal form exposes for a record.
+    pub async fn watcher_form(
+        &self,
+        kind: TicketKind,
+        sys_id: &str,
+    ) -> anyhow::Result<WatcherForm> {
+        let body = self.portal_page(FORM_PAGE_ID, kind, sys_id).await?;
+        parse_watcher_form(&body, kind, sys_id)
+    }
+
     /// Loads the current state and the selectable resolution codes from the portal form.
     pub async fn resolution_form(
         &self,
@@ -813,6 +827,32 @@ impl ServiceNowClient {
             )
             .await?;
         parse_choices(&body)
+    }
+
+    /// Loads users (also inactive ones) by sys_id; unknown or unreadable ids are left out.
+    pub async fn users_by_ids(&self, ids: &[String]) -> anyhow::Result<Vec<Choice>> {
+        if let Some(invalid) = ids.iter().find(|id| !is_valid_sys_id(id)) {
+            bail!("user sys_id {invalid:?} is invalid");
+        }
+        let mut users = Vec::new();
+        for chunk in ids.chunks(USER_ID_CHUNK) {
+            let body = self
+                .get(
+                    USER_PATH,
+                    &[
+                        ("sysparm_query", format!("sys_idIN{}", chunk.join(","))),
+                        ("sysparm_fields", "sys_id,name,email".to_owned()),
+                        ("sysparm_limit", CHOICE_LIMIT.to_owned()),
+                    ],
+                )
+                .await?;
+            users.extend(
+                parse_choices(&body)?
+                    .into_iter()
+                    .filter(|user| chunk.contains(&user.sys_id)),
+            );
+        }
+        Ok(users)
     }
 
     /// Finds operational configuration items whose name contains `text`.
@@ -1121,6 +1161,41 @@ impl ServiceNowClient {
             )
             .await?;
         let updated = parse_update_response(&body)?;
+        updated.verify(update)?;
+        Ok(updated)
+    }
+
+    /// Updates only the changed watch lists of a record and returns the stored values.
+    pub async fn update_watchers(
+        &self,
+        kind: TicketKind,
+        sys_id: &str,
+        update: &WatcherUpdate,
+    ) -> anyhow::Result<UpdatedWatchers> {
+        ensure_sys_id(kind, sys_id)?;
+        if update.is_empty() {
+            bail!("no watch list change to apply");
+        }
+        if let Some(change) = update
+            .changes
+            .iter()
+            .find(|change| !kind.editable_watcher_lists().contains(&change.list))
+        {
+            bail!(
+                "the {} of {} cannot be changed",
+                change.list.label().to_lowercase(),
+                kind.plural()
+            );
+        }
+        let body = self
+            .patch_record(
+                kind,
+                sys_id,
+                "number,watch_list,work_notes_list",
+                update.body()?,
+            )
+            .await?;
+        let updated = parse_watchers_update(&body)?;
         updated.verify(update)?;
         Ok(updated)
     }

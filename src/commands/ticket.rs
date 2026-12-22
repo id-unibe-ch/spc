@@ -9,7 +9,9 @@ use serde::Serialize;
 use termimad::MadSkin;
 use url::Url;
 
-use crate::actions::{self, Interaction, load_activity, load_images, load_related};
+use crate::actions::{
+    self, Interaction, WatchRequest, load_activity, load_images, load_related, load_watchers,
+};
 use crate::activity::{ActivityEntry, activity_markdown};
 use crate::attention::{self, Attention};
 use crate::change::{PlanField, WorkTime};
@@ -28,6 +30,7 @@ use crate::seen::Seen;
 use crate::ticket::{
     ListRequest, Reference, Related, Ticket, TicketKind, TicketSummary, Tracking, normalize_number,
 };
+use crate::watchers::{WatchOp, WatcherList, display_list};
 
 #[derive(Debug, Subcommand)]
 pub enum TicketAction {
@@ -41,6 +44,10 @@ pub enum TicketAction {
     AssignmentGroup(AssignmentGroupArgs),
     /// Change the person a ticket is assigned to
     AssignedTo(AssignedToArgs),
+    /// Add yourself or someone else to the watch list or work notes list
+    Watch(WatchArgs),
+    /// Remove yourself or someone else from the watch list or work notes list
+    Unwatch(WatchArgs),
     /// Change service, service offering, and assignment group in one update
     Categorize(CategorizeArgs),
     /// Add an internal work note (opens $VISUAL/$EDITOR)
@@ -143,6 +150,10 @@ pub enum ChangeAction {
     AssignmentGroup(AssignmentGroupArgs),
     /// Change the person a change is assigned to
     AssignedTo(AssignedToArgs),
+    /// Add yourself or someone else to the watch list or work notes list
+    Watch(WatchArgs),
+    /// Remove yourself or someone else from the watch list or work notes list
+    Unwatch(WatchArgs),
     /// Record the actual start of the work (default now)
     Start(WorkTimeArgs),
     /// Record the actual end of the work (default now)
@@ -165,6 +176,8 @@ impl ChangeCommand {
             ChangeAction::RemindMe(args) => TicketAction::RemindMe(args),
             ChangeAction::AssignmentGroup(args) => TicketAction::AssignmentGroup(args),
             ChangeAction::AssignedTo(args) => TicketAction::AssignedTo(args),
+            ChangeAction::Watch(args) => TicketAction::Watch(args),
+            ChangeAction::Unwatch(args) => TicketAction::Unwatch(args),
             ChangeAction::Create(args) => return args.run().await,
             ChangeAction::Transition(args) => return args.run().await,
             ChangeAction::Start(args) => return args.run(WorkTime::Start).await,
@@ -250,6 +263,10 @@ pub enum TaskAction {
     AssignmentGroup(AssignmentGroupArgs),
     /// Change the person a task is assigned to
     AssignedTo(AssignedToArgs),
+    /// Add yourself or someone else to the work notes list (change tasks only)
+    Watch(WatchArgs),
+    /// Remove yourself or someone else from the work notes list (change tasks only)
+    Unwatch(WatchArgs),
     /// Add an internal work note (opens $VISUAL/$EDITOR)
     WorkNote(WorkNoteArgs),
     /// Add a reminder work note and open a calendar event
@@ -265,6 +282,8 @@ impl TaskCommand {
             TaskAction::Show(args) => TicketAction::Show(args),
             TaskAction::AssignmentGroup(args) => TicketAction::AssignmentGroup(args),
             TaskAction::AssignedTo(args) => TicketAction::AssignedTo(args),
+            TaskAction::Watch(args) => TicketAction::Watch(args),
+            TaskAction::Unwatch(args) => TicketAction::Unwatch(args),
             TaskAction::WorkNote(args) => TicketAction::WorkNote(args),
             TaskAction::RemindMe(args) => TicketAction::RemindMe(args),
             TaskAction::Resolve(args) => TicketAction::Resolve(args),
@@ -281,6 +300,8 @@ impl TicketAction {
             TicketAction::Images(args) => args.run(kind).await,
             TicketAction::AssignmentGroup(args) => args.run(kind).await,
             TicketAction::AssignedTo(args) => args.run(kind).await,
+            TicketAction::Watch(args) => args.run(kind, WatchOp::Add).await,
+            TicketAction::Unwatch(args) => args.run(kind, WatchOp::Remove).await,
             TicketAction::Categorize(args) => args.run(kind).await,
             TicketAction::WorkNote(args) => args.run(kind).await,
             TicketAction::RemindMe(args) => args.run(kind).await,
@@ -588,7 +609,20 @@ impl ShowArgs {
             })?;
             return Ok(());
         }
-        let related = load_related(&client, kind, &ticket, &mut print_warning).await;
+        let mut ticket = ticket;
+        let mut related_warnings = Vec::new();
+        let mut watcher_warnings = Vec::new();
+        let mut warn_related = |text| related_warnings.push(text);
+        let mut warn_watchers = |text| watcher_warnings.push(text);
+        let (related, watchers) = tokio::join!(
+            load_related(&client, kind, &ticket, &mut warn_related),
+            load_watchers(&client, kind, &ticket, &mut warn_watchers),
+        );
+        related_warnings
+            .into_iter()
+            .chain(watcher_warnings)
+            .for_each(print_warning);
+        ticket.watchers = watchers;
         let activity = if self.timeline {
             Some(load_activity(&client, kind, &ticket, &mut print_warning).await)
         } else {
@@ -795,6 +829,64 @@ impl AssignedToArgs {
     pub async fn run(self, kind: TicketKind) -> anyhow::Result<()> {
         require_terminal(interactive_terminal(), "choose and confirm an assignee")?;
         actions::assigned_to(&client().await?, kind, &self.number, self.me, &mut Terminal).await
+    }
+}
+
+/// Which watch lists `watch`/`unwatch` change.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+pub enum WatchListArg {
+    /// Notified about customer-visible comments
+    Watch,
+    /// Notified about work notes
+    WorkNotes,
+    Both,
+}
+
+impl WatchListArg {
+    fn lists(self) -> Vec<WatcherList> {
+        match self {
+            Self::Watch => vec![WatcherList::Watch],
+            Self::WorkNotes => vec![WatcherList::WorkNotes],
+            Self::Both => WatcherList::ALL.to_vec(),
+        }
+    }
+}
+
+#[derive(Debug, Args)]
+pub struct WatchArgs {
+    /// Ticket number (e.g. INC0012345 or UniBe0003963)
+    pub number: String,
+    /// Yourself instead of another user
+    #[arg(long, conflicts_with = "user")]
+    pub me: bool,
+    /// User to search by name (watch) or to match among the list members (unwatch)
+    #[arg(long, short = 'u', value_name = "NAME")]
+    pub user: Option<String>,
+    /// List to change (default: ask, or the only one the ticket has)
+    #[arg(long, value_enum)]
+    pub list: Option<WatchListArg>,
+}
+
+impl WatchArgs {
+    pub async fn run(self, kind: TicketKind, op: WatchOp) -> anyhow::Result<()> {
+        if !kind.supports_watchers() {
+            bail!("{} have no watch lists spc can change", kind.plural());
+        }
+        require_terminal(interactive_terminal(), "confirm the watch list change")?;
+        let request = WatchRequest {
+            lists: self.list.map(WatchListArg::lists),
+            me: self.me,
+            user: self.user,
+        };
+        actions::watch(
+            &client().await?,
+            kind,
+            &self.number,
+            op,
+            request,
+            &mut Terminal,
+        )
+        .await
     }
 }
 
@@ -1445,6 +1537,9 @@ fn metadata_rows(
             rows.extend(problem_rows(ticket));
         }
     }
+    for list in kind.readable_watcher_lists() {
+        rows.push((list.label(), display_list(ticket.watchers.get(*list))));
+    }
     if let Some(attention) = attention {
         let after_state = rows
             .iter()
@@ -1846,6 +1941,30 @@ mod tests {
     }
 
     #[test]
+    fn shows_readable_watch_lists_with_resolved_names() {
+        let mut ticket: Ticket = serde_json::from_str(r#"{"number":"TASK001"}"#).unwrap();
+        ticket.watchers = crate::watchers::Watchers::from_raw(
+            ("0123456789abcdef0123456789abcdef,x@unibe.ch", ""),
+            ("", ""),
+            &std::collections::HashMap::from([(
+                "0123456789abcdef0123456789abcdef".to_owned(),
+                "Blaser, Michael (ID)".to_owned(),
+            )]),
+        );
+        let rows = metadata_rows(TicketKind::IncidentTask, &ticket, None);
+        let row = |label| {
+            rows.iter()
+                .find(|(l, _)| *l == label)
+                .map(|(_, v)| v.as_str())
+        };
+        assert_eq!(row("Watch list"), Some("Blaser, Michael (ID); x@unibe.ch"));
+        // Incident tasks cannot read their work notes list.
+        assert_eq!(row("Work notes list"), None);
+        let outage = metadata_rows(TicketKind::Outage, &ticket, None);
+        assert!(!outage.iter().any(|(label, _)| *label == "Watch list"));
+    }
+
+    #[test]
     fn change_task_shows_task_rows_type_hold_and_close_fields() {
         let ticket: Ticket = serde_json::from_str(
             r#"{"number":"CTASK001","short_description":"Swap","state":"Closed",
@@ -1873,6 +1992,8 @@ mod tests {
                 "Planned end",
                 "On hold",
                 "Close code",
+                "Watch list",
+                "Work notes list",
             ]
         );
         assert_eq!(rows[10].1, "Awaiting vendor");

@@ -47,6 +47,7 @@ const KEY_HELP: &[(&str, &str)] = &[
     ("g", "change the assignment group"),
     ("a", "change the assignee"),
     ("A", "assign to me"),
+    ("W", "add or remove watchers (watch / work notes list)"),
     ("n", "create a ticket"),
     ("T", "create a task for the incident or change"),
     ("I", "create an incident from the case"),

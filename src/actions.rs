@@ -37,6 +37,10 @@ use crate::journal::{JournalEntry, JournalKind, editor_context, quote};
 use crate::reminder::Reminder;
 use crate::resolution::{FieldChoice, Resolution, display};
 use crate::ticket::{Reference, Related, Ticket, TicketKind, TicketSummary, normalize_number};
+use crate::watchers::{
+    WatchOp, Watcher, WatcherField, WatcherForm, WatcherList, WatcherUpdate, Watchers,
+    display_list, user_ids,
+};
 
 /// How a flow asks the user for decisions and reports results.
 pub trait Interaction: Send {
@@ -215,6 +219,49 @@ pub async fn load_related(
     related
 }
 
+/// Resolves the names of the ticket's readable watch lists; on errors the raw entries are
+/// kept and a warning is produced.
+pub async fn load_watchers(
+    client: &ServiceNowClient,
+    kind: TicketKind,
+    ticket: &Ticket,
+    warn: &mut impl FnMut(String),
+) -> Watchers {
+    let readable = kind.readable_watcher_lists();
+    let raw = |list: WatcherList| {
+        if !readable.contains(&list) {
+            return ("", "");
+        }
+        match list {
+            WatcherList::Watch => (
+                ticket.watch_list.as_str(),
+                ticket.watch_list_display.as_str(),
+            ),
+            WatcherList::WorkNotes => (
+                ticket.work_notes_list.as_str(),
+                ticket.work_notes_list_display.as_str(),
+            ),
+        }
+    };
+    let (watch, work_notes) = (raw(WatcherList::Watch), raw(WatcherList::WorkNotes));
+    let ids = user_ids([watch.0, work_notes.0]);
+    let names = if ids.is_empty() {
+        HashMap::new()
+    } else {
+        match client.users_by_ids(&ids).await {
+            Ok(users) => users
+                .into_iter()
+                .map(|user| (user.sys_id, user.name))
+                .collect(),
+            Err(error) => {
+                warn(format!("could not load the watch list names: {error:#}"));
+                HashMap::new()
+            }
+        }
+    };
+    Watchers::from_raw(watch, work_notes, &names)
+}
+
 /// The list row of a referenced record; only the number if it cannot be loaded.
 async fn load_reference(
     client: &ServiceNowClient,
@@ -361,6 +408,273 @@ pub async fn assigned_to(
         }
     };
     confirm_and_apply(client, kind, &form, assignee_update(&form, user), ui).await
+}
+
+/// What `watch`/`unwatch` should do; missing values are asked.
+#[derive(Clone, Debug, Default)]
+pub struct WatchRequest {
+    /// The lists to change; `None` asks (or takes the only editable one).
+    pub lists: Option<Vec<WatcherList>>,
+    /// Use the current user instead of asking.
+    pub me: bool,
+    /// Name to search for (add) or to match among the list members (remove).
+    pub user: Option<String>,
+}
+
+const BOTH_LISTS: &str = "Both lists";
+
+/// Adds a user to or removes one from watch lists of a record in one confirmed PATCH.
+pub async fn watch(
+    client: &ServiceNowClient,
+    kind: TicketKind,
+    number: &str,
+    op: WatchOp,
+    request: WatchRequest,
+    ui: &mut impl Interaction,
+) -> anyhow::Result<()> {
+    client.ensure_supported()?;
+    kind.ensure_writable()?;
+    if !kind.supports_watchers() {
+        bail!("{} have no watch lists spc can change", kind.plural());
+    }
+    if request.me && request.user.is_some() {
+        bail!("choose either yourself or another user");
+    }
+    let number = normalize_number(kind, number)?;
+    let ticket = client.ticket(kind, number).await?;
+    let mut form = client.watcher_form(kind, &ticket.sys_id).await?;
+    if form.number.is_empty() {
+        form.number = ticket.number.clone();
+    }
+    resolve_form_names(client, &mut form).await;
+    let Some(fields) = choose_lists(kind, &form, request.lists.as_deref(), ui).await? else {
+        return Ok(());
+    };
+    let user = if request.me {
+        let me = client.current_user().await?;
+        let sys_id = me
+            .user_sys_id
+            .clone()
+            .filter(|id| !id.is_empty())
+            .context("could not determine your user id")?;
+        Watcher {
+            name: me.name().to_owned(),
+            value: sys_id,
+        }
+    } else {
+        let chosen = match op {
+            WatchOp::Add => choose_new_watcher(client, request.user.as_deref(), ui).await?,
+            WatchOp::Remove => choose_member(&fields, request.user.as_deref(), ui).await?,
+        };
+        match chosen {
+            Some(user) => user,
+            None => return Ok(()),
+        }
+    };
+    let update = WatcherUpdate::new(&fields, op, &user);
+    let names = fields
+        .iter()
+        .map(|field| field.list.label().to_lowercase())
+        .collect::<Vec<_>>()
+        .join(" and ");
+    if update.is_empty() {
+        let state = match op {
+            WatchOp::Add => "already on",
+            WatchOp::Remove => "not on",
+        };
+        ui.info(format!(
+            "{} is {state} the {names} of {}.",
+            user.label(),
+            form.number
+        ));
+        return Ok(());
+    }
+    let mut preview = format!("{}:", form.number);
+    for line in update.describe() {
+        preview.push_str(&format!("\n  {line}"));
+    }
+    if !ui.confirm(preview, "Apply this change?").await? {
+        ui.info("Cancelled.".to_owned());
+        return Ok(());
+    }
+    let updated = client.update_watchers(kind, &form.sys_id, &update).await?;
+    let number = if updated.number.is_empty() {
+        &form.number
+    } else {
+        &updated.number
+    };
+    let mut lines = vec![format!("Updated {number}:")];
+    for change in &update.changes {
+        lines.push(format!(
+            "  {}: {}",
+            change.list.label(),
+            display_list(&change.after)
+        ));
+    }
+    ui.info(lines.join("\n"));
+    Ok(())
+}
+
+/// Fills names the form did not provide; entries stay labelled by value if that fails.
+async fn resolve_form_names(client: &ServiceNowClient, form: &mut WatcherForm) {
+    let missing = user_ids(
+        form.fields
+            .iter()
+            .flat_map(|field| &field.entries)
+            .filter(|entry| entry.name.is_empty())
+            .map(|entry| entry.value.as_str()),
+    );
+    if missing.is_empty() {
+        return;
+    }
+    let Ok(users) = client.users_by_ids(&missing).await else {
+        return;
+    };
+    for entry in form.fields.iter_mut().flat_map(|field| &mut field.entries) {
+        if let Some(user) = users.iter().find(|user| user.sys_id == entry.value) {
+            entry.name = user.name.clone();
+        }
+    }
+}
+
+/// The TUI entry: asks whether to add or remove yourself or someone else, then runs [`watch`].
+pub async fn manage_watchers(
+    client: &ServiceNowClient,
+    kind: TicketKind,
+    number: &str,
+    ui: &mut impl Interaction,
+) -> anyhow::Result<()> {
+    kind.ensure_writable()?;
+    if !kind.supports_watchers() {
+        bail!("{} have no watch lists spc can change", kind.plural());
+    }
+    let options = [
+        ("Add me", WatchOp::Add, true),
+        ("Add someone…", WatchOp::Add, false),
+        ("Remove me", WatchOp::Remove, true),
+        ("Remove someone…", WatchOp::Remove, false),
+    ];
+    let labels = options
+        .iter()
+        .map(|(label, ..)| (*label).to_owned())
+        .collect();
+    let Some(index) = ui.pick("Watch list", labels, 0).await? else {
+        return Ok(());
+    };
+    let (_, op, me) = *options.get(index).context("invalid selection")?;
+    let request = WatchRequest {
+        me,
+        ..WatchRequest::default()
+    };
+    watch(client, kind, number, op, request, ui).await
+}
+
+/// The editable form fields of the requested lists, or of the picked ones.
+async fn choose_lists<'a>(
+    kind: TicketKind,
+    form: &'a WatcherForm,
+    requested: Option<&[WatcherList]>,
+    ui: &mut impl Interaction,
+) -> anyhow::Result<Option<Vec<&'a WatcherField>>> {
+    let available: Vec<&WatcherField> = kind
+        .editable_watcher_lists()
+        .iter()
+        .filter_map(|list| form.field(*list))
+        .filter(|field| !field.readonly)
+        .collect();
+    if let Some(requested) = requested {
+        let mut fields = Vec::new();
+        for list in requested {
+            match available.iter().find(|field| field.list == *list) {
+                Some(field) if !fields.contains(field) => fields.push(*field),
+                Some(_) => {}
+                None => bail!(
+                    "the {} of {} cannot be changed",
+                    list.label().to_lowercase(),
+                    form.number
+                ),
+            }
+        }
+        return Ok(Some(fields));
+    }
+    match available.as_slice() {
+        [] => bail!("the watch lists of {} cannot be changed", form.number),
+        [field] => Ok(Some(vec![*field])),
+        _ => {
+            let mut labels: Vec<String> = available
+                .iter()
+                .map(|field| field.list.label().to_owned())
+                .collect();
+            labels.push(BOTH_LISTS.to_owned());
+            let Some(index) = ui.pick("Which list", labels, 0).await? else {
+                return Ok(None);
+            };
+            Ok(Some(match available.get(index) {
+                Some(field) => vec![*field],
+                None => available,
+            }))
+        }
+    }
+}
+
+/// Searches an active user to add by name.
+async fn choose_new_watcher(
+    client: &ServiceNowClient,
+    search: Option<&str>,
+    ui: &mut impl Interaction,
+) -> anyhow::Result<Option<Watcher>> {
+    let chosen = choose_searched(
+        client,
+        ui,
+        CreateField::AffectedUser,
+        "User",
+        true,
+        search,
+        None,
+    )
+    .await?;
+    Ok(chosen.flatten().map(|choice| Watcher {
+        name: choice.label().to_owned(),
+        value: choice.value,
+    }))
+}
+
+/// Picks a member of the lists to remove; `search` narrows them by name.
+async fn choose_member(
+    fields: &[&WatcherField],
+    search: Option<&str>,
+    ui: &mut impl Interaction,
+) -> anyhow::Result<Option<Watcher>> {
+    let mut members: Vec<&Watcher> = Vec::new();
+    for entry in fields.iter().flat_map(|field| &field.entries) {
+        if !members.iter().any(|member| member.value == entry.value) {
+            members.push(entry);
+        }
+    }
+    if let Some(search) = search.map(str::trim).filter(|text| !text.is_empty()) {
+        let needle = search.to_lowercase();
+        members.retain(|member| {
+            member.value.eq_ignore_ascii_case(search)
+                || member.label().to_lowercase().contains(&needle)
+        });
+        match members.as_slice() {
+            [] => bail!("nobody on the list matches {search:?}"),
+            [member] => return Ok(Some((*member).clone())),
+            _ => {}
+        }
+    }
+    if members.is_empty() {
+        ui.info("Nobody is on the list.".to_owned());
+        return Ok(None);
+    }
+    let labels = members
+        .iter()
+        .map(|member| member.label().to_owned())
+        .collect();
+    Ok(ui
+        .pick("Remove", labels, 0)
+        .await?
+        .and_then(|index| members.get(index).map(|member| (*member).clone())))
 }
 
 pub async fn categorize(
@@ -3811,6 +4125,210 @@ mod tests {
             parent_change,
         ] {
             mock.assert_async().await;
+        }
+    }
+
+    mod watchers {
+        use super::*;
+        use crate::creation::tests::id;
+
+        async fn mock_record(server: &mut Server, watch: &str, notes: &str) -> Vec<mockito::Mock> {
+            let sys_id = id(1);
+            let ticket = server
+                .mock("GET", "/api/now/v2/table/incident")
+                .match_query(Matcher::Any)
+                .with_body(format!(
+                    r#"{{"result":[{{"sys_id":"{sys_id}","number":"INC001"}}]}}"#
+                ))
+                .create_async()
+                .await;
+            let form = server
+                .mock("GET", "/api/now/sp/page")
+                .match_query(Matcher::Any)
+                .with_body(
+                    serde_json::json!({"result": {"form": {
+                        "table": "incident", "sys_id": sys_id, "display_value": "INC001",
+                        "_fields": {
+                            "watch_list": {"value": watch, "readonly": false},
+                            "work_notes_list": {"value": notes, "readonly": false}
+                        }
+                    }}})
+                    .to_string(),
+                )
+                .create_async()
+                .await;
+            let users = server
+                .mock("GET", "/api/now/v2/table/sys_user")
+                .match_query(Matcher::Any)
+                .with_body(format!(
+                    r#"{{"result":[{{"sys_id":"{}","name":"Blaser, Michael (ID)"}},{{"sys_id":"{}","name":"Me"}}]}}"#,
+                    id(2),
+                    id(3)
+                ))
+                .create_async()
+                .await;
+            let me = server
+                .mock("GET", "/api/now/ui/user/current_user")
+                .with_body(format!(
+                    r#"{{"result":{{"user_name":"me","user_display_name":"Me","user_sys_id":"{}"}}}}"#,
+                    id(3)
+                ))
+                .create_async()
+                .await;
+            vec![ticket, form, users, me]
+        }
+
+        async fn mock_patch(
+            server: &mut Server,
+            body: serde_json::Value,
+            stored: &str,
+        ) -> mockito::Mock {
+            server
+                .mock(
+                    "PATCH",
+                    format!("/api/now/v2/table/incident/{}", id(1)).as_str(),
+                )
+                .match_query(Matcher::Any)
+                .match_body(Matcher::Json(body))
+                .with_body(stored)
+                .expect(1)
+                .create_async()
+                .await
+        }
+
+        #[tokio::test]
+        async fn adds_me_to_the_picked_list_only() {
+            let mut server = Server::new_async().await;
+            let _record = mock_record(&mut server, &id(2), "").await;
+            let patch = mock_patch(
+                &mut server,
+                serde_json::json!({"work_notes_list": id(3)}),
+                &format!(
+                    r#"{{"result":{{"number":"INC001","work_notes_list":"{}"}}}}"#,
+                    id(3)
+                ),
+            )
+            .await;
+            let mut ui = Scripted {
+                picks: [Some(1)].into(),
+                confirms: [true].into(),
+                ..Scripted::default()
+            };
+            let request = WatchRequest {
+                me: true,
+                ..WatchRequest::default()
+            };
+            watch(
+                &client(&server),
+                TicketKind::Incident,
+                "INC001",
+                WatchOp::Add,
+                request,
+                &mut ui,
+            )
+            .await
+            .unwrap();
+            patch.assert_async().await;
+            assert!(ui.shown[0].contains(r#"["Watch list", "Work notes list", "Both lists"]"#));
+            assert!(
+                ui.shown[1].contains("Work notes list: - → Me"),
+                "{:?}",
+                ui.shown
+            );
+            assert!(ui.shown[2].contains("Work notes list: Me"));
+        }
+
+        #[tokio::test]
+        async fn adding_someone_already_watching_sends_nothing() {
+            let mut server = Server::new_async().await;
+            let _record = mock_record(&mut server, &id(3), "").await;
+            let patch = server
+                .mock("PATCH", Matcher::Any)
+                .expect(0)
+                .create_async()
+                .await;
+            let mut ui = Scripted::default();
+            let request = WatchRequest {
+                me: true,
+                lists: Some(vec![WatcherList::Watch]),
+                ..WatchRequest::default()
+            };
+            watch(
+                &client(&server),
+                TicketKind::Incident,
+                "INC001",
+                WatchOp::Add,
+                request,
+                &mut ui,
+            )
+            .await
+            .unwrap();
+            patch.assert_async().await;
+            assert_eq!(ui.shown, ["Me is already on the watch list of INC001."]);
+        }
+
+        #[tokio::test]
+        async fn removes_a_matched_member_from_both_lists() {
+            let mut server = Server::new_async().await;
+            let watch_list = format!("{},{}", id(2), id(3));
+            let _record = mock_record(&mut server, &watch_list, &id(2)).await;
+            let patch = mock_patch(
+                &mut server,
+                serde_json::json!({"watch_list": id(3), "work_notes_list": ""}),
+                &format!(
+                    r#"{{"result":{{"number":"INC001","watch_list":"{}","work_notes_list":""}}}}"#,
+                    id(3)
+                ),
+            )
+            .await;
+            let mut ui = Scripted {
+                confirms: [true].into(),
+                ..Scripted::default()
+            };
+            let request = WatchRequest {
+                lists: Some(WatcherList::ALL.to_vec()),
+                user: Some("blaser".into()),
+                ..WatchRequest::default()
+            };
+            watch(
+                &client(&server),
+                TicketKind::Incident,
+                "INC001",
+                WatchOp::Remove,
+                request,
+                &mut ui,
+            )
+            .await
+            .unwrap();
+            patch.assert_async().await;
+            assert!(
+                ui.shown[0].contains("Watch list: Blaser, Michael (ID); Me → Me"),
+                "{:?}",
+                ui.shown
+            );
+            assert!(ui.shown[0].contains("Work notes list: Blaser, Michael (ID) → -"));
+        }
+
+        #[tokio::test]
+        async fn refuses_kinds_without_editable_lists_before_any_request() {
+            let server = Server::new_async().await;
+            for kind in [
+                TicketKind::IncidentTask,
+                TicketKind::Problem,
+                TicketKind::Outage,
+            ] {
+                let mut ui = Scripted::default();
+                let result = watch(
+                    &client(&server),
+                    kind,
+                    "X1",
+                    WatchOp::Add,
+                    WatchRequest::default(),
+                    &mut ui,
+                )
+                .await;
+                assert!(result.is_err(), "{kind:?}");
+            }
         }
     }
 }
