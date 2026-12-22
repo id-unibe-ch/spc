@@ -2,7 +2,7 @@ use std::cell::RefCell;
 use std::convert::Infallible;
 use std::time::Duration;
 
-use anyhow::Context;
+use anyhow::{Context, bail};
 use clap::Args;
 use tokio::time::Instant;
 
@@ -10,6 +10,7 @@ use crate::amb::{self, Bus};
 use crate::client::{SESSION_REJECTED, ServiceNowClient, assignee_clause};
 use crate::config::{DaemonConfig, Transport};
 use crate::credentials::KeyringCredentialStore;
+use crate::daemon_lock;
 use crate::images::is_valid_sys_id;
 use crate::notifier;
 use crate::query::OUTAGE_ACTIVE_QUERY;
@@ -39,6 +40,9 @@ pub struct DaemonCommand {
     /// Show a sample notification and exit
     #[arg(long)]
     test_notification: bool,
+    /// Started by `spc ui`: exit when stdin closes and quietly when another daemon runs
+    #[arg(long, hide = true)]
+    managed: bool,
 }
 
 struct Daemon {
@@ -59,6 +63,31 @@ impl DaemonCommand {
             )
             .await;
         }
+        let lock_path = daemon_lock::path()?;
+        let Some(_lock) = daemon_lock::acquire(&lock_path)? else {
+            let pid = daemon_lock::holder_pid(&lock_path)
+                .map(|pid| format!(" (pid {pid})"))
+                .unwrap_or_default();
+            if self.managed {
+                log(&format!("spc daemon is already running{pid}"));
+                return Ok(());
+            }
+            bail!("spc daemon is already running{pid}");
+        };
+        if !self.managed {
+            return self.watch().await;
+        }
+        let closed = stdin_closed();
+        tokio::select! {
+            result = self.watch() => result,
+            _ = closed => {
+                log("stopping: spc ui exited");
+                Ok(())
+            }
+        }
+    }
+
+    async fn watch(self) -> anyhow::Result<()> {
         let mut config = DaemonConfig::load()?;
         if let Some(transport) = self.transport {
             config.transport = transport;
@@ -123,6 +152,16 @@ impl DaemonCommand {
         updates.abort();
         result
     }
+}
+
+/// Resolves when stdin reaches its end or fails, i.e. when the starting `spc ui` is gone.
+fn stdin_closed() -> tokio::sync::oneshot::Receiver<()> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let _ = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
+        let _ = tx.send(());
+    });
+    rx
 }
 
 /// Logs and notifies once per newer spc release.

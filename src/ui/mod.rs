@@ -3,6 +3,7 @@
 mod app;
 mod bridge;
 mod create;
+mod daemon;
 mod detail;
 mod filter;
 mod picker;
@@ -79,6 +80,7 @@ async fn run_app(
         .compatibility()
         .and_then(|compatibility| compatibility.message(crate::instance::ignore_version()));
     let update_tx = tx.clone();
+    let supervisor = daemon::Supervisor::start(tx.clone());
     let mut app = App::new(client, tx, user, graphics);
     app.start();
     if let Some(warning) = build_warning {
@@ -90,8 +92,22 @@ async fn run_app(
         }
     });
 
+    let result = event_loop(terminal, &mut app, &mut rx, &input, theme).await;
+    if let Some(supervisor) = supervisor {
+        supervisor.shutdown().await;
+    }
+    result
+}
+
+async fn event_loop(
+    terminal: &mut DefaultTerminal,
+    app: &mut App,
+    rx: &mut mpsc::UnboundedReceiver<Message>,
+    input: &std_mpsc::Sender<Control>,
+    theme: &Theme,
+) -> anyhow::Result<()> {
     loop {
-        terminal.draw(|frame| render::draw(frame, &mut app, theme))?;
+        terminal.draw(|frame| render::draw(frame, app, theme))?;
         app.after_draw();
         if app.quit {
             return Ok(());
@@ -104,7 +120,7 @@ async fn run_app(
             app.handle(message);
         }
         if let Some(compose) = app.take_compose() {
-            suspend_for_editor(terminal, &input, compose)?;
+            suspend_for_editor(terminal, input, compose)?;
         }
         if app.take_clear() {
             terminal.clear()?;
