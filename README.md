@@ -25,8 +25,9 @@ Browse tickets, find the details that matter, and take action without hopping be
 On Linux, release archives need GTK3 and WebKitGTK 4.1 to open the sign-in
 window; install your distribution's runtime packages (for example,
 `libgtk-3-0`, `libwebkit2gtk-4.1-0`, and `glib-networking` on Ubuntu). macOS
-provides its own webview. Chrome and ChromeDriver are only needed if you choose
-the optional `--chrome` sign-in mode.
+provides its own webview. Windows uses the Microsoft Edge WebView2 Runtime;
+install the Evergreen Runtime if it is missing. Chrome and ChromeDriver are
+only needed if you choose the optional `--chrome` sign-in mode.
 
 ### Install with Nix
 
@@ -60,8 +61,10 @@ Download the archive for your system from [GitHub Releases](https://github.com/i
 | Linux, Intel/AMD 64-bit | `spc-<version>-x86_64-unknown-linux-gnu.tar.gz` |
 | Linux, ARM 64-bit | `spc-<version>-aarch64-unknown-linux-gnu.tar.gz` |
 | macOS, Apple silicon | `spc-<version>-aarch64-apple-darwin.tar.gz` |
+| Windows, Intel/AMD 64-bit | `spc-<version>-x86_64-pc-windows-msvc.zip` |
 
-Extract the archive, then put the `spc` program somewhere on your `PATH`, such as `/usr/local/bin`.
+Extract the archive, then put `spc` (or `spc.exe` on Windows) somewhere on
+your `PATH`, such as `/usr/local/bin` on Unix-like systems.
 
 ## Your first steps
 
@@ -291,7 +294,8 @@ spc incident remind-me INC0012345
 
 Before an update is sent, `spc` shows you a preview and asks you to confirm.
 Work notes are internal; replies are visible to the customer. For notes and
-replies, your editor opens so you can write comfortably.
+replies, your editor opens so you can write comfortably (`$VISUAL`, then
+`$EDITOR`, otherwise `vi`, or Notepad on Windows).
 
 `remind-me` asks when to remind you (local time), adds a work note, creates a
 calendar event, and opens it in your calendar app. Supply `--at` to skip the
