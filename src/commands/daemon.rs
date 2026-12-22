@@ -7,7 +7,7 @@ use clap::Args;
 use tokio::time::Instant;
 
 use crate::amb::{self, Bus};
-use crate::client::{SESSION_REJECTED, ServiceNowClient, assignee_clause};
+use crate::client::{ServiceNowClient, assignee_clause, is_session_rejected};
 use crate::config::{DaemonConfig, Transport};
 use crate::credentials::KeyringCredentialStore;
 use crate::daemon_lock;
@@ -26,6 +26,8 @@ const BUS_RESYNC: Duration = Duration::from_secs(300);
 /// Events often come in bursts (several fields saved one after another).
 const DEBOUNCE: Duration = Duration::from_secs(2);
 const MAX_RETRY: Duration = Duration::from_secs(300);
+/// A session rejected again this soon after signing in again ends the daemon.
+const RENEW_INTERVAL: Duration = Duration::from_secs(300);
 /// How often the release check runs; it queries GitHub at most once a day (cached).
 const UPDATE_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 
@@ -97,16 +99,7 @@ impl DaemonCommand {
         }
         let profile = KeyringCredentialStore::load()
             .context("cannot watch tickets without a saved login; run `spc login` first")?;
-        let client = super::connect(&profile).await?;
-        let user = client
-            .current_user()
-            .await
-            .context("the saved session is not valid; run `spc login` again")?;
-        let user_sys_id = user
-            .user_sys_id
-            .clone()
-            .filter(|id| is_valid_sys_id(id))
-            .context("current user response has no valid user sys_id")?;
+        let (client, user, user_sys_id) = sign_in(&profile).await?;
         let groups = client
             .user_groups(&user_sys_id)
             .await
@@ -117,7 +110,7 @@ impl DaemonCommand {
             groups.clone(),
             config.notify,
         );
-        let daemon = Daemon {
+        let mut daemon = Daemon {
             client,
             config,
             user_sys_id,
@@ -141,7 +134,7 @@ impl DaemonCommand {
 
         let result = daemon.watch().await;
         if let Err(error) = &result
-            && is_rejected(error)
+            && is_session_rejected(error)
         {
             let _ = notifier::show(
                 "spc daemon stopped".to_owned(),
@@ -152,6 +145,23 @@ impl DaemonCommand {
         updates.abort();
         result
     }
+}
+
+/// Connects with the saved login and validates it through the current user.
+async fn sign_in(
+    profile: &crate::credentials::LoginProfile,
+) -> anyhow::Result<(ServiceNowClient, crate::client::CurrentUser, String)> {
+    let client = super::connect(profile).await?;
+    let user = client
+        .current_user()
+        .await
+        .context("the saved session is not valid; run `spc login` again")?;
+    let user_sys_id = user
+        .user_sys_id
+        .clone()
+        .filter(|id| is_valid_sys_id(id))
+        .context("current user response has no valid user sys_id")?;
+    Ok((client, user, user_sys_id))
 }
 
 /// Resolves when stdin reaches its end or fails, i.e. when the starting `spc ui` is gone.
@@ -184,7 +194,40 @@ impl Daemon {
         watch_query(&self.user_sys_id, &self.groups, self.config.notify.watched)
     }
 
-    async fn watch(&self) -> anyhow::Result<()> {
+    /// Follows changes until the session is rejected. A rejected session is renewed once from
+    /// the saved login (which may have been replaced by `spc login` meanwhile); only a session
+    /// rejected again within [`RENEW_INTERVAL`] or a failed renewal ends the daemon.
+    async fn watch(&mut self) -> anyhow::Result<()> {
+        let mut renewed: Option<Instant> = None;
+        loop {
+            let Err(error) = self.follow().await;
+            if !is_session_rejected(&error)
+                || renewed.is_some_and(|at| at.elapsed() < RENEW_INTERVAL)
+            {
+                return Err(error);
+            }
+            log(&format!("{error:#}; signing in again"));
+            if let Err(renew) = self.renew().await {
+                log(&format!("could not sign in again: {renew:#}"));
+                return Err(error);
+            }
+            renewed = Some(Instant::now());
+            log("signed in again");
+        }
+    }
+
+    /// Replaces the client with one built from the saved login, for the same user.
+    async fn renew(&mut self) -> anyhow::Result<()> {
+        let profile = KeyringCredentialStore::load().context("no saved login")?;
+        let (client, _, user_sys_id) = sign_in(&profile).await?;
+        if user_sys_id != self.user_sys_id {
+            bail!("the saved login belongs to another user; restart `spc daemon`");
+        }
+        self.client = client;
+        self.refresh(&self.config.kinds.clone()).await
+    }
+
+    async fn follow(&self) -> anyhow::Result<Infallible> {
         let interval = Duration::from_secs(self.config.poll_interval);
         if self.config.transport == Transport::Poll {
             loop {
@@ -195,7 +238,7 @@ impl Daemon {
         let mut retry = Duration::from_secs(5);
         loop {
             let Err(error) = self.listen().await;
-            if is_rejected(&error) {
+            if is_session_rejected(&error) {
                 return Err(error);
             }
             log(&format!("message bus unavailable: {error:#}"));
@@ -259,7 +302,9 @@ impl Daemon {
                 .await
             {
                 Ok(tickets) => tickets,
-                Err(error) if is_rejected(&error) => return Err(error),
+                Err(error) if is_session_rejected(&error) => {
+                    return Err(error.context(format!("could not load {}", kind.plural())));
+                }
                 Err(error) => {
                     log(&format!("could not load {}: {error:#}", kind.plural()));
                     continue;
@@ -301,12 +346,6 @@ fn record_channels(kinds: &[TicketKind], task_query: &str) -> Vec<String> {
         ));
     }
     channels
-}
-
-fn is_rejected(error: &anyhow::Error) -> bool {
-    error
-        .chain()
-        .any(|cause| cause.to_string() == SESSION_REJECTED)
 }
 
 fn log(message: &str) {
@@ -357,8 +396,14 @@ mod tests {
 
     #[test]
     fn detects_rejected_sessions_through_context() {
-        let error = anyhow::anyhow!(SESSION_REJECTED).context("could not load incidents");
-        assert!(is_rejected(&error));
-        assert!(!is_rejected(&anyhow::anyhow!("timeout")));
+        let error = anyhow::Error::from(crate::client::SessionRejected {
+            status: reqwest::StatusCode::UNAUTHORIZED,
+            path: "/api/now/v2/table/incident".into(),
+        })
+        .context("could not load incidents");
+        assert!(is_session_rejected(&error));
+        assert!(!is_session_rejected(&anyhow::anyhow!(
+            "session was rejected"
+        )));
     }
 }
