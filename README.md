@@ -319,7 +319,7 @@ spc incident reply INC0012345
 spc incident resolve INC0012345
 ```
 
-Before an update is sent, `spc` shows you a preview and asks you to confirm. Work notes are internal; replies are visible to the customer. For notes and replies, your editor opens so you can write comfortably.
+Before an update is sent, `spc` shows you a preview and asks you to confirm. Work notes are internal; replies are visible to the customer. For notes and replies, your editor opens so you can write comfortably. The top of the file shows the ticket (state, priority, caller, assignee, group, description) and its conversation, newest first, between two `---` lines; that block is removed before sending, so everything you write below it, including `#` headings, is kept.
 
 `categorize` and `create` ask for the service and its offering in one list of
 `Service › Offering` entries; type part of either name to narrow it down, so
@@ -419,8 +419,8 @@ change per case).
 
 The combined plan editor starts with the existing justification,
 implementation, risk and impact, backout, and test plans. Write under each
-labeled comment marker without changing the markers; an empty section clears
-that plan. Saving previews the changes and asks for confirmation before
+`## <plan>` heading without changing or reordering these headings (other
+headings are kept); an empty section clears that plan. Saving previews the changes and asks for confirmation before
 updating the changed fields together. `-m` requires a named plan.
 
 In `spc ui`, press `t` to transition a change, `S`/`F` to record the actual

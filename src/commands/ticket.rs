@@ -367,10 +367,9 @@ impl Interaction for Terminal {
     async fn compose(
         &mut self,
         initial: &str,
-        help: Vec<String>,
-        style: editor::CommentStyle,
+        header: editor::Header,
     ) -> anyhow::Result<Option<String>> {
-        editor::edit(initial, &help, style)
+        editor::edit(initial, &header)
     }
 
     async fn confirm(&mut self, preview: String, prompt: &str) -> anyhow::Result<bool> {

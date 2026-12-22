@@ -31,9 +31,9 @@ use crate::creation::{
     automatic_group_choice, find_choice,
 };
 use crate::description::description_markdown;
-use crate::editor::CommentStyle;
+use crate::editor::Header;
 use crate::images::{self, ImageRef, collect_images, temp_file_name, write_temp_image};
-use crate::journal::{JournalEntry, JournalKind, quote};
+use crate::journal::{JournalEntry, JournalKind, editor_context, quote};
 use crate::reminder::Reminder;
 use crate::resolution::{FieldChoice, Resolution, display};
 use crate::ticket::{Reference, Related, Ticket, TicketKind, TicketSummary, normalize_number};
@@ -59,8 +59,7 @@ pub trait Interaction: Send {
     fn compose(
         &mut self,
         initial: &str,
-        help: Vec<String>,
-        style: CommentStyle,
+        header: Header,
     ) -> impl Future<Output = anyhow::Result<Option<String>>> + Send;
 
     /// Shows `preview` and asks `prompt`; anything but an explicit yes is a no.
@@ -308,19 +307,12 @@ pub async fn assignment_group(
         ensure_editable(&form.number, form.assigned_to.readonly, "assignee")?;
     }
     if !update.is_empty() {
-        let help = editor_help(
+        let help = editor_header(
             &form.number,
             "Work note (internal) explaining the assignment group change.",
-            CommentStyle::Hash,
+            false,
         );
-        let note = compose(
-            ui,
-            work_note,
-            &default_work_note(kind, &group),
-            help,
-            CommentStyle::Hash,
-        )
-        .await?;
+        let note = compose(ui, work_note, &default_work_note(kind, &group), help).await?;
         update.work_note = Some(normalize_work_note(&note.unwrap_or_default())?);
     }
     confirm_and_apply(client, kind, &form, update, ui).await
@@ -484,19 +476,12 @@ pub async fn categorize(
         ui.info("No change.".to_owned());
         return Ok(());
     }
-    let help = editor_help(
+    let help = editor_header(
         &ticket_title(&ticket),
         "Work note (internal) explaining the recategorization.",
-        CommentStyle::Hash,
+        false,
     );
-    let Some(note) = compose(
-        ui,
-        work_note,
-        &update.default_work_note(kind, &form),
-        help,
-        CommentStyle::Hash,
-    )
-    .await?
+    let Some(note) = compose(ui, work_note, &update.default_work_note(kind, &form), help).await?
     else {
         ui.info("Aborted: a work note is required.".to_owned());
         return Ok(());
@@ -622,8 +607,11 @@ pub async fn add_journal(
         JournalKind::WorkNote => "Work note (internal, only visible to agents).",
         JournalKind::Comment => "Additional comment: this text is SENT TO THE CUSTOMER.",
     };
-    let help = editor_help(&ticket_title(&ticket), purpose, CommentStyle::Hash);
-    let Some(text) = compose(ui, message, "", help, CommentStyle::Hash).await? else {
+    let mut help = editor_header(&ticket_title(&ticket), purpose, false);
+    if message.is_none() {
+        help = with_ticket_context(client, kind, &ticket, help, ui).await;
+    }
+    let Some(text) = compose(ui, message, "", help).await? else {
         ui.info("Aborted: empty message.".to_owned());
         return Ok(());
     };
@@ -767,12 +755,15 @@ pub async fn resolve(
     };
 
     let title = ticket_title(&ticket);
-    let help = editor_help(
+    let mut help = editor_header(
         &title,
         &format!("Resolution notes for {what} \"{}\".", code.label()),
-        CommentStyle::Hash,
+        false,
     );
-    let Some(notes) = compose(ui, message, "", help, CommentStyle::Hash).await? else {
+    if message.is_none() {
+        help = with_ticket_context(client, kind, &ticket, help, ui).await;
+    }
+    let Some(notes) = compose(ui, message, "", help).await? else {
         ui.info("Aborted: resolution notes are required.".to_owned());
         return Ok(());
     };
@@ -873,13 +864,13 @@ pub async fn transition_change(
                 }
             }
         };
-        let help = editor_help(
+        let help = editor_header(
             &title,
             &format!("Close notes for close code \"{}\".", code.label()),
-            CommentStyle::Hash,
+            false,
         );
         let initial = ticket.change_details.close_notes.clone();
-        let Some(text) = compose(ui, message, &initial, help, CommentStyle::Hash).await? else {
+        let Some(text) = compose(ui, message, &initial, help).await? else {
             ui.info("Aborted: close notes are required.".to_owned());
             return Ok(());
         };
@@ -1038,16 +1029,14 @@ pub async fn edit_plan(
         if message.is_some() {
             bail!("--message requires a plan field");
         }
-        let help = vec![
-            title.clone(),
-            "Write below each labeled section; do not edit the section markers.".to_owned(),
-            "Empty sections clear their plans. Markdown headings are kept.".to_owned(),
-            "You will see a preview and confirm before anything is sent.".to_owned(),
-        ];
-        let Some(text) = ui
-            .compose(&plan_template(details), help, CommentStyle::Html)
-            .await?
-        else {
+        let help = Header::new().entry("spc", title.clone()).entry(
+            "help",
+            "Write below each \"## <plan>\" heading; do not edit or reorder these headings.\n\
+                 Empty sections clear their plans. Other Markdown headings are kept.\n\
+                 This block between the --- lines is not sent.\n\
+                 You will see a preview and confirm before anything is sent.",
+        );
+        let Some(text) = ui.compose(&plan_template(details), help).await? else {
             ui.info("Aborted: empty text.".to_owned());
             return Ok(());
         };
@@ -1083,12 +1072,8 @@ pub async fn edit_plan(
         return Ok(());
     };
     let current = field.current(details).trim().to_owned();
-    let help = editor_help(
-        &title,
-        &format!("{} of the change.", field.label()),
-        CommentStyle::Hash,
-    );
-    let Some(text) = compose(ui, message, &current, help, CommentStyle::Hash).await? else {
+    let help = editor_header(&title, &format!("{} of the change.", field.label()), false);
+    let Some(text) = compose(ui, message, &current, help).await? else {
         ui.info("Aborted: empty text.".to_owned());
         return Ok(());
     };
@@ -1493,18 +1478,13 @@ async fn prepare_create(
                 continue;
             }
             CreateField::Description => {
-                let style = if kind.supports_create() {
-                    CommentStyle::Html
-                } else {
-                    CommentStyle::Hash
-                };
-                let help = editor_help(
+                let help = editor_header(
                     &format!("New {}: {}", kind.noun(), draft.short_description),
                     "Description of the ticket.",
-                    style,
+                    kind.supports_create(),
                 );
                 let initial = input.prefill.description.clone();
-                draft.description = compose(ui, input.description.take(), &initial, help, style)
+                draft.description = compose(ui, input.description.take(), &initial, help)
                     .await?
                     .unwrap_or_default();
                 if required && draft.description.trim().is_empty() {
@@ -2001,21 +1981,39 @@ pub fn ticket_title(ticket: &Ticket) -> String {
     }
 }
 
-/// Help lines shown above the text in the editor.
-pub fn editor_help(title: &str, purpose: &str, style: CommentStyle) -> Vec<String> {
-    vec![
-        title.to_owned(),
-        purpose.to_owned(),
-        String::new(),
-        match style {
-            CommentStyle::Hash => "Lines starting with '#' are ignored; an empty message aborts.",
-            CommentStyle::Html => {
-                "Write Markdown; headings starting with '#' are kept. An empty description aborts."
-            }
-        }
-        .to_owned(),
-        "You will see a preview and confirm before anything is sent.".to_owned(),
-    ]
+/// Frontmatter shown above the text in the editor.
+pub fn editor_header(title: &str, purpose: &str, markdown: bool) -> Header {
+    let mut help = Vec::new();
+    if markdown {
+        help.push("Write Markdown; headings starting with '#' are kept.");
+    }
+    help.extend([
+        "This block between the --- lines is not sent; an empty text aborts.",
+        "You will see a preview and confirm before anything is sent.",
+    ]);
+    Header::new()
+        .entry("spc", title)
+        .entry("purpose", purpose)
+        .entry("help", help.join("\n"))
+}
+
+/// Adds the ticket's metadata, description, and conversation to the editor header.
+async fn with_ticket_context(
+    client: &ServiceNowClient,
+    kind: TicketKind,
+    ticket: &Ticket,
+    mut header: Header,
+    ui: &mut impl Interaction,
+) -> Header {
+    let mut warnings = Vec::new();
+    let entries = load_activity(client, kind, ticket, &mut |warning| warnings.push(warning)).await;
+    for warning in warnings {
+        ui.warn(warning);
+    }
+    for (key, value) in editor_context(kind, ticket, &entries) {
+        header.push(key, value);
+    }
+    header
 }
 
 /// Returns `--message` text, or asks for it in the editor; `None` if the text is empty.
@@ -2023,15 +2021,14 @@ async fn compose(
     ui: &mut impl Interaction,
     message: Option<String>,
     initial: &str,
-    help: Vec<String>,
-    style: CommentStyle,
+    header: Header,
 ) -> anyhow::Result<Option<String>> {
     match message {
         Some(message) => {
             let message = message.trim();
             Ok((!message.is_empty()).then(|| message.to_owned()))
         }
-        None => ui.compose(initial, help, style).await,
+        None => ui.compose(initial, header).await,
     }
 }
 
@@ -2134,7 +2131,7 @@ mod tests {
         texts: VecDeque<Option<String>>,
         confirms: VecDeque<bool>,
         shown: Vec<String>,
-        composed: Vec<(String, Vec<String>, CommentStyle)>,
+        composed: Vec<(String, Header)>,
     }
 
     impl Interaction for Scripted {
@@ -2157,10 +2154,9 @@ mod tests {
         async fn compose(
             &mut self,
             initial: &str,
-            help: Vec<String>,
-            style: CommentStyle,
+            header: Header,
         ) -> anyhow::Result<Option<String>> {
-            self.composed.push((initial.to_owned(), help, style));
+            self.composed.push((initial.to_owned(), header));
             Ok(self.texts.pop_front().expect("unexpected compose"))
         }
 
@@ -2241,7 +2237,7 @@ mod tests {
         patch.assert_async().await;
         assert_eq!(ui.composed.len(), 1);
         assert_eq!(ui.composed[0].0, plan_template(&details));
-        assert_eq!(ui.composed[0].2, CommentStyle::Html);
+        assert!(ui.composed[0].1.get("help").unwrap().contains("## <plan>"));
         assert!(ui.shown[0].contains("Justification:\n    │ New reason"));
         assert!(ui.shown[0].contains("Backout plan:\n    (clear)"));
         assert!(!ui.shown[0].contains("Implementation plan:"));
@@ -2269,11 +2265,7 @@ mod tests {
         for (text, confirm, invalid) in [
             (None, None, false),
             (Some(template.clone()), None, false),
-            (
-                Some(template.replace("<!-- spc-plan: Test plan -->", "")),
-                None,
-                true,
-            ),
+            (Some(template.replace("## Test plan", "")), None, true),
             (
                 Some(plan_template(&ChangeDetails::default())),
                 Some(false),
@@ -2416,6 +2408,12 @@ mod tests {
     async fn journal_flow_composes_previews_and_sends_after_confirmation() {
         let mut server = Server::new_async().await;
         let lookup = mock_ticket(&mut server).await;
+        let _activity = server
+            .mock("GET", "/api/now/sp/page")
+            .match_query(Matcher::Any)
+            .with_body(r#"{"result":{"stream":{"sys_id":"abc123","entries":[]}}}"#)
+            .create_async()
+            .await;
         let patch = server
             .mock("PATCH", "/api/now/v2/table/incident/abc123")
             .match_query(Matcher::Any)
@@ -2445,6 +2443,77 @@ mod tests {
         assert_eq!(ui.shown[1], "Sent comment on INC001.");
         lookup.assert_async().await;
         patch.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn journal_editor_shows_ticket_context_newest_first() {
+        use crate::creation::tests::id;
+
+        let mut server = Server::new_async().await;
+        let sys_id = id(1);
+        let _ticket = server
+            .mock("GET", "/api/now/v2/table/incident")
+            .match_query(Matcher::Any)
+            .with_body(format!(
+                r#"{{"result":[{{"sys_id":"{sys_id}","number":"INC001","short_description":"Broken","state":"In Progress","u_description_html":"<p>Printer is down</p>"}}]}}"#
+            ))
+            .create_async()
+            .await;
+        let page = server
+            .mock("GET", "/api/now/sp/page")
+            .match_query(Matcher::UrlEncoded("id".into(), "ticket".into()))
+            .with_body(format!(
+                r#"{{"result":{{"stream":{{"sys_id":"{sys_id}","entries":[
+                    {{"element":"comments","sys_created_on":"2026-12-10 10:00:00","sys_created_on_adjusted":"10.12.2026 11:00","name":"Caller","value":"First\n---\nreply"}},
+                    {{"element":"$$field_changes$$","sys_created_on":"2026-12-10 10:30:00","name":"Tech","change_entries":[{{"field_label":"State","old_value":"New","value":"In Progress","show_in_ui":true}}]}},
+                    {{"element":"work_notes","sys_created_on":"2026-12-10 11:00:00","sys_created_on_adjusted":"10.12.2026 12:00","name":"Tech","value":"Checked"}}
+                ]}}}}}}"#
+            ))
+            .expect(1)
+            .create_async()
+            .await;
+        let mut ui = Scripted {
+            texts: [None].into(),
+            confirms: [false].into(),
+            ..Scripted::default()
+        };
+        let client = client(&server);
+
+        add_journal(
+            &client,
+            TicketKind::Incident,
+            "INC001",
+            JournalKind::WorkNote,
+            None,
+            &mut ui,
+        )
+        .await
+        .unwrap();
+        add_journal(
+            &client,
+            TicketKind::Incident,
+            "INC001",
+            JournalKind::WorkNote,
+            Some("checked".into()),
+            &mut ui,
+        )
+        .await
+        .unwrap();
+
+        page.assert_async().await;
+        assert_eq!(ui.composed.len(), 1);
+        let header = &ui.composed[0].1;
+        assert_eq!(header.get("state"), Some("In Progress"));
+        assert_eq!(header.get("description"), Some("Printer is down"));
+        assert_eq!(
+            header.get("timeline"),
+            Some(
+                "10.12.2026 12:00 · Tech · Work note\n  Checked\n\n\
+                 10.12.2026 11:00 · Caller · Comment\n  First\n  ---\n  reply"
+            )
+        );
+        let (text, _) = crate::editor::template("", header);
+        assert_eq!(text.lines().filter(|line| *line == "---").count(), 2);
     }
 
     #[tokio::test]
@@ -2610,28 +2679,16 @@ mod tests {
     async fn message_flag_skips_editor_and_empty_text_aborts() {
         let mut ui = Scripted::default();
         assert_eq!(
-            compose(
-                &mut ui,
-                Some("  Hello \n".into()),
-                "",
-                Vec::new(),
-                CommentStyle::Hash,
-            )
-            .await
-            .unwrap()
-            .as_deref(),
+            compose(&mut ui, Some("  Hello \n".into()), "", Header::new(),)
+                .await
+                .unwrap()
+                .as_deref(),
             Some("Hello")
         );
         assert_eq!(
-            compose(
-                &mut ui,
-                Some(" \n".into()),
-                "",
-                Vec::new(),
-                CommentStyle::Hash,
-            )
-            .await
-            .unwrap(),
+            compose(&mut ui, Some(" \n".into()), "", Header::new(),)
+                .await
+                .unwrap(),
             None
         );
     }
