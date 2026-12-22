@@ -5,7 +5,7 @@ use tokio::sync::{mpsc::UnboundedSender, oneshot};
 
 use super::Message;
 use crate::actions::Interaction;
-use crate::editor::CommentStyle;
+use crate::editor::Header;
 
 pub enum Prompt {
     Pick {
@@ -21,8 +21,7 @@ pub enum Prompt {
     },
     Compose {
         initial: String,
-        help: Vec<String>,
-        style: CommentStyle,
+        header: Header,
         reply: oneshot::Sender<anyhow::Result<Option<String>>>,
     },
     Confirm {
@@ -88,17 +87,11 @@ impl Interaction for Bridge {
         self.ask(prompt, answer).await
     }
 
-    async fn compose(
-        &mut self,
-        initial: &str,
-        help: Vec<String>,
-        style: CommentStyle,
-    ) -> anyhow::Result<Option<String>> {
+    async fn compose(&mut self, initial: &str, header: Header) -> anyhow::Result<Option<String>> {
         let (reply, answer) = oneshot::channel();
         let prompt = Prompt::Compose {
             initial: initial.to_owned(),
-            help,
-            style,
+            header,
             reply,
         };
         self.ask(prompt, answer).await?

@@ -283,7 +283,7 @@ impl PlanField {
 }
 
 fn plan_marker(field: PlanField) -> String {
-    format!("<!-- spc-plan: {} -->", field.label())
+    format!("## {}", field.label())
 }
 
 /// Prefills all change plans in one editor buffer with boundaries that are not saved.
@@ -301,14 +301,18 @@ pub fn plan_template(details: &ChangeDetails) -> String {
         .join("\n")
 }
 
-/// Parses the ordered editor-only markers, refusing ambiguous or missing sections.
+/// Parses the ordered `## <label>` section headings, refusing ambiguous or missing sections.
+/// Other headings are content.
 pub fn parse_plan_template(text: &str) -> anyhow::Result<Vec<(PlanField, String)>> {
     let mut sections = Vec::new();
     let mut content = String::new();
     let mut next = 0;
     for line in text.lines() {
         let line = line.trim_end_matches('\r');
-        if line.starts_with("<!-- spc-plan:") {
+        if PlanField::ALL
+            .iter()
+            .any(|&field| line == plan_marker(field))
+        {
             if next >= PlanField::ALL.len() || line != plan_marker(PlanField::ALL[next]) {
                 bail!("invalid change plan section marker or order");
             }
@@ -462,12 +466,12 @@ mod tests {
     #[test]
     fn combined_plan_round_trips_multiline_text_and_empty_sections() {
         let details = ChangeDetails {
-            justification: "Why\n\n# Markdown heading".into(),
+            justification: "Why\n\n# Markdown heading\n\n## Details".into(),
             test_plan: "Run tests".into(),
             ..ChangeDetails::default()
         };
         let template = plan_template(&details);
-        assert!(template.contains("<!-- spc-plan: Risk and impact analysis -->"));
+        assert!(template.contains("## Risk and impact analysis"));
         let parsed = parse_plan_template(&template).unwrap();
         assert_eq!(parsed.len(), 5);
         assert_eq!(parsed[0], (PlanField::Justification, details.justification));
@@ -479,12 +483,9 @@ mod tests {
     fn combined_plan_rejects_modified_missing_or_duplicate_markers() {
         let template = plan_template(&ChangeDetails::default());
         for invalid in [
-            template.replace("<!-- spc-plan: Test plan -->", ""),
-            template.replace(
-                "<!-- spc-plan: Test plan -->",
-                "<!-- spc-plan: Backout plan -->",
-            ),
-            template.replace("<!-- spc-plan: Test plan -->", "<!-- spc-plan: Testing -->"),
+            template.replace("## Test plan", ""),
+            template.replace("## Test plan", "## Backout plan"),
+            template.replace("## Test plan", "## Testing"),
             format!("unmarked text\n{template}"),
         ] {
             assert!(parse_plan_template(&invalid).is_err(), "{invalid}");

@@ -27,7 +27,7 @@ use crate::categorization::ServiceOffering;
 use crate::change::WorkTime;
 use crate::client::{CurrentUser, ServiceNowClient};
 use crate::creation::{CreateField, CreateForm, CreatedTicket};
-use crate::editor::CommentStyle;
+use crate::editor::Header;
 use crate::images::{self, ImageRef};
 use crate::journal::JournalKind;
 use crate::query::{Column, ListQuery, Sort};
@@ -270,8 +270,7 @@ enum Action {
 
 pub struct Compose {
     pub initial: String,
-    pub help: Vec<String>,
-    pub style: CommentStyle,
+    pub header: Header,
     pub reply: oneshot::Sender<anyhow::Result<Option<String>>>,
 }
 
@@ -1369,19 +1368,18 @@ impl App {
             CreateOutcome::Search(field, text) => self.create_query(&mut dialog, field, text),
             CreateOutcome::EditDescription => {
                 let (reply, answer) = oneshot::channel();
-                let help = actions::editor_help(
+                let header = actions::editor_header(
                     &format!(
                         "New {}: {}",
                         dialog.kind.noun(),
                         dialog.draft.short_description
                     ),
                     "Description of the ticket.",
-                    CommentStyle::Html,
+                    dialog.kind.supports_create(),
                 );
                 self.compose = Some(Compose {
                     initial: dialog.draft.description.clone(),
-                    help,
-                    style: CommentStyle::Html,
+                    header,
                     reply,
                 });
                 let tx = self.tx.clone();
@@ -1521,14 +1519,12 @@ impl App {
             }
             Prompt::Compose {
                 initial,
-                help,
-                style,
+                header,
                 reply,
             } => {
                 self.compose = Some(Compose {
                     initial,
-                    help,
-                    style,
+                    header,
                     reply,
                 });
             }
@@ -2161,6 +2157,14 @@ mod tests {
             ))
             .create_async()
             .await;
+        let _activity = server
+            .mock("GET", "/api/now/sp/page")
+            .match_query(Matcher::Any)
+            .with_body(format!(
+                r#"{{"result":{{"stream":{{"sys_id":"{SYS_ID}","entries":[]}}}}}}"#
+            ))
+            .create_async()
+            .await;
         let patch = server
             .mock(
                 "PATCH",
@@ -2181,7 +2185,12 @@ mod tests {
         assert!(app.action.is_some());
         pump(&mut app, &mut rx, |app| app.compose.is_some()).await;
         let compose = app.take_compose().unwrap();
-        assert!(compose.help.iter().any(|line| line.contains("Work note")));
+        assert!(
+            compose
+                .header
+                .get("purpose")
+                .is_some_and(|purpose| purpose.contains("Work note"))
+        );
         compose.reply.send(Ok(Some("Checked".into()))).unwrap();
 
         pump(&mut app, &mut rx, |app| {

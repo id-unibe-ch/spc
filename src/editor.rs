@@ -4,12 +4,6 @@ use anyhow::{Context, bail};
 
 const FALLBACK_EDITOR: &str = "vi";
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum CommentStyle {
-    Hash,
-    Html,
-}
-
 /// Picks the editor like git: `$VISUAL`, then `$EDITOR`, then `vi`.
 pub fn editor_command(visual: Option<String>, editor: Option<String>) -> String {
     [visual, editor]
@@ -34,23 +28,88 @@ const LINE_ARG_EDITORS: &[&str] = &[
     "helix",
 ];
 
-/// Builds the editor buffer: help lines, a blank line, then the initial text.
-/// Returns the buffer and the 1-based line where the text starts.
-pub fn template(initial: &str, help: &[String], style: CommentStyle) -> (String, usize) {
-    let mut text = String::new();
-    for line in help {
-        match style {
-            CommentStyle::Hash if line.is_empty() => text.push_str("#\n"),
-            CommentStyle::Hash => text.push_str(&format!("# {line}\n")),
-            CommentStyle::Html => {
-                text.push_str("<!-- spc: ");
-                text.push_str(&line.replace("--", "- -"));
-                text.push_str(" -->\n");
-            }
+/// Delimits the frontmatter block that carries help and ticket context.
+const DELIMITER: &str = "---";
+
+/// Help and context shown in a frontmatter block above the text; never sent.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Header {
+    entries: Vec<(String, String)>,
+}
+
+impl Header {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Adds `key: value`; multi-line values become an indented block. Empty values are skipped.
+    pub fn entry(mut self, key: &str, value: impl Into<String>) -> Self {
+        self.push(key, value);
+        self
+    }
+
+    pub fn push(&mut self, key: &str, value: impl Into<String>) {
+        let value = value.into();
+        if !value.trim().is_empty() {
+            self.entries.push((key.to_owned(), value));
         }
     }
-    if !help.is_empty() {
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[cfg(test)]
+    pub fn get(&self, key: &str) -> Option<&str> {
+        self.entries
+            .iter()
+            .find(|(name, _)| name == key)
+            .map(|(_, value)| value.as_str())
+    }
+
+    /// Every line is either `key: …` or indented, so none can equal the delimiter.
+    fn render(&self) -> String {
+        let mut text = String::new();
+        for (key, value) in &self.entries {
+            let key: String = key
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() {
+                        c.to_ascii_lowercase()
+                    } else {
+                        '_'
+                    }
+                })
+                .collect();
+            let value = value.trim_end();
+            if value.contains('\n') {
+                text.push_str(&format!("{key}: |\n"));
+                for line in value.lines() {
+                    let line = line.trim_end();
+                    if line.is_empty() {
+                        text.push('\n');
+                    } else {
+                        text.push_str(&format!("  {line}\n"));
+                    }
+                }
+            } else {
+                text.push_str(&format!("{key}: {}\n", value.trim()));
+            }
+        }
+        text
+    }
+}
+
+/// Builds the editor buffer: the frontmatter, a blank line, then the initial text.
+/// Returns the buffer and the 1-based line where the text starts.
+pub fn template(initial: &str, header: &Header) -> (String, usize) {
+    let mut text = String::new();
+    if !header.is_empty() {
+        text.push_str(DELIMITER);
         text.push('\n');
+        text.push_str(&header.render());
+        text.push_str(DELIMITER);
+        text.push_str("\n\n");
     }
     let line = text.lines().count() + 1;
     text.push_str(initial.trim_end());
@@ -72,39 +131,38 @@ fn shell_command(editor: &str, line: usize) -> String {
     }
 }
 
-/// Drops help comments and surrounding blank lines; `None` if nothing remains.
-fn strip_editor_comments(text: &str, style: CommentStyle) -> Option<String> {
-    let lines: Vec<&str> = text
-        .lines()
-        .filter(|line| match style {
-            CommentStyle::Hash => !line.starts_with('#'),
-            CommentStyle::Html => !(line.starts_with("<!-- spc: ") && line.ends_with(" -->")),
-        })
-        .map(str::trim_end)
-        .collect();
-    let text = lines.join("\n").trim_matches('\n').to_owned();
+/// Drops a leading frontmatter block and surrounding blank lines; `None` if nothing remains.
+/// Without a closing delimiter everything counts as frontmatter, so the action aborts.
+fn strip_frontmatter(text: &str) -> Option<String> {
+    let mut lines = text.lines().map(|line| line.trim_end());
+    let body: Vec<&str> = match text.lines().next().map(str::trim_end) {
+        Some(DELIMITER) => {
+            lines.next();
+            if !lines.any(|line| line == DELIMITER) {
+                return None;
+            }
+            lines.collect()
+        }
+        _ => lines.collect(),
+    };
+    let text = body.join("\n").trim_matches('\n').to_owned();
     (!text.trim().is_empty()).then_some(text)
 }
 
-/// Opens the user's editor on a template and returns the text without comment lines.
+/// Opens the user's editor on a template and returns the text without the frontmatter.
 /// Returns `None` if the user left the message empty.
-pub fn edit(initial: &str, help: &[String], style: CommentStyle) -> anyhow::Result<Option<String>> {
+pub fn edit(initial: &str, header: &Header) -> anyhow::Result<Option<String>> {
     let editor = editor_command(std::env::var("VISUAL").ok(), std::env::var("EDITOR").ok());
-    edit_with(&editor, initial, help, style)
+    edit_with(&editor, initial, header)
 }
 
-fn edit_with(
-    editor: &str,
-    initial: &str,
-    help: &[String],
-    style: CommentStyle,
-) -> anyhow::Result<Option<String>> {
+fn edit_with(editor: &str, initial: &str, header: &Header) -> anyhow::Result<Option<String>> {
     let file = tempfile::Builder::new()
         .prefix("spc-")
         .suffix(".md")
         .tempfile()
         .context("failed to create a temporary file for the editor")?;
-    let (text, line) = template(initial, help, style);
+    let (text, line) = template(initial, header);
     std::fs::write(file.path(), text).context("failed to write the editor template")?;
 
     // Run through the shell so editors configured with arguments (e.g. `code --wait`) work.
@@ -119,7 +177,7 @@ fn edit_with(
         bail!("editor `{editor}` exited with {status}; nothing was sent");
     }
     let text = std::fs::read_to_string(file.path()).context("failed to read the edited text")?;
-    Ok(strip_editor_comments(&text, style))
+    Ok(strip_frontmatter(&text))
 }
 
 #[cfg(test)]
@@ -138,26 +196,25 @@ mod tests {
     }
 
     #[test]
-    fn template_puts_help_above_text_and_reports_text_line() {
-        let help = ["Work note for INC001".to_owned(), String::new()];
-        let (text, line) = template("Moving incident to Desk\n", &help, CommentStyle::Hash);
-        let (empty, empty_line) = template("", &help, CommentStyle::Hash);
+    fn template_puts_frontmatter_above_text_and_reports_text_line() {
+        let header = Header::new()
+            .entry("spc", "Work note for INC001")
+            .entry("timeline", "a · Tech · Work note\n  checked\n\n---");
+        let (text, line) = template("Moving incident to Desk\n", &header);
 
         assert_eq!(
             text,
-            "# Work note for INC001\n#\n\nMoving incident to Desk\n"
+            "---\nspc: Work note for INC001\ntimeline: |\n  a · Tech · Work note\n    checked\n\n  ---\n---\n\nMoving incident to Desk\n"
         );
-        assert_eq!(line, 4);
+        assert_eq!(line, 10);
         assert_eq!(text.lines().nth(line - 1), Some("Moving incident to Desk"));
         assert_eq!(
-            strip_editor_comments(&text, CommentStyle::Hash).as_deref(),
+            strip_frontmatter(&text).as_deref(),
             Some("Moving incident to Desk")
         );
-        assert_eq!((empty.lines().count(), empty_line), (4, 4));
-        assert_eq!(
-            template("Hi", &[], CommentStyle::Hash),
-            ("Hi\n".to_owned(), 1)
-        );
+        assert_eq!(template("", &header).1, 10);
+        assert_eq!(template("Hi", &Header::new()), ("Hi\n".to_owned(), 1));
+        assert!(Header::new().entry("empty", " ").is_empty());
     }
 
     #[test]
@@ -171,67 +228,31 @@ mod tests {
     }
 
     #[test]
-    fn strips_comments_and_keeps_inner_blank_lines() {
+    fn strips_only_leading_frontmatter_and_keeps_markdown() {
         assert_eq!(
-            strip_editor_comments("\nfirst  \n\n second\n# help\n\n", CommentStyle::Hash)
+            strip_frontmatter("---\nhelp: x\n---\n\n# Heading\n\nfirst  \n---\nsecond\n\n")
                 .as_deref(),
-            Some("first\n\n second")
+            Some("# Heading\n\nfirst\n---\nsecond")
         );
         assert_eq!(
-            strip_editor_comments("\n  \n# only help\n", CommentStyle::Hash),
-            None
+            strip_frontmatter("# not a comment\n").as_deref(),
+            Some("# not a comment")
         );
-        assert_eq!(
-            strip_editor_comments(&template("", &[], CommentStyle::Hash).0, CommentStyle::Hash),
-            None
-        );
-    }
-
-    #[test]
-    fn markdown_help_uses_html_comments_and_preserves_headings() {
-        let help = [
-            "New incident: a --> b".to_owned(),
-            "Write Markdown".to_owned(),
-        ];
-        let (text, line) = template("# Heading\n\nBody", &help, CommentStyle::Html);
-        assert_eq!(
-            text,
-            "<!-- spc: New incident: a - -> b -->\n<!-- spc: Write Markdown -->\n\n# Heading\n\nBody\n"
-        );
-        assert_eq!(line, 4);
-        assert_eq!(
-            strip_editor_comments(&text, CommentStyle::Html).as_deref(),
-            Some("# Heading\n\nBody")
-        );
-        assert_eq!(
-            strip_editor_comments("<!-- spc: Help -->\n", CommentStyle::Html),
-            None
-        );
-        assert_eq!(
-            strip_editor_comments("<!-- own note -->\n# Heading\n", CommentStyle::Html).as_deref(),
-            Some("<!-- own note -->\n# Heading")
-        );
+        assert_eq!(strip_frontmatter("---\nhelp: x\n---\n\n  \n"), None);
+        assert_eq!(strip_frontmatter("---\nhelp: x\nunclosed text\n"), None);
+        assert_eq!(strip_frontmatter(&template("", &Header::new()).0), None);
     }
 
     #[test]
     fn runs_editor_command_on_template_file() {
-        let help = ["help".to_owned()];
+        let header = Header::new().entry("help", "help");
 
-        let edited = edit_with(
-            "printf 'typed\\n# note\\n' >>",
-            "initial",
-            &help,
-            CommentStyle::Hash,
-        )
-        .unwrap();
-        let untouched = edit_with("true", "", &help, CommentStyle::Hash).unwrap();
-        let failed = edit_with("false", "initial", &help, CommentStyle::Hash).unwrap_err();
+        let edited = edit_with("printf '# typed\\n' >>", "initial", &header).unwrap();
+        let untouched = edit_with("true", "", &header).unwrap();
+        let failed = edit_with("false", "initial", &header).unwrap_err();
 
-        assert_eq!(edited.as_deref(), Some("initial\ntyped"));
+        assert_eq!(edited.as_deref(), Some("initial\n# typed"));
         assert_eq!(untouched, None);
         assert!(failed.to_string().contains("nothing was sent"), "{failed}");
-
-        let markdown = edit_with("true", "# Heading", &help, CommentStyle::Html).unwrap();
-        assert_eq!(markdown.as_deref(), Some("# Heading"));
     }
 }
