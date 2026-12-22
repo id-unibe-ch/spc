@@ -1,10 +1,10 @@
 //! Single-instance lock of `spc daemon`: an exclusive advisory lock on
 //! `$XDG_STATE_HOME/spc/daemon.lock` (or the local data directory), held for the daemon's
 //! lifetime. The operating system releases it when the process ends, even after a crash.
-//! The holder writes its PID into the file for messages.
+//! The holder writes its PID into `daemon.pid` beside it for messages: Windows locks are
+//! mandatory, so other processes cannot read the locked file itself.
 
 use std::fs::{File, OpenOptions, TryLockError};
-use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
@@ -32,14 +32,12 @@ impl Drop for Lock {
 
 /// Takes the lock; `None` while another process holds it.
 pub fn acquire(path: &Path) -> anyhow::Result<Option<Lock>> {
-    let Some(mut file) = try_lock(path)? else {
+    let Some(file) = try_lock(path)? else {
         return Ok(None);
     };
-    file.set_len(0)
-        .and_then(|()| file.rewind())
-        .and_then(|()| write!(file, "{}", std::process::id()))
-        .and_then(|()| file.flush())
-        .with_context(|| format!("could not write {}", path.display()))?;
+    let pid_path = pid_path(path);
+    std::fs::write(&pid_path, std::process::id().to_string())
+        .with_context(|| format!("could not write {}", pid_path.display()))?;
     Ok(Some(Lock { file }))
 }
 
@@ -50,9 +48,15 @@ pub fn is_held(path: &Path) -> anyhow::Result<bool> {
 
 /// The PID written by the holder, if readable.
 pub fn holder_pid(path: &Path) -> Option<u32> {
-    let mut text = String::new();
-    File::open(path).ok()?.read_to_string(&mut text).ok()?;
-    text.trim().parse().ok()
+    std::fs::read_to_string(pid_path(path))
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+}
+
+fn pid_path(lock: &Path) -> PathBuf {
+    lock.with_extension("pid")
 }
 
 fn try_lock(path: &Path) -> anyhow::Result<Option<File>> {
