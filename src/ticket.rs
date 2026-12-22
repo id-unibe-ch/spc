@@ -5,6 +5,7 @@ use serde_json::Value;
 use crate::creation::CreateField;
 use crate::images::is_valid_sys_id;
 use crate::resolution::RESOLVED_STATE;
+use crate::watchers::{WatcherList, Watchers};
 
 /// The ServiceNow task tables `spc` works with; everything table-specific is derived from here.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -111,6 +112,29 @@ impl TicketKind {
             Self::Outage => &[],
             _ => &WATCHER_FIELDS,
         }
+    }
+
+    /// Watch lists `show` displays (readable on the table).
+    pub fn readable_watcher_lists(self) -> &'static [WatcherList] {
+        match self {
+            Self::IncidentTask => &[WatcherList::Watch],
+            Self::Outage => &[],
+            _ => &WatcherList::ALL,
+        }
+    }
+
+    /// Watch lists `watch`/`unwatch` may change: those editable on the portal form (problems
+    /// stay read-only; incident tasks have none on their form).
+    pub fn editable_watcher_lists(self) -> &'static [WatcherList] {
+        match self {
+            Self::Incident | Self::UniBeCase | Self::Change => &WatcherList::ALL,
+            Self::ChangeTask => &[WatcherList::WorkNotes],
+            Self::IncidentTask | Self::Problem | Self::Outage => &[],
+        }
+    }
+
+    pub fn supports_watchers(self) -> bool {
+        !self.editable_watcher_lists().is_empty()
     }
 
     pub fn from_table(table: &str) -> Option<Self> {
@@ -617,6 +641,20 @@ pub struct Ticket {
         skip_serializing
     )]
     pub updated_by: String,
+    /// Raw `watch_list` (comma-separated user sys_ids).
+    #[serde(default, deserialize_with = "nullable_string", skip_serializing)]
+    pub watch_list: String,
+    /// Raw `work_notes_list` (comma-separated user sys_ids).
+    #[serde(default, deserialize_with = "nullable_string", skip_serializing)]
+    pub work_notes_list: String,
+    /// Display value of `watch_list` (names joined by ", ", although names contain commas).
+    #[serde(default, deserialize_with = "nullable_string", skip_serializing)]
+    pub watch_list_display: String,
+    #[serde(default, deserialize_with = "nullable_string", skip_serializing)]
+    pub work_notes_list_display: String,
+    /// Watch lists with resolved names, filled by `actions::load_watchers`.
+    #[serde(skip_deserializing, skip_serializing_if = "Watchers::is_empty")]
+    pub watchers: Watchers,
 }
 
 impl Ticket {
@@ -961,7 +999,9 @@ pub fn normalize_number(kind: TicketKind, number: &str) -> anyhow::Result<&str> 
 }
 
 /// Fields whose raw value is kept when a record is requested with `sysparm_display_value=all`.
-const RAW_FIELDS: [&str; 5] = [
+const RAW_FIELDS: [&str; 7] = [
+    "watch_list",
+    "work_notes_list",
     "sys_updated_on",
     "sys_updated_by",
     "u_customer_reply_pending",
@@ -999,6 +1039,15 @@ pub(crate) fn normalize_record(record: &mut Value) {
         .get("state")
         .and_then(|state| state.get("value"))
         .cloned();
+    for list in WatcherList::ALL {
+        let display = fields
+            .get(list.field())
+            .and_then(|field| field.get("display_value"))
+            .cloned();
+        if let Some(display) = display {
+            fields.insert(format!("{}_display", list.field()), display);
+        }
+    }
     for (name, value) in fields.iter_mut() {
         let Value::Object(object) = value else {
             continue;

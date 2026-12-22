@@ -321,6 +321,24 @@ spc incident resolve INC0012345
 
 Before an update is sent, `spc` shows you a preview and asks you to confirm. Work notes are internal; replies are visible to the customer. For notes and replies, your editor opens so you can write comfortably. The top of the file shows the ticket (state, priority, caller, assignee, group, description) and its conversation, newest first, between two `---` lines; that block is removed before sending, so everything you write below it, including `#` headings, is kept.
 
+#### Watch lists
+
+People on a ticket's **watch list** get mail about replies; people on its
+**work notes list** also get mail about work notes. `show` (and the TUI detail
+pane, key `W`) lists both. Add or remove people with `watch` and `unwatch`:
+
+```sh
+spc incident watch INC0012345 --me                     # asks which list
+spc incident watch INC0012345 --user "Muster" --list both
+spc case unwatch UniBe0003963 --me --list work-notes
+```
+
+`--list` takes `watch`, `work-notes`, or `both`. Without `--user` or `--me`,
+`watch` searches for a user and `unwatch` lets you pick a current member.
+Only lists the portal lets you edit can be changed: both on incidents, cases,
+and changes; only the work notes list on change tasks. Incident tasks and
+problems show their lists read-only; outages have none.
+
 `categorize` and `create` ask for the service and its offering in one list of
 `Service › Offering` entries; type part of either name to narrow it down, so
 you do not need to know which service an offering belongs to. `--offering` on

@@ -28,6 +28,7 @@ mod ticket;
 mod ui;
 mod update;
 mod watch;
+mod watchers;
 
 use std::io::IsTerminal;
 

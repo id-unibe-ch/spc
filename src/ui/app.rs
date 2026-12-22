@@ -19,7 +19,7 @@ use super::bridge::{Bridge, Note, Prompt};
 use super::create::{CreateDialog, CreateOutcome};
 use super::filter::{EMPTY_LABEL, EMPTY_VALUE, FilterDialog, FilterOutcome};
 use super::picker::{Item, Picker, PickerOutcome, TextInput};
-use crate::actions::{self, CreateInput, load_activity, load_images, load_related};
+use crate::actions::{self, CreateInput, load_activity, load_images, load_related, load_watchers};
 use crate::activity::ActivityEntry;
 use crate::assignment::Choice;
 use crate::attention::{self, Attention};
@@ -258,6 +258,7 @@ enum Action {
     AssignedTo,
     AssignToMe,
     AssignmentGroup,
+    Watch,
     CreateTask,
     CreateIncident,
     CreateChange,
@@ -1073,6 +1074,7 @@ impl App {
         let unsupported = match action {
             Action::Reply => (!kind.supports_reply()).then_some("replies"),
             Action::Categorize => (!kind.supports_categorize()).then_some("categorization"),
+            Action::Watch => (!kind.supports_watchers()).then_some("changing watch lists"),
             Action::CreateTask => kind.task_kind().is_none().then_some("creating tasks"),
             Action::CreateIncident => {
                 (kind != TicketKind::UniBeCase).then_some("creating an incident")
@@ -1100,6 +1102,7 @@ impl App {
             Action::AssignedTo => "assign",
             Action::AssignToMe => "assign to me",
             Action::AssignmentGroup => "assignment group",
+            Action::Watch => "watch list of",
             Action::CreateTask => "create task for",
             Action::CreateIncident => "create incident for",
             Action::CreateChange => "create change for",
@@ -1148,6 +1151,7 @@ impl App {
                 Action::AssignmentGroup => {
                     actions::assignment_group(client, kind, &number, None, &mut ui).await
                 }
+                Action::Watch => actions::manage_watchers(client, kind, &number, &mut ui).await,
                 Action::CreateTask => {
                     actions::create_task(client, kind, &number, CreateInput::default(), &mut ui)
                         .await
@@ -1723,6 +1727,7 @@ impl App {
             KeyCode::Char('a') => self.start_action(Action::AssignedTo),
             KeyCode::Char('A') => self.start_action(Action::AssignToMe),
             KeyCode::Char('g') => self.start_action(Action::AssignmentGroup),
+            KeyCode::Char('W') => self.start_action(Action::Watch),
             KeyCode::Char('n') => self.open_create(),
             KeyCode::Char('T') => self.start_action(Action::CreateTask),
             KeyCode::Char('I') => self.start_action(Action::CreateIncident),
@@ -2039,7 +2044,7 @@ async fn fetch_detail(
     kind: TicketKind,
     number: &str,
 ) -> anyhow::Result<Detail> {
-    let ticket = client.ticket(kind, number).await?;
+    let mut ticket = client.ticket(kind, number).await?;
     let mut activity_warnings = Vec::new();
     let mut image_warnings = Vec::new();
     let mut related_warnings = Vec::new();
@@ -2047,7 +2052,9 @@ async fn fetch_detail(
     let mut warn_activity = |text| activity_warnings.push(text);
     let mut warn_images = |text| image_warnings.push(text);
     let mut warn_related = |text| related_warnings.push(text);
-    let (activity, images, related, next_states) = tokio::join!(
+    let mut watcher_warnings = Vec::new();
+    let mut warn_watchers = |text| watcher_warnings.push(text);
+    let (activity, images, related, watchers, next_states) = tokio::join!(
         load_activity(client, kind, &ticket, &mut warn_activity),
         async {
             if kind.supports_images() {
@@ -2057,6 +2064,7 @@ async fn fetch_detail(
             }
         },
         load_related(client, kind, &ticket, &mut warn_related),
+        load_watchers(client, kind, &ticket, &mut warn_watchers),
         async {
             if !kind.supports_change_process() {
                 return None;
@@ -2072,7 +2080,9 @@ async fn fetch_detail(
     );
     activity_warnings.extend(image_warnings);
     activity_warnings.extend(related_warnings);
+    activity_warnings.extend(watcher_warnings);
     activity_warnings.extend(state_warnings);
+    ticket.watchers = watchers;
     Ok(Detail {
         kind,
         ticket,
@@ -2491,7 +2501,7 @@ mod tests {
         ));
         app.lists[app.kind].table.select(Some(0));
         for code in [
-            'w', 'M', 'R', 'x', 'c', 'g', 'a', 'A', 'T', 'I', 'C', 't', 'S', 'p', 'd',
+            'w', 'M', 'R', 'x', 'c', 'g', 'a', 'A', 'W', 'T', 'I', 'C', 't', 'S', 'p', 'd',
         ] {
             app.handle(key(KeyCode::Char(code)));
             assert_eq!(
@@ -2560,7 +2570,7 @@ mod tests {
         ));
         app.lists[app.kind].table.select(Some(0));
         for code in [
-            'w', 'M', 'R', 'x', 'c', 'g', 'a', 'A', 'T', 'I', 'C', 't', 'S', 'p', 'd',
+            'w', 'M', 'R', 'x', 'c', 'g', 'a', 'A', 'W', 'T', 'I', 'C', 't', 'S', 'p', 'd',
         ] {
             app.handle(key(KeyCode::Char(code)));
             assert_eq!(
