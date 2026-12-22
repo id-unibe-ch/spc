@@ -115,7 +115,9 @@ impl LoginCommand {
     }
 }
 
-fn preferred_chrome_binary(bundled: &Path, path: &OsStr) -> PathBuf {
+/// Chrome found on `path` (other than the bundled one), then at an `installed` location,
+/// otherwise the bundled binary.
+fn preferred_chrome_binary(bundled: &Path, path: &OsStr, installed: &[PathBuf]) -> PathBuf {
     for dir in env::split_paths(path).filter(|dir| Some(dir.as_path()) != bundled.parent()) {
         for name in chrome_binary_names() {
             let binary = dir.join(name);
@@ -124,31 +126,11 @@ fn preferred_chrome_binary(bundled: &Path, path: &OsStr) -> PathBuf {
             }
         }
     }
-
-    #[cfg(target_os = "windows")]
-    for binary in windows_chrome_paths() {
-        if executable(&binary) {
-            return binary;
-        }
-    }
-
-    #[cfg(target_os = "macos")]
-    {
-        let system_chrome =
-            Path::new("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome");
-        if executable(system_chrome) {
-            return system_chrome.to_path_buf();
-        }
-        if let Some(home) = env::var_os("HOME") {
-            let user_chrome = Path::new(&home)
-                .join("Applications/Google Chrome.app/Contents/MacOS/Google Chrome");
-            if executable(&user_chrome) {
-                return user_chrome;
-            }
-        }
-    }
-
-    bundled.to_path_buf()
+    installed
+        .iter()
+        .find(|binary| executable(binary))
+        .cloned()
+        .unwrap_or_else(|| bundled.to_path_buf())
 }
 
 fn chrome_binary_names() -> &'static [&'static str] {
@@ -162,21 +144,35 @@ fn chrome_binary_names() -> &'static [&'static str] {
     }
 }
 
-#[cfg(target_os = "windows")]
-fn windows_chrome_paths() -> Vec<PathBuf> {
-    let mut paths = Vec::new();
-    for variable in ["PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"] {
-        if let Some(directory) = env::var_os(variable) {
-            paths.push(
+/// Standard install locations of Chrome outside `PATH`.
+fn installed_chrome_paths() -> Vec<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        ["PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"]
+            .into_iter()
+            .filter_map(env::var_os)
+            .map(|directory| {
                 PathBuf::from(directory)
                     .join("Google")
                     .join("Chrome")
                     .join("Application")
-                    .join("chrome.exe"),
-            );
-        }
+                    .join("chrome.exe")
+            })
+            .collect()
     }
-    paths
+    #[cfg(target_os = "macos")]
+    {
+        let app = "Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
+        let mut paths = vec![Path::new("/").join(app)];
+        if let Some(home) = env::var_os("HOME") {
+            paths.push(Path::new(&home).join(app));
+        }
+        paths
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        Vec::new()
+    }
 }
 
 #[cfg(unix)]
@@ -194,7 +190,7 @@ async fn login_in_chrome(portal: &Url) -> anyhow::Result<Session> {
     let mut caps = DesiredCapabilities::chrome();
     if let Some(bundled) = env::var_os("SPC_CHROME_BINARY") {
         let path = env::var_os("PATH").unwrap_or_default();
-        let binary = preferred_chrome_binary(Path::new(&bundled), &path);
+        let binary = preferred_chrome_binary(Path::new(&bundled), &path, &installed_chrome_paths());
         caps.set_binary(
             binary
                 .to_str()
@@ -443,18 +439,29 @@ mod tests {
         fs::set_permissions(&local, fs::Permissions::from_mode(0o755))?;
 
         let path = env::join_paths([fallback_dir, temp.path().to_path_buf()])?;
-        assert_eq!(preferred_chrome_binary(&fallback, &path), local);
+        assert_eq!(preferred_chrome_binary(&fallback, &path, &[]), local);
         Ok(())
     }
 
-    #[cfg(not(target_os = "macos"))]
     #[test]
-    fn fallback_chrome_is_used_without_local_chrome() -> anyhow::Result<()> {
+    fn installed_chrome_is_preferred_over_fallback() -> anyhow::Result<()> {
         let temp = tempfile::tempdir()?;
         let fallback = temp.path().join(chrome_binary_names()[0]);
         let path = env::join_paths([temp.path()])?;
+        let missing = temp.path().join("missing").join("chrome");
+        let installed = temp.path().join("installed");
+        fs::write(&installed, "")?;
+        #[cfg(unix)]
+        fs::set_permissions(&installed, fs::Permissions::from_mode(0o755))?;
 
-        assert_eq!(preferred_chrome_binary(&fallback, &path), fallback);
+        assert_eq!(
+            preferred_chrome_binary(&fallback, &path, std::slice::from_ref(&missing)),
+            fallback
+        );
+        assert_eq!(
+            preferred_chrome_binary(&fallback, &path, &[missing, installed.clone()]),
+            installed
+        );
         Ok(())
     }
 
