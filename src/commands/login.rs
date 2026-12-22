@@ -2,11 +2,13 @@ use std::{
     env,
     ffi::OsStr,
     io::IsTerminal,
-    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     sync::mpsc,
     time::{Duration, Instant},
 };
+
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 
 use anyhow::{Context, bail};
 use clap::Args;
@@ -115,11 +117,18 @@ impl LoginCommand {
 
 fn preferred_chrome_binary(bundled: &Path, path: &OsStr) -> PathBuf {
     for dir in env::split_paths(path).filter(|dir| Some(dir.as_path()) != bundled.parent()) {
-        for name in ["google-chrome-stable", "google-chrome"] {
+        for name in chrome_binary_names() {
             let binary = dir.join(name);
             if executable(&binary) {
                 return binary;
             }
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    for binary in windows_chrome_paths() {
+        if executable(&binary) {
+            return binary;
         }
     }
 
@@ -142,9 +151,43 @@ fn preferred_chrome_binary(bundled: &Path, path: &OsStr) -> PathBuf {
     bundled.to_path_buf()
 }
 
+fn chrome_binary_names() -> &'static [&'static str] {
+    #[cfg(target_os = "windows")]
+    {
+        &["chrome.exe", "google-chrome.exe"]
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        &["google-chrome-stable", "google-chrome"]
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn windows_chrome_paths() -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    for variable in ["PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"] {
+        if let Some(directory) = env::var_os(variable) {
+            paths.push(
+                PathBuf::from(directory)
+                    .join("Google")
+                    .join("Chrome")
+                    .join("Application")
+                    .join("chrome.exe"),
+            );
+        }
+    }
+    paths
+}
+
+#[cfg(unix)]
 fn executable(path: &Path) -> bool {
     path.metadata()
         .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+}
+
+#[cfg(windows)]
+fn executable(path: &Path) -> bool {
+    path.is_file()
 }
 
 async fn login_in_chrome(portal: &Url) -> anyhow::Result<Session> {
@@ -381,7 +424,10 @@ fn login_in_webview(portal: &Url) -> anyhow::Result<Session> {
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, os::unix::fs::PermissionsExt};
+    use std::fs;
+
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
 
     use super::*;
 
@@ -390,9 +436,10 @@ mod tests {
         let temp = tempfile::tempdir()?;
         let fallback_dir = temp.path().join("fallback");
         fs::create_dir(&fallback_dir)?;
-        let fallback = fallback_dir.join("google-chrome-stable");
-        let local = temp.path().join("google-chrome");
+        let fallback = fallback_dir.join(chrome_binary_names()[0]);
+        let local = temp.path().join(chrome_binary_names()[1]);
         fs::write(&local, "")?;
+        #[cfg(unix)]
         fs::set_permissions(&local, fs::Permissions::from_mode(0o755))?;
 
         let path = env::join_paths([fallback_dir, temp.path().to_path_buf()])?;
@@ -404,7 +451,7 @@ mod tests {
     #[test]
     fn fallback_chrome_is_used_without_local_chrome() -> anyhow::Result<()> {
         let temp = tempfile::tempdir()?;
-        let fallback = temp.path().join("google-chrome-stable");
+        let fallback = temp.path().join(chrome_binary_names()[0]);
         let path = env::join_paths([temp.path()])?;
 
         assert_eq!(preferred_chrome_binary(&fallback, &path), fallback);

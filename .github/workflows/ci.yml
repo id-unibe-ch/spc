@@ -41,10 +41,16 @@ jobs:
         include:
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-24.04
+            binary: target/release/spc
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-24.04-arm
+            binary: target/release/spc
           - target: aarch64-apple-darwin
             os: macos-latest
+            binary: target/release/spc
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            binary: target/release/spc.exe
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -60,11 +66,16 @@ jobs:
         run: test -d "$(xcrun --sdk macosx --show-sdk-path)/System/Library/Frameworks/WebKit.framework"
       - run: cargo test --locked
       - run: cargo build --locked --release
-      - run: ./target/release/spc --help
+      - name: Smoke-test CLI
+        if: runner.os != 'Windows'
+        run: ./target/release/spc --help
+      - name: Smoke-test CLI
+        if: runner.os == 'Windows'
+        run: .\target\release\spc.exe --help
       - uses: actions/upload-artifact@v4
         with:
           name: spc-${{ matrix.target }}
-          path: target/release/spc
+          path: ${{ matrix.binary }}
           retention-days: 7
 
   nix:

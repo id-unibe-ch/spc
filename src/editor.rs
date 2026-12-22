@@ -2,9 +2,12 @@ use std::process::Command;
 
 use anyhow::{Context, bail};
 
+#[cfg(not(windows))]
 const FALLBACK_EDITOR: &str = "vi";
+#[cfg(windows)]
+const FALLBACK_EDITOR: &str = "notepad";
 
-/// Picks the editor like git: `$VISUAL`, then `$EDITOR`, then `vi`.
+/// Picks the editor like git: `$VISUAL`, then `$EDITOR`, then `vi` (`notepad` on Windows).
 pub fn editor_command(visual: Option<String>, editor: Option<String>) -> String {
     [visual, editor]
         .into_iter()
@@ -117,18 +120,51 @@ pub fn template(initial: &str, header: &Header) -> (String, usize) {
     (text, line)
 }
 
-/// Shell command opening `"$1"`, with the cursor on `line` when the editor supports it.
-fn shell_command(editor: &str, line: usize) -> String {
+/// Shell command opening `file` (`"$1"` for `sh`, a quoted path for `cmd`), with the
+/// cursor on `line` when the editor supports it.
+fn shell_command(editor: &str, line: usize, file: &str) -> String {
     let program = editor
         .split_whitespace()
         .next()
-        .and_then(|program| program.rsplit('/').next())
+        .and_then(|program| program.rsplit(['/', '\\']).next())
         .unwrap_or_default();
+    let program = program
+        .strip_suffix(".exe")
+        .or_else(|| program.strip_suffix(".EXE"))
+        .unwrap_or(program);
     if LINE_ARG_EDITORS.contains(&program) {
-        format!("{editor} +{line} \"$1\"")
+        format!("{editor} +{line} {file}")
     } else {
-        format!("{editor} \"$1\"")
+        format!("{editor} {file}")
     }
+}
+
+/// Runs the editor through the platform shell so editors configured with arguments
+/// (e.g. `code --wait`) work.
+#[cfg(not(windows))]
+fn editor_process(editor: &str, line: usize, path: &std::path::Path) -> Command {
+    let mut command = Command::new("sh");
+    command
+        .arg("-c")
+        .arg(shell_command(editor, line, "\"$1\""))
+        .arg("sh")
+        .arg(path);
+    command
+}
+
+#[cfg(windows)]
+fn editor_process(editor: &str, line: usize, path: &std::path::Path) -> Command {
+    use std::os::windows::process::CommandExt;
+
+    // `/S` makes cmd strip only the outer quotes and run the rest verbatim. Windows paths
+    // cannot contain `"`, so quoting the temporary file is enough.
+    let file = format!("\"{}\"", path.display());
+    let mut command = Command::new("cmd");
+    command.raw_arg(format!(
+        "/D /S /C \"{}\"",
+        shell_command(editor, line, &file)
+    ));
+    command
 }
 
 /// Drops a leading frontmatter block and surrounding blank lines; `None` if nothing remains.
@@ -161,22 +197,20 @@ fn edit_with(editor: &str, initial: &str, header: &Header) -> anyhow::Result<Opt
         .prefix("spc-")
         .suffix(".md")
         .tempfile()
-        .context("failed to create a temporary file for the editor")?;
+        .context("failed to create a temporary file for the editor")?
+        // Close the handle (the file is still removed on drop): Windows denies other
+        // processes, i.e. the editor, write access while it is open.
+        .into_temp_path();
     let (text, line) = template(initial, header);
-    std::fs::write(file.path(), text).context("failed to write the editor template")?;
+    std::fs::write(&file, text).context("failed to write the editor template")?;
 
-    // Run through the shell so editors configured with arguments (e.g. `code --wait`) work.
-    let status = Command::new("sh")
-        .arg("-c")
-        .arg(shell_command(editor, line))
-        .arg("sh")
-        .arg(file.path())
+    let status = editor_process(editor, line, &file)
         .status()
         .with_context(|| format!("failed to start editor `{editor}`"))?;
     if !status.success() {
         bail!("editor `{editor}` exited with {status}; nothing was sent");
     }
-    let text = std::fs::read_to_string(file.path()).context("failed to read the edited text")?;
+    let text = std::fs::read_to_string(&file).context("failed to read the edited text")?;
     Ok(strip_frontmatter(&text))
 }
 
@@ -185,14 +219,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn prefers_visual_then_editor_then_vi() {
+    fn prefers_visual_then_editor_then_fallback() {
         let some = |value: &str| Some(value.to_owned());
         assert_eq!(
             editor_command(some("code --wait"), some("nano")),
             "code --wait"
         );
         assert_eq!(editor_command(some(" "), some("nano")), "nano");
-        assert_eq!(editor_command(None, None), "vi");
+        assert_eq!(editor_command(None, None), FALLBACK_EDITOR);
     }
 
     #[test]
@@ -219,12 +253,19 @@ mod tests {
 
     #[test]
     fn passes_cursor_line_only_to_known_editors() {
-        assert_eq!(shell_command("hx", 4), "hx +4 \"$1\"");
+        assert_eq!(shell_command("hx", 4, "\"$1\""), "hx +4 \"$1\"");
         assert_eq!(
-            shell_command("/usr/bin/nvim -u NONE", 2),
+            shell_command("/usr/bin/nvim -u NONE", 2, "\"$1\""),
             "/usr/bin/nvim -u NONE +2 \"$1\""
         );
-        assert_eq!(shell_command("code --wait", 4), "code --wait \"$1\"");
+        assert_eq!(
+            shell_command(r"C:\Tools\nvim.exe", 3, r#""C:\t.md""#),
+            r#"C:\Tools\nvim.exe +3 "C:\t.md""#
+        );
+        assert_eq!(
+            shell_command("code --wait", 4, "\"$1\""),
+            "code --wait \"$1\""
+        );
     }
 
     #[test]
@@ -246,10 +287,14 @@ mod tests {
     #[test]
     fn runs_editor_command_on_template_file() {
         let header = Header::new().entry("help", "help");
+        #[cfg(not(windows))]
+        let (append, succeed, fail) = ("printf '# typed\\n' >>", "true", "false");
+        #[cfg(windows)]
+        let (append, succeed, fail) = ("echo # typed>>", "rem", "exit 1");
 
-        let edited = edit_with("printf '# typed\\n' >>", "initial", &header).unwrap();
-        let untouched = edit_with("true", "", &header).unwrap();
-        let failed = edit_with("false", "initial", &header).unwrap_err();
+        let edited = edit_with(append, "initial", &header).unwrap();
+        let untouched = edit_with(succeed, "", &header).unwrap();
+        let failed = edit_with(fail, "initial", &header).unwrap_err();
 
         assert_eq!(edited.as_deref(), Some("initial\n# typed"));
         assert_eq!(untouched, None);

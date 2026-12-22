@@ -2966,9 +2966,6 @@ mod tests {
         .await
         .unwrap_err();
         let message = format!("{error:#}");
-        assert!(message.contains("work note was added"), "{message}");
-        assert!(message.contains("open /"), "{message}");
-        assert!(message.contains("no calendar handler"), "{message}");
         let path = PathBuf::from(
             ui.shown
                 .last()
@@ -2977,6 +2974,12 @@ mod tests {
                 .nth(1)
                 .unwrap(),
         );
+        assert!(message.contains("work note was added"), "{message}");
+        assert!(
+            message.contains(&format!("open {}", path.display())),
+            "{message}"
+        );
+        assert!(message.contains("no calendar handler"), "{message}");
         assert!(path.exists());
         std::fs::remove_file(&path).unwrap();
         std::fs::remove_dir(path.parent().unwrap()).unwrap();

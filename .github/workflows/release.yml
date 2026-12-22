@@ -23,6 +23,8 @@ jobs:
             os: ubuntu-22.04-arm
           - target: aarch64-apple-darwin
             os: macos-latest
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
     runs-on: ${{ matrix.os }}
     env:
       TAG: ${{ github.event.release.tag_name }}
@@ -59,10 +61,21 @@ jobs:
       - run: cargo build --locked --release
 
       - name: Check binary version
+        if: runner.os != 'Windows'
         shell: bash
         run: ./target/release/spc --version | grep -F "${TAG#v}"
 
+      - name: Check binary version
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $version = & .\target\release\spc.exe --version
+          if ($version -notmatch [regex]::Escape($env:TAG.Substring(1))) {
+            throw "Unexpected binary version: $version"
+          }
+
       - name: Package and upload
+        if: runner.os != 'Windows'
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -73,3 +86,17 @@ jobs:
           tar -C target/release -czf "dist/$name.tar.gz" spc
           (cd dist && shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256")
           gh release upload "$TAG" dist/* --clobber --repo "$GITHUB_REPOSITORY"
+
+      - name: Package and upload Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $name = "spc-$env:TAG-${{ matrix.target }}"
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $archive = "dist/$name.zip"
+          Compress-Archive -Path target/release/spc.exe -DestinationPath $archive -Force
+          $hash = (Get-FileHash -Path $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  ${name}.zip" | Set-Content -Path "${archive}.sha256"
+          gh release upload "$env:TAG" $archive "${archive}.sha256" --clobber --repo "$env:GITHUB_REPOSITORY"
