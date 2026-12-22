@@ -234,7 +234,22 @@ updated = true          # someone else changed a ticket
 watched = true          # someone else changed a ticket you watch (false: ignore watched tickets)
 ```
 
-`--transport` and `--interval` override the file. To run it in the background,
+`--transport` and `--interval` override the file.
+
+Only one daemon runs at a time: it holds a lock on `spc/daemon.lock` in the state
+directory, and a second `spc daemon` exits with "already running". `spc ui`
+starts the daemon along and stops it again when the TUI exits; its output goes to
+`spc/daemon.log` in the state directory. If a daemon is already running (started
+manually or by another `spc ui`), the TUI leaves it alone and checks every minute
+whether it has to take over. A daemon that stops with an error is reported in the
+TUI's status bar. Disable this with:
+
+```toml
+[ui]
+start_daemon = false
+```
+
+To run it in the background without the TUI,
 use a systemd user unit on Linux (`~/.config/systemd/user/spc-daemon.service`,
 then `systemctl --user enable --now spc-daemon`):
 

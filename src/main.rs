@@ -11,6 +11,7 @@ mod commands;
 mod config;
 mod creation;
 mod credentials;
+mod daemon_lock;
 mod description;
 mod editor;
 mod http_debug;

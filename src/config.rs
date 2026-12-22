@@ -78,7 +78,28 @@ impl Default for DaemonConfig {
 struct File {
     daemon: DaemonSection,
     update: UpdateConfig,
+    ui: UiConfig,
     debug: DebugSection,
+}
+
+/// `[ui]`: behavior of `spc ui`.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default)]
+pub struct UiConfig {
+    /// Start `spc daemon` while the TUI runs, unless one is already running.
+    pub start_daemon: bool,
+}
+
+impl Default for UiConfig {
+    fn default() -> Self {
+        Self { start_daemon: true }
+    }
+}
+
+impl UiConfig {
+    pub fn load() -> anyhow::Result<Self> {
+        Ok(load_file(&path()?)?.ui)
+    }
 }
 
 /// `[update]`: the check for newer spc releases.
@@ -233,6 +254,15 @@ mod tests {
         assert!(load_file(&path).unwrap().update.check);
         std::fs::write(&path, "[update]\ncheck = false\n").unwrap();
         assert!(!load_file(&path).unwrap().update.check);
+    }
+
+    #[test]
+    fn reads_ui_section() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        assert!(load_file(&path).unwrap().ui.start_daemon);
+        std::fs::write(&path, "[ui]\nstart_daemon = false\n").unwrap();
+        assert!(!load_file(&path).unwrap().ui.start_daemon);
     }
 
     #[test]
