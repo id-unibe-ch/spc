@@ -395,7 +395,7 @@ pub struct ListRow {
 }
 
 /// Asks through dialoguer prompts and `$EDITOR`, printing results to stdout.
-struct Terminal;
+pub(crate) struct Terminal;
 
 impl Interaction for Terminal {
     async fn pick(
@@ -621,15 +621,22 @@ pub struct ShowArgs {
 
 impl ShowArgs {
     pub async fn run(self, kind: TicketKind) -> anyhow::Result<()> {
+        self.run_with_client(kind, &client().await?).await
+    }
+
+    pub(crate) async fn run_with_client(
+        self,
+        kind: TicketKind,
+        client: &ServiceNowClient,
+    ) -> anyhow::Result<()> {
         let number = normalize_number(kind, &self.number)?;
-        let client = client().await?;
         let ticket = client.ticket(kind, number).await?;
         let tracking = ticket.tracking();
         let mut seen = Seen::load_or_warn(&mut print_warning);
         let attention = if self.open {
             None
         } else {
-            attention_user(&client, kind, &seen, &[&tracking])
+            attention_user(client, kind, &seen, &[&tracking])
                 .await
                 .context(&seen)
                 .attention(kind, &tracking)
@@ -652,8 +659,8 @@ impl ShowArgs {
         let mut warn_related = |text| related_warnings.push(text);
         let mut warn_watchers = |text| watcher_warnings.push(text);
         let (related, watchers) = tokio::join!(
-            load_related(&client, kind, &ticket, &mut warn_related),
-            load_watchers(&client, kind, &ticket, &mut warn_watchers),
+            load_related(client, kind, &ticket, &mut warn_related),
+            load_watchers(client, kind, &ticket, &mut warn_watchers),
         );
         related_warnings
             .into_iter()
@@ -666,7 +673,7 @@ impl ShowArgs {
             ActivityView::Conversation
         };
         let activity =
-            load_activity(&client, kind, &ticket, self.timeline, &mut print_warning).await;
+            load_activity(client, kind, &ticket, self.timeline, &mut print_warning).await;
         let next_states = if kind.supports_change_process() {
             match client.next_states(&ticket.sys_id).await {
                 Ok(states) => Some(states.lines()),
@@ -695,7 +702,7 @@ impl ShowArgs {
             }
             OutputFormat::Text => {
                 let mut images = if kind.supports_images() {
-                    load_images(&client, kind, &ticket, &mut print_warning).await
+                    load_images(client, kind, &ticket, &mut print_warning).await
                 } else {
                     Vec::new()
                 };
@@ -730,7 +737,7 @@ impl ShowArgs {
                 }
                 if !images.is_empty() {
                     println!();
-                    print_images(&client, kind, &ticket.number, &images, styled).await;
+                    print_images(client, kind, &ticket.number, &images, styled).await;
                 }
                 if let Some(rendered) = rendered.filter(|rendered| !rendered.links.is_empty()) {
                     println!();

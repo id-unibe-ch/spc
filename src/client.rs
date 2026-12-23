@@ -446,6 +446,56 @@ impl ServiceNowClient {
         Ok(tickets)
     }
 
+    /// All active tickets assigned to the user or their groups, including every page.
+    pub async fn queue_candidates(
+        &self,
+        kind: TicketKind,
+        group_ids: &[String],
+        user_sys_id: &str,
+    ) -> anyhow::Result<Vec<TicketSummary>> {
+        if !is_valid_sys_id(user_sys_id) || group_ids.iter().any(|id| !is_valid_sys_id(id)) {
+            bail!("queue assignment query contains an invalid sys_id");
+        }
+        const PAGE_SIZE: u32 = 100;
+        let mut chunks: Vec<&[String]> = group_ids.chunks(GROUP_ID_CHUNK).collect();
+        if chunks.is_empty() {
+            chunks.push(&[]);
+        }
+        let mut tickets = Vec::new();
+        for (index, chunk) in chunks.into_iter().enumerate() {
+            let query = format!(
+                "active=true^{}^ORDERBYsys_updated_on^ORDERBYsys_id",
+                assignee_clause(user_sys_id, chunk, index == 0, &[])
+            );
+            let mut offset: u32 = 0;
+            loop {
+                let body = self
+                    .get(
+                        &table_path(kind),
+                        &[
+                            ("sysparm_query", query.clone()),
+                            ("sysparm_fields", TICKET_LIST_FIELDS.to_owned()),
+                            ("sysparm_limit", PAGE_SIZE.to_string()),
+                            ("sysparm_offset", offset.to_string()),
+                            ("sysparm_suppress_pagination_header", "true".to_owned()),
+                            ("sysparm_display_value", "all".to_owned()),
+                        ],
+                    )
+                    .await?;
+                let page = parse_list_response(&body, kind)?;
+                let count = page.len();
+                tickets.extend(page);
+                if count < PAGE_SIZE as usize {
+                    break;
+                }
+                offset = offset
+                    .checked_add(PAGE_SIZE)
+                    .context("queue pagination offset overflowed")?;
+            }
+        }
+        Ok(tickets)
+    }
+
     /// Active, unresolved tickets of `kind` with an unanswered customer reply
     /// ([`Attention::Reply`], so not the user's own tickets), assigned to the user or to one of
     /// their groups, most recently updated first.
@@ -655,6 +705,7 @@ impl ServiceNowClient {
         let (path, kind) = match source_kind {
             SourceKind::Mixed => (TASK_PATH.to_owned(), query.ticket_type),
             SourceKind::Single(kind) => (table_path(kind), Some(kind)),
+            SourceKind::Queue => bail!("Queue is not a saved list"),
             SourceKind::Unsupported => bail!("unsupported saved list table"),
         };
         let mixed = source_kind == SourceKind::Mixed;
@@ -1975,6 +2026,98 @@ mod tests {
     fn client(server: &Server) -> ServiceNowClient {
         let profile = LoginProfile::new(server.url(), "token".into(), "activity".into());
         ServiceNowClient::new(&profile).unwrap()
+    }
+
+    #[tokio::test]
+    async fn queue_candidates_page_through_personal_and_group_tickets() {
+        const ME: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        const GROUP: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let mut server = Server::new_async().await;
+        let page: Vec<_> = (0..100)
+            .map(|number| serde_json::json!({"number": format!("INC{number:03}")}))
+            .collect();
+        let first = server
+            .mock("GET", "/api/now/v2/table/incident")
+            .match_query(Matcher::AllOf(vec![
+                Matcher::UrlEncoded(
+                    "sysparm_query".into(),
+                    format!(
+                        "active=true^assigned_to={ME}^ORassignment_groupIN{GROUP}^ORDERBYsys_updated_on^ORDERBYsys_id"
+                    ),
+                ),
+                Matcher::UrlEncoded("sysparm_limit".into(), "100".into()),
+                Matcher::UrlEncoded("sysparm_offset".into(), "0".into()),
+            ]))
+            .with_body(serde_json::json!({"result":page}).to_string())
+            .create_async()
+            .await;
+        let second = server
+            .mock("GET", "/api/now/v2/table/incident")
+            .match_query(Matcher::UrlEncoded("sysparm_offset".into(), "100".into()))
+            .with_body(r#"{"result":[{"number":"INC100"}]}"#)
+            .create_async()
+            .await;
+        let tickets = client(&server)
+            .queue_candidates(TicketKind::Incident, &[GROUP.to_owned()], ME)
+            .await
+            .unwrap();
+        assert_eq!(tickets.len(), 101);
+        assert_eq!(tickets.last().unwrap().number, "INC100");
+        first.assert_async().await;
+        second.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn queue_candidates_include_personal_tickets_without_groups() {
+        const ME: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let mut server = Server::new_async().await;
+        let personal = server
+            .mock("GET", "/api/now/v2/table/incident")
+            .match_query(Matcher::UrlEncoded(
+                "sysparm_query".into(),
+                format!("active=true^assigned_to={ME}^ORDERBYsys_updated_on^ORDERBYsys_id"),
+            ))
+            .with_body(r#"{"result":[{"number":"INC1"}]}"#)
+            .create_async()
+            .await;
+        assert_eq!(
+            client(&server)
+                .queue_candidates(TicketKind::Incident, &[], ME)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        personal.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn queue_candidates_refuse_incomplete_pages() {
+        const ME: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let mut server = Server::new_async().await;
+        let page: Vec<_> = (0..100)
+            .map(|number| serde_json::json!({"number": format!("INC{number:03}")}))
+            .collect();
+        let first = server
+            .mock("GET", "/api/now/v2/table/incident")
+            .match_query(Matcher::UrlEncoded("sysparm_offset".into(), "0".into()))
+            .with_body(serde_json::json!({"result":page}).to_string())
+            .create_async()
+            .await;
+        let failed = server
+            .mock("GET", "/api/now/v2/table/incident")
+            .match_query(Matcher::UrlEncoded("sysparm_offset".into(), "100".into()))
+            .with_status(500)
+            .create_async()
+            .await;
+        assert!(
+            client(&server)
+                .queue_candidates(TicketKind::Incident, &[], ME)
+                .await
+                .is_err()
+        );
+        first.assert_async().await;
+        failed.assert_async().await;
     }
 
     #[tokio::test]

@@ -23,10 +23,19 @@ pub struct Source {
 pub enum SourceKind {
     Single(TicketKind),
     Mixed,
+    Queue,
     Unsupported,
 }
 
 impl Source {
+    pub fn queue() -> Self {
+        Self {
+            label: "Queue".to_owned(),
+            kind: SourceKind::Queue,
+            saved: None,
+        }
+    }
+
     pub fn default(kind: TicketKind) -> Self {
         Self {
             label: kind.plural().to_owned(),
@@ -383,5 +392,13 @@ mod tests {
         let bad = br#"{"result":[{"sys_class_name":{"value":"u_id_task"},"number":{"value":"OTHER1","display_value":"OTHER1"}}]}"#;
         assert!(parse_task_rows(bad).is_err());
         assert!(parse_task_rows(br#"{"result":[{"number":"INC1"}]}"#).is_err());
+    }
+
+    #[test]
+    fn queue_is_a_distinct_builtin_source() {
+        let queue = Source::queue();
+        assert_eq!(queue.label, "Queue");
+        assert_eq!(queue.kind, SourceKind::Queue);
+        assert!(queue.saved.is_none());
     }
 }

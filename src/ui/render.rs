@@ -10,7 +10,7 @@ use ratatui::widgets::{
 };
 use ratatui_image::Image;
 
-use super::app::{App, Focus, ImageViewer, KINDS, Modal, kind_label};
+use super::app::{App, BUILTIN_SOURCE_COUNT, Focus, ImageViewer, Modal, kind_label};
 use super::bridge::Note;
 use super::create::{CreateDialog, Row as CreateRow};
 use super::detail;
@@ -101,16 +101,17 @@ pub fn draw(frame: &mut Frame, app: &mut App, theme: &Theme) {
 fn draw_kinds(frame: &mut Frame, app: &App, area: Rect, theme: &Theme) {
     let mut items = vec![ListItem::new("Built-in").style(Style::default().fg(theme.accent).bold())];
     for (index, source) in app.sources.iter().enumerate() {
-        if index == KINDS.len() {
+        if index == BUILTIN_SOURCE_COUNT {
             items.push(ListItem::new("My lists").style(Style::default().fg(theme.accent).bold()));
         }
         let label = if source.saved.is_some() {
             source.label.clone()
         } else {
-            kind_label(match source.kind {
-                SourceKind::Single(kind) => kind,
+            match source.kind {
+                SourceKind::Single(kind) => kind_label(kind),
+                SourceKind::Queue => source.label.clone(),
                 _ => unreachable!("built-in source has a kind"),
-            })
+            }
         };
         let item = ListItem::new(label);
         items.push(if source.kind == SourceKind::Unsupported {
@@ -119,10 +120,15 @@ fn draw_kinds(frame: &mut Frame, app: &App, area: Rect, theme: &Theme) {
             item
         });
     }
-    if app.sources.len() == KINDS.len() {
+    if app.sources.len() == BUILTIN_SOURCE_COUNT {
         items.push(ListItem::new("My lists").style(Style::default().fg(theme.accent).bold()));
     }
-    let selected = app.kind + if app.kind < KINDS.len() { 1 } else { 2 };
+    let selected = app.kind
+        + if app.kind < BUILTIN_SOURCE_COUNT {
+            1
+        } else {
+            2
+        };
     let mut state = ListState::default().with_selected(Some(selected));
     let list = List::new(items)
         .block(pane(" Sources ", app.focus == Focus::Kinds, theme))
@@ -142,13 +148,16 @@ fn draw_list(frame: &mut Frame, app: &mut App, area: Rect, theme: &Theme) {
     let markers: Vec<Option<Attention>> = app.lists[app.kind]
         .rows
         .iter()
-        .map(|row| app.attention(row.kind, &row.summary))
+        .enumerate()
+        .map(|(index, row)| app.row_attention(app.kind, index, row))
         .collect();
     let list = &mut app.lists[app.kind];
     let sort = list.query.sort;
     let arrow = if sort.descending { "▼" } else { "▲" };
     let source = &app.sources[app.kind];
-    let order_label = if !list.sort_overridden
+    let order_label = if source.kind == SourceKind::Queue {
+        "Oldest first".to_owned()
+    } else if !list.sort_overridden
         && source
             .saved
             .as_ref()
@@ -166,7 +175,11 @@ fn draw_list(frame: &mut Frame, app: &mut App, area: Rect, theme: &Theme) {
     } else {
         format!("{}+ shown", list.rows.len())
     };
-    let summary = filter::summary(&list.query);
+    let summary = if source.kind == SourceKind::Queue {
+        "all eligible tickets".to_owned()
+    } else {
+        filter::summary(&list.query)
+    };
     let summary = if source.saved.is_some() {
         format!("saved · {summary}")
     } else {
@@ -194,7 +207,7 @@ fn draw_list(frame: &mut Frame, app: &mut App, area: Rect, theme: &Theme) {
         return;
     }
 
-    let mixed = source.kind == SourceKind::Mixed;
+    let mixed = matches!(source.kind, SourceKind::Mixed | SourceKind::Queue);
     let outage = source.kind == SourceKind::Single(TicketKind::Outage);
     let mut headers: Vec<Cell> = if outage {
         [
@@ -759,11 +772,14 @@ mod tests {
     use tokio::sync::mpsc;
 
     use super::*;
+    use crate::attention::Attention;
     use crate::client::{CurrentUser, ServiceNowClient};
     use crate::credentials::LoginProfile;
     use crate::query::ListQuery;
+    use crate::queue::QueueEntry;
     use crate::saved_lists::SavedList;
     use crate::ticket::{ListedTicket, TicketKind, TicketSummary};
+    use crate::ui::app::{KINDS, Message};
 
     fn screen(terminal: &Terminal<TestBackend>) -> String {
         let buffer = terminal.backend().buffer();
@@ -842,13 +858,15 @@ mod tests {
         assert!(text.contains("My lists"));
         assert!(text.contains("Assigned"));
         assert!(text.contains("Requests (sc_req_item)"));
-        app.kind = KINDS.len();
-        app.lists[KINDS.len()].rows.push(ListedTicket::from_summary(
-            TicketKind::UniBeCase,
-            serde_json::from_str(r#"{"number":"UniBe0001","short_description":"Case row"}"#)
-                .unwrap(),
-        ));
-        app.lists[KINDS.len()].table.select(Some(0));
+        app.kind = BUILTIN_SOURCE_COUNT;
+        app.lists[BUILTIN_SOURCE_COUNT]
+            .rows
+            .push(ListedTicket::from_summary(
+                TicketKind::UniBeCase,
+                serde_json::from_str(r#"{"number":"UniBe0001","short_description":"Case row"}"#)
+                    .unwrap(),
+            ));
+        app.lists[BUILTIN_SOURCE_COUNT].table.select(Some(0));
         terminal
             .draw(|frame| draw(frame, &mut app, &theme))
             .unwrap();
@@ -856,6 +874,32 @@ mod tests {
         assert!(text.contains("Type"));
         assert!(text.contains("UniBe case"));
         assert!(text.contains("UniBe0001"));
+
+        let queue_index = KINDS.len();
+        let mut summary: TicketSummary = serde_json::from_value(serde_json::json!({
+            "number": "INC0000002",
+            "short_description": "Queue incident",
+        }))
+        .unwrap();
+        summary.tracking.sys_id = "11111111111111111111111111111111".into();
+        app.kind = queue_index;
+        app.handle(Message::QueueLoaded {
+            index: queue_index,
+            generation: 0,
+            result: Ok(vec![QueueEntry {
+                ticket: ListedTicket::from_summary(TicketKind::Incident, summary),
+                attention: Attention::Updated,
+            }]),
+        });
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+        let text = screen(&terminal);
+        assert!(text.contains("Oldest first"));
+        assert!(text.contains("all eligible tickets"));
+        assert!(text.contains("Type"));
+        assert!(text.contains("Incident"));
+        assert!(text.contains("•"));
 
         app.modal = Some(Modal::Filter(Box::new(FilterDialog::new(
             &ListQuery::active(),

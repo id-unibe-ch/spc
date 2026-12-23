@@ -5,6 +5,7 @@ use crate::commands::{
     info::InfoCommand,
     login::LoginCommand,
     logout::LogoutCommand,
+    queue::QueueCommand,
     status::StatusCommand,
     ticket::{
         CaseCommand, ChangeCommand, IncidentCommand, OutageCommand, ProblemCommand, TaskCommand,
@@ -33,6 +34,8 @@ pub enum Command {
     Info(InfoCommand),
     /// Show active tickets assigned to you and your groups
     Status(StatusCommand),
+    /// Work through tickets needing attention across your assignments and groups
+    Queue(QueueCommand),
     /// Manage incidents
     Incident(IncidentCommand),
     /// Manage UniBe cases
@@ -60,6 +63,7 @@ impl Command {
             Command::Logout(cmd) => cmd.run().await,
             Command::Info(cmd) => cmd.run().await,
             Command::Status(cmd) => cmd.run().await,
+            Command::Queue(cmd) => cmd.run().await,
             Command::Incident(cmd) => cmd.run().await,
             Command::Case(cmd) => cmd.run().await,
             Command::Task(cmd) => cmd.run(TicketKind::IncidentTask).await,
@@ -91,6 +95,17 @@ mod tests {
         for value in ["0", "-1", "abc"] {
             assert!(Cli::try_parse_from(["spc", "status", "--watch", value]).is_err());
         }
+    }
+
+    #[test]
+    fn parses_queue_list_and_work_dialog() {
+        for args in [&["spc", "queue"][..], &["spc", "queue", "work"][..]] {
+            assert!(matches!(
+                Cli::try_parse_from(args).unwrap().command,
+                Command::Queue(_)
+            ));
+        }
+        assert!(Cli::try_parse_from(["spc", "queue", "unknown"]).is_err());
     }
 
     #[test]
