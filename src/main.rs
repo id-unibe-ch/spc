@@ -23,6 +23,7 @@ mod list_filter;
 mod markdown;
 mod notifier;
 mod query;
+mod queue;
 mod reminder;
 mod resolution;
 mod saved_lists;

@@ -186,6 +186,24 @@ spc outage list
 spc outage show OUT0001072
 ```
 
+Work through active tickets needing your attention across your assignments and
+your groups:
+
+```sh
+spc queue          # list incidents, cases, tasks, changes, and change tasks
+spc queue work     # keep choosing tickets, viewing details, and taking action
+```
+
+The queue orders tickets by their oldest update first, including customer
+replies, new tickets, replies after resolution, and unseen updates. In
+`queue work`, choose a ticket and use the menu to reply, add a work note,
+resolve or transition, assign a person or group, or categorize when the ticket
+supports it. Existing previews and confirmations still apply. Refresh or exit
+from the menu; the session stays open after each action. Tickets leave the
+queue when they no longer need attention: opening clears an unseen-update
+marker, but a new ticket remains until its state changes. The TUI also has a
+separate **Queue** list.
+
 Add `--open` to `show` to open the ticket in your system browser without
 printing its details.
 

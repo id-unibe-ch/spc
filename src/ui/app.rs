@@ -36,12 +36,14 @@ use crate::images::{self, ImageRef, link_inline_images};
 use crate::journal::JournalKind;
 use crate::markdown::Link;
 use crate::query::{Column, ListQuery, Sort};
+use crate::queue::QueueEntry;
 use crate::resolution::{FieldChoice, fallback_states};
 use crate::saved_lists::{SavedList, Source, SourceKind};
 use crate::seen::Seen;
 use crate::ticket::{ListRequest, ListedTicket, Related, Ticket, TicketKind, TicketSummary};
 
 pub const KINDS: [TicketKind; 7] = TicketKind::ALL;
+pub const BUILTIN_SOURCE_COUNT: usize = KINDS.len() + 1;
 pub const PAGE_SIZE: u32 = 50;
 /// Load the next page once the selection is this close to the last loaded row.
 pub const PREFETCH_ROWS: usize = 5;
@@ -56,6 +58,11 @@ pub enum Message {
         generation: u64,
         offset: usize,
         result: anyhow::Result<Vec<ListedTicket>>,
+    },
+    QueueLoaded {
+        index: usize,
+        generation: u64,
+        result: anyhow::Result<Vec<QueueEntry>>,
     },
     MyListsLoaded(anyhow::Result<Vec<SavedList>>),
     DetailDue {
@@ -148,6 +155,18 @@ pub fn needs_more(selected: Option<usize>, len: usize, loading: bool, exhausted:
     !loading && !exhausted && selected.is_some_and(|index| index + PREFETCH_ROWS >= len)
 }
 
+fn row_identity(row: &ListedTicket) -> (TicketKind, String) {
+    let tracking = &row.summary.tracking;
+    (
+        row.kind,
+        if tracking.sys_id.is_empty() {
+            row.summary.number.clone()
+        } else {
+            tracking.sys_id.clone()
+        },
+    )
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Focus {
     Kinds,
@@ -163,6 +182,7 @@ pub struct TicketList {
     pub exhausted: bool,
     pub error: Option<String>,
     pub sort_overridden: bool,
+    queue_attention: Vec<Attention>,
     generation: u64,
     started: bool,
 }
@@ -180,6 +200,7 @@ impl TicketList {
             exhausted: false,
             error: None,
             sort_overridden: false,
+            queue_attention: Vec::new(),
             generation: 0,
             started: false,
         }
@@ -311,6 +332,7 @@ pub struct App {
     pub modal: Option<Modal>,
     pub status: Option<Note>,
     pub action: Option<String>,
+    action_source: Option<usize>,
     states: [Option<Vec<Item>>; KINDS.len()],
     groups: Option<Vec<Item>>,
     user_search_generation: u64,
@@ -355,8 +377,16 @@ impl App {
             image_picker,
             focus: Focus::List,
             kind: 0,
-            sources: KINDS.into_iter().map(Source::default).collect(),
-            lists: KINDS.iter().map(|_| TicketList::new(None)).collect(),
+            sources: KINDS
+                .into_iter()
+                .map(Source::default)
+                .chain(std::iter::once(Source::queue()))
+                .collect(),
+            lists: KINDS
+                .iter()
+                .map(|_| TicketList::new(None))
+                .chain(std::iter::once_with(|| TicketList::new(None)))
+                .collect(),
             user_name: user.user_name.clone(),
             user_sys_id: user.user_sys_id.clone(),
             seen,
@@ -365,6 +395,7 @@ impl App {
             modal: None,
             status: seen_warning.map(Note::Warning),
             action: None,
+            action_source: None,
             states: Default::default(),
             groups: None,
             user_search_generation: 0,
@@ -430,6 +461,10 @@ impl App {
     // ----- list -----
 
     fn load_page(&mut self, index: usize, reset: bool) {
+        if self.sources[index].kind == SourceKind::Queue {
+            self.load_queue(index, reset);
+            return;
+        }
         let list = &mut self.lists[index];
         if reset {
             list.generation += 1;
@@ -487,6 +522,116 @@ impl App {
 
     fn reload(&mut self) {
         self.load_page(self.kind, true);
+    }
+
+    fn load_queue(&mut self, index: usize, reset: bool) {
+        if !reset {
+            return;
+        }
+        let Some(user_sys_id) = self
+            .user_sys_id
+            .as_deref()
+            .filter(|id| images::is_valid_sys_id(id))
+        else {
+            self.warn("cannot load Queue: current user id is missing");
+            return;
+        };
+        let Some(user_name) = self.user_name.as_deref() else {
+            self.warn("cannot load Queue: current user name is missing");
+            return;
+        };
+        // `Seen` deliberately is not `Clone`; serialize its public persisted state to give the
+        // background request a snapshot without moving the live store out of the UI.
+        let seen = match serde_json::to_vec(&self.seen)
+            .and_then(|bytes| serde_json::from_slice::<Seen>(&bytes))
+        {
+            Ok(seen) => seen,
+            Err(error) => {
+                self.warn(format!(
+                    "could not snapshot seen tickets for Queue: {error}"
+                ));
+                return;
+            }
+        };
+        let list = &mut self.lists[index];
+        list.generation += 1;
+        list.loading = true;
+        list.started = true;
+        list.error = None;
+        let generation = list.generation;
+        let client = self.client.clone();
+        let tx = self.tx.clone();
+        let user_sys_id = user_sys_id.to_owned();
+        let user_name = user_name.to_owned();
+        tokio::spawn(async move {
+            let result = crate::queue::load(&client, &user_sys_id, &user_name, &seen).await;
+            Self::send(
+                &tx,
+                Message::QueueLoaded {
+                    index,
+                    generation,
+                    result,
+                },
+            );
+        });
+    }
+
+    fn queue_loaded(
+        &mut self,
+        index: usize,
+        generation: u64,
+        result: anyhow::Result<Vec<QueueEntry>>,
+    ) {
+        let outcome = {
+            let Some(list) = self.lists.get_mut(index) else {
+                return;
+            };
+            if generation != list.generation {
+                return;
+            }
+            list.loading = false;
+            match result {
+                Ok(entries) => {
+                    let selected = list.selected().map(row_identity);
+                    let rows: Vec<_> = entries.iter().map(|entry| entry.ticket.clone()).collect();
+                    let selected_index = selected.and_then(|identity| {
+                        rows.iter().position(|row| row_identity(row) == identity)
+                    });
+                    list.rows = rows;
+                    list.queue_attention = entries.iter().map(|entry| entry.attention).collect();
+                    list.exhausted = true;
+                    list.error = None;
+                    list.table.select(selected_index);
+                    let selected = list
+                        .selected()
+                        .map(|row| (row.kind, row.summary.number.clone()));
+                    Ok((selected_index, selected))
+                }
+                Err(error) => {
+                    let text = format!("could not load Queue: {error:#}");
+                    list.error = Some(text.clone());
+                    Err(text)
+                }
+            }
+        };
+        match outcome {
+            Ok((selected_index, selected)) if index == self.kind => {
+                if selected_index.is_none()
+                    || self.detail.as_ref().is_some_and(|detail| {
+                        selected.as_ref() != Some(&(detail.kind, detail.number.clone()))
+                    })
+                {
+                    self.invalidate_detail();
+                }
+            }
+            Ok(_) => {}
+            Err(text) => self.warn(text),
+        }
+    }
+
+    fn invalidate_detail(&mut self) {
+        self.detail_generation += 1;
+        self.detail = None;
     }
 
     fn list_loaded(
@@ -572,6 +717,22 @@ impl App {
         self.schedule_detail();
     }
 
+    pub(super) fn row_attention(
+        &self,
+        list_index: usize,
+        row_index: usize,
+        row: &ListedTicket,
+    ) -> Option<Attention> {
+        if self.sources[list_index].kind == SourceKind::Queue {
+            self.lists[list_index]
+                .queue_attention
+                .get(row_index)
+                .copied()
+        } else {
+            self.attention(row.kind, &row.summary)
+        }
+    }
+
     /// What the row needs from the agent (see [`Attention`]).
     pub fn attention(&self, kind: TicketKind, summary: &TicketSummary) -> Option<Attention> {
         attention::Context {
@@ -591,7 +752,7 @@ impl App {
             .map(|offset| (current + offset) % count)
             .find(|&index| {
                 let row = &list.rows[index];
-                self.attention(row.kind, &row.summary).is_some()
+                self.row_attention(self.kind, index, row).is_some()
             });
         match next {
             Some(index) => self.select_row(index),
@@ -1038,7 +1199,7 @@ impl App {
                 Some(Modal::Filter(dialog)) => dialog.ticket_type(),
                 _ => None,
             },
-            SourceKind::Unsupported => None,
+            SourceKind::Queue | SourceKind::Unsupported => None,
         };
         let users = self.base_user_items();
         let Some(Modal::Filter(dialog)) = &mut self.modal else {
@@ -1118,7 +1279,7 @@ impl App {
                 Some(Modal::Filter(dialog)) => dialog.ticket_type(),
                 _ => None,
             },
-            SourceKind::Unsupported => None,
+            SourceKind::Queue | SourceKind::Unsupported => None,
         };
         if dialog_kind == Some(kind)
             && let Some(picker) = self.multi_picker(Column::State)
@@ -1275,6 +1436,7 @@ impl App {
             Action::WorkFinish => "finish",
         };
         self.action = Some(format!("{label} {number}"));
+        self.action_source = Some(self.kind);
         self.status = None;
         let client = self.client.clone();
         let tx = self.tx.clone();
@@ -1368,6 +1530,7 @@ impl App {
         mut notes: Vec<Note>,
     ) {
         let action = self.action.take().unwrap_or_default();
+        let action_source = self.action_source.take();
         if let Err(error) = &result {
             notes.push(Note::Warning(format!("{error:#}")));
         }
@@ -1392,6 +1555,11 @@ impl App {
         if shown {
             self.reload_detail();
         }
+        if let Some(index) = action_source
+            && self.sources[index].kind == SourceKind::Queue
+        {
+            self.load_page(index, true);
+        }
     }
 
     // ----- create -----
@@ -1403,7 +1571,9 @@ impl App {
         }
         let kind = match self.sources[self.kind].kind {
             SourceKind::Single(kind) => kind,
-            _ => self.list().selected().map_or(KINDS[0], |row| row.kind),
+            SourceKind::Mixed | SourceKind::Queue | SourceKind::Unsupported => {
+                self.list().selected().map_or(KINDS[0], |row| row.kind)
+            }
         };
         if kind.read_only() {
             self.warn(format!("{} cannot be created in spc", kind.plural()));
@@ -1624,9 +1794,12 @@ impl App {
                 return;
             }
         };
+        let source_index = self.kind;
         let index = match self.sources[self.kind].kind {
             SourceKind::Single(current) if current == kind => self.kind,
-            SourceKind::Mixed if self.sources[self.kind].saved.is_some() => self.kind,
+            SourceKind::Mixed | SourceKind::Queue if self.sources[self.kind].saved.is_some() => {
+                self.kind
+            }
             _ => kind_index(kind),
         };
         self.pending_select = Some((index, created.number.clone()));
@@ -1634,6 +1807,9 @@ impl App {
         self.switch_kind(index);
         if started {
             self.load_page(index, true);
+        }
+        if self.sources[source_index].kind == SourceKind::Queue {
+            self.load_page(source_index, true);
         }
         self.focus = Focus::List;
         if notes.iter().any(|note| matches!(note, Note::Warning(_))) {
@@ -1711,6 +1887,11 @@ impl App {
                 offset,
                 result,
             } => self.list_loaded(index, generation, offset, result),
+            Message::QueueLoaded {
+                index,
+                generation,
+                result,
+            } => self.queue_loaded(index, generation, result),
             Message::MyListsLoaded(result) => self.my_lists_loaded(result),
             Message::DetailDue { generation } => {
                 if generation == self.detail_generation {
@@ -1871,10 +2052,17 @@ impl App {
             KeyCode::Char('f') => {
                 let kind = match self.sources[self.kind].kind {
                     SourceKind::Single(kind) => Some(kind),
-                    SourceKind::Mixed | SourceKind::Unsupported => None,
+                    SourceKind::Mixed | SourceKind::Queue | SourceKind::Unsupported => None,
                 };
                 let query = &self.list().query;
-                let mixed = self.sources[self.kind].kind == SourceKind::Mixed;
+                let mixed = matches!(
+                    self.sources[self.kind].kind,
+                    SourceKind::Mixed | SourceKind::Queue
+                );
+                if self.sources[self.kind].kind == SourceKind::Queue {
+                    self.info("Queue includes all eligible tickets; filtering is unavailable");
+                    return;
+                }
                 let dialog = if kind == Some(TicketKind::Outage) {
                     FilterDialog::for_kind(query, mixed, kind)
                 } else {
@@ -1884,6 +2072,10 @@ impl App {
             }
             KeyCode::Char('s') => self.open_sort(),
             KeyCode::Char('/') => {
+                if self.sources[self.kind].kind == SourceKind::Queue {
+                    self.info("Queue membership is fixed; search is unavailable");
+                    return;
+                }
                 let current = self.list().query.search.clone().unwrap_or_default();
                 self.modal = Some(Modal::Search(TextInput::new(&current)));
             }
@@ -1965,6 +2157,10 @@ impl App {
     }
 
     fn open_sort(&mut self) {
+        if self.sources[self.kind].kind == SourceKind::Queue {
+            self.info("Queue is ordered oldest first; sorting is unavailable");
+            return;
+        }
         let sort = self.list().query.sort;
         let columns = self.sort_columns();
         let labels = columns
@@ -1988,7 +2184,7 @@ impl App {
     fn sort_columns(&self) -> Vec<Column> {
         let outage = match self.sources[self.kind].kind {
             SourceKind::Single(kind) => kind == TicketKind::Outage,
-            SourceKind::Mixed | SourceKind::Unsupported => false,
+            SourceKind::Mixed | SourceKind::Queue | SourceKind::Unsupported => false,
         };
         if outage {
             vec![Column::Number, Column::ShortDescription]
@@ -2411,6 +2607,24 @@ mod tests {
             .with_body(body)
     }
 
+    fn queue_entry(
+        kind: TicketKind,
+        number: &str,
+        sys_id: &str,
+        attention: Attention,
+    ) -> QueueEntry {
+        let mut summary: TicketSummary = serde_json::from_value(serde_json::json!({
+            "number": number,
+            "short_description": number,
+        }))
+        .unwrap();
+        summary.tracking.sys_id = sys_id.into();
+        QueueEntry {
+            ticket: ListedTicket::from_summary(kind, summary),
+            attention,
+        }
+    }
+
     #[tokio::test]
     async fn detail_keys_jump_between_entries_and_sections_toggle_view_and_pick_links() {
         let server = Server::new_async().await;
@@ -2614,6 +2828,186 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn queue_load_is_complete_preserves_selection_and_does_not_open_details() {
+        let server = Server::new_async().await;
+        let (mut app, _rx) = app(&server);
+        let index = KINDS.len();
+        app.kind = index;
+        app.lists[index].generation = 1;
+        app.lists[index].loading = true;
+        app.handle(Message::QueueLoaded {
+            index,
+            generation: 1,
+            result: Ok(vec![
+                queue_entry(
+                    TicketKind::Incident,
+                    "INC0000001",
+                    "11111111111111111111111111111111",
+                    Attention::Updated,
+                ),
+                queue_entry(
+                    TicketKind::Change,
+                    "CHG0000002",
+                    "22222222222222222222222222222222",
+                    Attention::Reply,
+                ),
+            ]),
+        });
+        assert_eq!(app.list().rows.len(), 2);
+        assert!(app.list().exhausted);
+        assert_eq!(app.list().table.selected(), None);
+        assert!(app.detail.is_none());
+        assert_eq!(
+            app.row_attention(index, 0, &app.list().rows[0]),
+            Some(Attention::Updated)
+        );
+        assert!(!needs_more(
+            Some(1),
+            app.list().rows.len(),
+            false,
+            app.list().exhausted
+        ));
+
+        app.lists[index].table.select(Some(1));
+        app.lists[index].generation = 2;
+        app.lists[index].loading = true;
+        app.handle(Message::QueueLoaded {
+            index,
+            generation: 2,
+            result: Ok(vec![
+                queue_entry(
+                    TicketKind::Change,
+                    "CHG0000002",
+                    "22222222222222222222222222222222",
+                    Attention::Reply,
+                ),
+                queue_entry(
+                    TicketKind::Incident,
+                    "INC0000001",
+                    "11111111111111111111111111111111",
+                    Attention::Updated,
+                ),
+            ]),
+        });
+        assert_eq!(app.list().table.selected(), Some(0));
+        assert_eq!(app.list().selected().unwrap().summary.number, "CHG0000002");
+        assert!(app.detail.is_none());
+
+        app.handle(Message::QueueLoaded {
+            index,
+            generation: 1,
+            result: Ok(vec![queue_entry(
+                TicketKind::Problem,
+                "PRB0000003",
+                "33333333333333333333333333333333",
+                Attention::New,
+            )]),
+        });
+        assert_eq!(app.list().rows.len(), 2);
+        assert_eq!(app.list().table.selected(), Some(0));
+
+        app.handle(key(KeyCode::Char('f')));
+        assert!(app.modal.is_none());
+        assert!(matches!(app.status, Some(Note::Info(_))));
+        app.handle(key(KeyCode::Char('s')));
+        assert!(matches!(app.status, Some(Note::Info(_))));
+        app.handle(key(KeyCode::Char('/')));
+        assert!(app.modal.is_none());
+    }
+
+    #[tokio::test]
+    async fn queue_refresh_without_selected_ticket_keeps_order_and_opens_nothing() {
+        let server = Server::new_async().await;
+        let (mut app, mut rx) = app(&server);
+        let index = KINDS.len();
+        app.kind = index;
+        app.lists[index].generation = 1;
+        app.handle(Message::QueueLoaded {
+            index,
+            generation: 1,
+            result: Ok(vec![
+                queue_entry(
+                    TicketKind::Incident,
+                    "INC0000001",
+                    "11111111111111111111111111111111",
+                    Attention::Updated,
+                ),
+                queue_entry(
+                    TicketKind::Change,
+                    "CHG0000002",
+                    "22222222222222222222222222222222",
+                    Attention::Updated,
+                ),
+                queue_entry(
+                    TicketKind::UniBeCase,
+                    "UniBe0003",
+                    "33333333333333333333333333333333",
+                    Attention::Reply,
+                ),
+            ]),
+        });
+        assert_eq!(app.list().table.selected(), None);
+        assert!(app.detail.is_none());
+
+        // The user opened the oldest Updated ticket, which then leaves the queue.
+        app.lists[index].table.select(Some(0));
+        app.detail = Some(DetailView {
+            kind: TicketKind::Incident,
+            number: "INC0000001".into(),
+            content: None,
+            error: None,
+            loading: false,
+            scroll: 0,
+            cache: None,
+        });
+        app.lists[index].generation = 2;
+        app.handle(Message::QueueLoaded {
+            index,
+            generation: 2,
+            result: Ok(vec![
+                queue_entry(
+                    TicketKind::Change,
+                    "CHG0000002",
+                    "22222222222222222222222222222222",
+                    Attention::Updated,
+                ),
+                queue_entry(
+                    TicketKind::UniBeCase,
+                    "UniBe0003",
+                    "33333333333333333333333333333333",
+                    Attention::Reply,
+                ),
+            ]),
+        });
+
+        let rows: Vec<_> = app
+            .list()
+            .rows
+            .iter()
+            .map(|row| (row.kind, row.summary.number.as_str()))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                (TicketKind::Change, "CHG0000002"),
+                (TicketKind::UniBeCase, "UniBe0003")
+            ]
+        );
+        assert_eq!(app.list().table.selected(), None);
+        assert!(app.detail.is_none());
+        tokio::time::sleep(DETAIL_DELAY * 2).await;
+        while let Ok(message) = rx.try_recv() {
+            assert!(
+                !matches!(
+                    message,
+                    Message::DetailDue { .. } | Message::DetailLoaded { .. }
+                ),
+                "queue refresh must not open the next ticket"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn mixed_source_skips_unsupported_and_keeps_stale_pages_out() {
         let mut server = Server::new_async().await;
         let task = server
@@ -2640,11 +3034,14 @@ mod tests {
                 fixed_query: String::new(),
             },
         ])));
-        assert_eq!(app.sources.len(), KINDS.len() + 2);
-        assert_eq!(app.sources[KINDS.len() + 1].kind, SourceKind::Unsupported);
-        app.switch_kind(KINDS.len() + 1);
+        assert_eq!(app.sources.len(), BUILTIN_SOURCE_COUNT + 2);
+        assert_eq!(
+            app.sources[BUILTIN_SOURCE_COUNT + 1].kind,
+            SourceKind::Unsupported
+        );
+        app.switch_kind(BUILTIN_SOURCE_COUNT + 1);
         assert_eq!(app.kind, 0);
-        app.switch_kind(KINDS.len());
+        app.switch_kind(BUILTIN_SOURCE_COUNT);
         assert_eq!(app.sources[app.kind].kind, SourceKind::Mixed);
         assert_eq!(
             app.status,
@@ -2657,7 +3054,7 @@ mod tests {
         app.select_row(1);
         assert_eq!(app.detail.as_ref().unwrap().kind, TicketKind::UniBeCase);
         app.list_loaded(
-            2,
+            BUILTIN_SOURCE_COUNT,
             0,
             0,
             Ok(vec![ListedTicket::from_summary(
@@ -2699,22 +3096,24 @@ mod tests {
         };
         app.sources.push(Source::from_saved(saved.clone()));
         app.lists.push(TicketList::new(Some(&saved)));
-        app.kind = KINDS.len();
-        app.lists[KINDS.len()].rows.push(ListedTicket::from_summary(
-            TicketKind::UniBeCase,
-            TicketSummary {
-                number: "UniBe0001".into(),
-                short_description: String::new(),
-                state: String::new(),
-                priority: String::new(),
-                assignment_group: None,
-                assigned_to: None,
-                cmdb_ci: None,
-                outage: Default::default(),
-                tracking: Default::default(),
-            },
-        ));
-        app.lists[KINDS.len()].table.select(Some(0));
+        app.kind = BUILTIN_SOURCE_COUNT;
+        app.lists[BUILTIN_SOURCE_COUNT]
+            .rows
+            .push(ListedTicket::from_summary(
+                TicketKind::UniBeCase,
+                TicketSummary {
+                    number: "UniBe0001".into(),
+                    short_description: String::new(),
+                    state: String::new(),
+                    priority: String::new(),
+                    assignment_group: None,
+                    assigned_to: None,
+                    cmdb_ci: None,
+                    outage: Default::default(),
+                    tracking: Default::default(),
+                },
+            ));
+        app.lists[BUILTIN_SOURCE_COUNT].table.select(Some(0));
         app.start_action(Action::WorkNote);
         pump(&mut app, &mut rx, |app| app.compose.is_some()).await;
         case.assert_async().await;
@@ -2737,9 +3136,9 @@ mod tests {
         };
         app.sources.push(Source::from_saved(saved.clone()));
         app.lists.push(TicketList::new(Some(&saved)));
-        app.kind = KINDS.len();
-        app.lists[KINDS.len()].query.ticket_type = Some(TicketKind::Incident);
-        app.lists[KINDS.len()].query.set_filter(
+        app.kind = BUILTIN_SOURCE_COUNT;
+        app.lists[BUILTIN_SOURCE_COUNT].query.ticket_type = Some(TicketKind::Incident);
+        app.lists[BUILTIN_SOURCE_COUNT].query.set_filter(
             Column::State,
             Filter::Multi(MultiFilter {
                 values: vec![crate::query::Selection {
