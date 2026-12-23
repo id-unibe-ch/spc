@@ -26,6 +26,7 @@
             fileset = lib.fileset.unions [
               ./Cargo.toml
               ./Cargo.lock
+              ./build.rs
               ./src
             ];
           };
@@ -57,6 +58,10 @@
 
           meta = {
             description = "CLI and TUI for the University of Bern ServiceNow portal";
+            license = with lib.licenses; [
+              mit
+              asl20
+            ];
             mainProgram = "spc";
             platforms = systems;
           };

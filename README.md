@@ -66,6 +66,13 @@ Download the archive for your system from [GitHub Releases](https://github.com/i
 Extract the archive, then put `spc` (or `spc.exe` on Windows) somewhere on
 your `PATH`, such as `/usr/local/bin` on Unix-like systems.
 
+On Windows, `spc.exe` is code-signed (see [Code signing policy](#code-signing-policy));
+check the signature under **Properties → Digital Signatures**. Releases from
+before signing may be flagged by Microsoft Defender as a false positive; report
+it at the [Microsoft Security Intelligence portal](https://www.microsoft.com/wdsi/filesubmission)
+and, after checking the `.sha256` file, unblock the download with
+`Unblock-File .\spc.exe` in PowerShell.
+
 ## Your first steps
 
 Sign in to your University of Bern ServiceNow portal. Replace the example URL with your portal address:
@@ -461,3 +468,37 @@ spc outage --help
 ## Made with AI
 
 **spc is an AI-created solution**, built to make everyday ServiceNow work feel a little less like work.
+
+## Code signing policy
+
+Windows release binaries are signed. Free code signing is provided by
+[SignPath.io](https://about.signpath.io), certificate by
+[SignPath Foundation](https://signpath.org).
+
+- Committers and reviewers: members of the
+  [id-unibe-ch](https://github.com/id-unibe-ch) organization with write access
+  to this repository; changes reach `main` only through reviewed pull requests.
+- Approvers: [@kreemer](https://github.com/kreemer).
+
+Only binaries built by this repository's GitHub Actions release workflow from
+its own source code are signed.
+
+### Privacy
+
+spc does not collect telemetry. It only sends data to the ServiceNow portal you
+sign in to, loads images that ticket descriptions link to (without
+credentials), and, unless disabled (see [Update check](#update-check)), asks
+the GitHub API for the latest release. Credentials stay in your system keychain.
+
+## License
+
+Licensed under either of
+
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
+- MIT license ([LICENSE-MIT](LICENSE-MIT))
+
+at your option.
+
+Unless you explicitly state otherwise, any contribution intentionally submitted
+for inclusion in spc by you, as defined in the Apache-2.0 license, shall be
+dual licensed as above, without any additional terms or conditions.

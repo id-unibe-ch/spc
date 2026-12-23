@@ -6,6 +6,8 @@ on:
 
 permissions:
   contents: write
+  # SignPath reads the job details and the unsigned artifact with GITHUB_TOKEN.
+  actions: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -63,6 +65,64 @@ jobs:
           if ($version -notmatch [regex]::Escape($env:TAG.Substring(1))) {
             throw "Unexpected binary version: $version"
           }
+
+      # Signing is skipped (with a warning) until SignPath is configured for the repository.
+      - name: Check SignPath configuration
+        id: signpath
+        if: runner.os == 'Windows'
+        shell: bash
+        env:
+          SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
+          SIGNPATH_ORGANIZATION_ID: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          SIGNPATH_PROJECT_SLUG: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          SIGNPATH_SIGNING_POLICY_SLUG: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
+        run: |
+          if [ -n "$SIGNPATH_API_TOKEN" ] && [ -n "$SIGNPATH_ORGANIZATION_ID" ] \
+            && [ -n "$SIGNPATH_PROJECT_SLUG" ] && [ -n "$SIGNPATH_SIGNING_POLICY_SLUG" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::SignPath is not configured; publishing an unsigned spc.exe"
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Upload unsigned Windows binary for signing
+        id: unsigned
+        if: runner.os == 'Windows' && steps.signpath.outputs.enabled == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: spc-unsigned-${{ matrix.target }}
+          path: target/release/spc.exe
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Sign Windows binary
+        if: runner.os == 'Windows' && steps.signpath.outputs.enabled == 'true'
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
+          github-artifact-id: ${{ steps.unsigned.outputs.artifact-id }}
+          wait-for-completion: true
+          # Leaves time for a manual approval in SignPath.
+          wait-for-completion-timeout-in-seconds: 3600
+          output-artifact-directory: signed
+
+      - name: Verify Windows signature
+        if: runner.os == 'Windows' && steps.signpath.outputs.enabled == 'true'
+        shell: pwsh
+        run: |
+          $signature = Get-AuthenticodeSignature -FilePath signed/spc.exe
+          if ($signature.Status -ne 'Valid') {
+            throw "Signed spc.exe has signature status $($signature.Status): $($signature.StatusMessage)"
+          }
+          Write-Host "Signed by $($signature.SignerCertificate.Subject)"
+          $version = & .\signed\spc.exe --version
+          if ($version -notmatch [regex]::Escape($env:TAG.Substring(1))) {
+            throw "Unexpected signed binary version: $version"
+          }
+          Copy-Item -Path signed/spc.exe -Destination target/release/spc.exe -Force
 
       - name: Package and upload
         if: runner.os != 'Windows'
