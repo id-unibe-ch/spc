@@ -62,6 +62,7 @@ const KEY_HELP: &[(&str, &str)] = &[
     ("] / [", "next / previous timeline entry"),
     ("} / {", "next / previous section"),
     ("v", "toggle conversation / full timeline"),
+    ("D", "open or download an attachment"),
     ("?", "this help"),
     ("q / Ctrl-C", "quit"),
 ];
@@ -442,6 +443,8 @@ fn draw_modal(frame: &mut Frame, app: &mut App, theme: &Theme) {
         Modal::Sort(picker)
         | Modal::OpenImage(picker)
         | Modal::OpenLink(picker, _)
+        | Modal::Attachments(picker)
+        | Modal::AttachmentAction { picker, .. }
         | Modal::Pick { picker, .. } => {
             draw_picker(frame, picker, area, theme);
         }

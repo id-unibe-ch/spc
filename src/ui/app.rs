@@ -19,9 +19,13 @@ use super::create::{CreateDialog, CreateOutcome};
 use super::detail::RenderedDetail;
 use super::filter::{EMPTY_LABEL, EMPTY_VALUE, FilterDialog, FilterOutcome};
 use super::picker::{Item, Picker, PickerOutcome, TextInput};
-use crate::actions::{self, CreateInput, load_activity, load_images, load_related, load_watchers};
+use crate::actions::{
+    self, CreateInput, images_from_attachments, load_activity, load_attachments, load_related,
+    load_watchers,
+};
 use crate::activity::{ActivityEntry, ActivityView};
 use crate::assignment::Choice;
+use crate::attachments::{self, Attachment};
 use crate::attention::{self, Attention};
 use crate::categorization::ServiceOffering;
 use crate::change::WorkTime;
@@ -84,6 +88,8 @@ pub enum Message {
         result: anyhow::Result<Protocol>,
     },
     ImageOpened(anyhow::Result<PathBuf>),
+    AttachmentOpened(anyhow::Result<PathBuf>),
+    AttachmentDownloaded(anyhow::Result<PathBuf>),
     Prompt(Prompt),
     CreateFormLoaded {
         generation: u64,
@@ -188,6 +194,7 @@ pub struct Detail {
     pub kind: TicketKind,
     pub ticket: Ticket,
     pub activity: Vec<ActivityEntry>,
+    pub attachments: Vec<Attachment>,
     pub images: Vec<ImageRef>,
     pub related: Related,
     /// The possible next states of a change.
@@ -251,6 +258,11 @@ pub enum Modal {
     OpenImage(Picker),
     /// Picker of the links in the detail pane.
     OpenLink(Picker, Vec<Link>),
+    Attachments(Picker),
+    AttachmentAction {
+        index: usize,
+        picker: Picker,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -735,6 +747,60 @@ impl App {
     fn images(&self) -> Option<(&str, &[ImageRef])> {
         let content = self.detail.as_ref()?.content.as_ref()?;
         Some((&content.ticket.number, &content.images))
+    }
+
+    fn attachments(&self) -> Option<&[Attachment]> {
+        let content = self.detail.as_ref()?.content.as_ref()?;
+        Some(&content.attachments)
+    }
+
+    fn choose_attachment(&mut self) {
+        let Some(attachments) = self.attachments() else {
+            self.warn("the ticket is still loading");
+            return;
+        };
+        if attachments.is_empty() {
+            self.info("this ticket has no attachments");
+            return;
+        }
+        let labels = attachments
+            .iter()
+            .enumerate()
+            .map(|(index, attachment)| {
+                crate::commands::ticket::attachment_label(index + 1, attachment)
+            })
+            .collect();
+        self.modal = Some(Modal::Attachments(Picker::single(
+            "Choose attachment",
+            labels,
+            0,
+        )));
+    }
+
+    fn attachment_action(&mut self, index: usize, open: bool) {
+        let Some(attachment) = self
+            .attachments()
+            .and_then(|attachments| attachments.get(index))
+            .cloned()
+        else {
+            return;
+        };
+        let client = self.client.clone();
+        let tx = self.tx.clone();
+        self.info(format!(
+            "{} {}…",
+            if open { "opening" } else { "downloading" },
+            attachment.display_name()
+        ));
+        tokio::spawn(async move {
+            if open {
+                let result = attachments::open(&client, &attachment).await;
+                Self::send(&tx, Message::AttachmentOpened(result));
+            } else {
+                let result = attachments::download(&client, &attachment, None).await;
+                Self::send(&tx, Message::AttachmentDownloaded(result));
+            }
+        });
     }
 
     // ----- images -----
@@ -1683,6 +1749,14 @@ impl App {
                 Ok(path) => self.info(format!("opened {}", path.display())),
                 Err(error) => self.warn(format!("could not open the image: {error:#}")),
             },
+            Message::AttachmentOpened(result) => match result {
+                Ok(path) => self.info(format!("opened {}", path.display())),
+                Err(error) => self.warn(format!("could not open the attachment: {error:#}")),
+            },
+            Message::AttachmentDownloaded(result) => match result {
+                Ok(path) => self.info(format!("downloaded {}", path.display())),
+                Err(error) => self.warn(format!("could not download the attachment: {error:#}")),
+            },
             Message::Prompt(prompt) => self.prompt(prompt),
             Message::CreateFormLoaded { generation, result } => {
                 if let Some(dialog) = self.create_dialog()
@@ -1817,6 +1891,7 @@ impl App {
             KeyCode::Char('[') => self.jump_detail(Anchor::Entry, false),
             KeyCode::Char('}') => self.jump_detail(Anchor::Section, true),
             KeyCode::Char('{') => self.jump_detail(Anchor::Section, false),
+            KeyCode::Char('D') => self.choose_attachment(),
             KeyCode::Char('w') => self.start_action(Action::WorkNote),
             KeyCode::Char('M') => self.start_action(Action::RemindMe),
             KeyCode::Char('R') => self.start_action(Action::Reply),
@@ -2127,6 +2202,29 @@ impl App {
                 PickerOutcome::Accept(None) | PickerOutcome::Cancel => None,
                 _ => Some(Modal::OpenImage(picker)),
             },
+            Modal::Attachments(mut picker) => match picker.handle(key) {
+                PickerOutcome::Accept(Some(index)) => {
+                    self.modal = Some(Modal::AttachmentAction {
+                        index,
+                        picker: Picker::single(
+                            "Attachment action",
+                            vec!["Open".to_owned(), "Download".to_owned()],
+                            0,
+                        ),
+                    });
+                    return;
+                }
+                PickerOutcome::Accept(None) | PickerOutcome::Cancel => None,
+                _ => Some(Modal::Attachments(picker)),
+            },
+            Modal::AttachmentAction { index, mut picker } => match picker.handle(key) {
+                PickerOutcome::Accept(Some(action)) => {
+                    self.attachment_action(index, action == 0);
+                    None
+                }
+                PickerOutcome::Accept(None) | PickerOutcome::Cancel => None,
+                _ => Some(Modal::AttachmentAction { index, picker }),
+            },
         };
     }
 }
@@ -2152,23 +2250,17 @@ async fn fetch_detail(
 ) -> anyhow::Result<Detail> {
     let mut ticket = client.ticket(kind, number).await?;
     let mut activity_warnings = Vec::new();
-    let mut image_warnings = Vec::new();
+    let mut attachment_warnings = Vec::new();
     let mut related_warnings = Vec::new();
     let mut state_warnings = Vec::new();
     let mut warn_activity = |text| activity_warnings.push(text);
-    let mut warn_images = |text| image_warnings.push(text);
+    let mut warn_attachments = |text| attachment_warnings.push(text);
     let mut warn_related = |text| related_warnings.push(text);
     let mut watcher_warnings = Vec::new();
     let mut warn_watchers = |text| watcher_warnings.push(text);
-    let (activity, images, related, watchers, next_states) = tokio::join!(
+    let (activity, attachments, related, watchers, next_states) = tokio::join!(
         load_activity(client, kind, &ticket, true, &mut warn_activity),
-        async {
-            if kind.supports_images() {
-                load_images(client, kind, &ticket, &mut warn_images).await
-            } else {
-                Vec::new()
-            }
-        },
+        load_attachments(client, kind, &ticket, &mut warn_attachments),
         load_related(client, kind, &ticket, &mut warn_related),
         load_watchers(client, kind, &ticket, &mut warn_watchers),
         async {
@@ -2184,11 +2276,15 @@ async fn fetch_detail(
             }
         },
     );
-    let mut images = images;
+    let mut images = if kind.supports_images() {
+        images_from_attachments(client, kind, &ticket, &attachments)
+    } else {
+        Vec::new()
+    };
     if kind.supports_images() {
         link_inline_images(&mut images, &activity, client.base_url());
     }
-    activity_warnings.extend(image_warnings);
+    activity_warnings.extend(attachment_warnings);
     activity_warnings.extend(related_warnings);
     activity_warnings.extend(watcher_warnings);
     activity_warnings.extend(state_warnings);
@@ -2197,6 +2293,7 @@ async fn fetch_detail(
         kind,
         ticket,
         activity,
+        attachments,
         images,
         related,
         next_states,
@@ -2247,6 +2344,45 @@ mod tests {
         (App::new(client, tx, &user, None), rx)
     }
 
+    #[tokio::test]
+    async fn attachment_key_opens_attachment_and_action_pickers() {
+        let server = Server::new_async().await;
+        let (mut app, _rx) = app(&server);
+        let ticket: Ticket = serde_json::from_str(r#"{"number":"INC001"}"#).unwrap();
+        app.detail = Some(DetailView {
+            kind: TicketKind::Incident,
+            number: ticket.number.clone(),
+            content: Some(Box::new(Detail {
+                kind: TicketKind::Incident,
+                ticket,
+                activity: Vec::new(),
+                attachments: vec![Attachment {
+                    sys_id: "abc123".into(),
+                    file_name: "report.pdf".into(),
+                    content_type: "application/pdf".into(),
+                }],
+                images: Vec::new(),
+                related: Related::default(),
+                next_states: None,
+                warnings: Vec::new(),
+                attention: None,
+            })),
+            error: None,
+            loading: false,
+            scroll: 0,
+            cache: None,
+        });
+
+        app.handle(key(KeyCode::Char('D')));
+        assert!(matches!(app.modal, Some(Modal::Attachments(_))));
+
+        app.handle(key(KeyCode::Enter));
+        assert!(matches!(
+            app.modal,
+            Some(Modal::AttachmentAction { index: 0, .. })
+        ));
+    }
+
     /// Handles messages until `done` holds.
     async fn pump(app: &mut App, rx: &mut UnboundedReceiver<Message>, done: impl Fn(&App) -> bool) {
         tokio::time::timeout(Duration::from_secs(5), async {
@@ -2287,6 +2423,7 @@ mod tests {
             kind: TicketKind::Incident,
             ticket,
             activity,
+            attachments: Vec::new(),
             images: Vec::new(),
             related: Related::default(),
             next_states: None,

@@ -7,7 +7,9 @@ use ratatui::text::{Line, Span, Text};
 
 use super::app::Detail;
 use crate::activity::ActivityView;
-use crate::commands::ticket::{detail_document, image_label, metadata_table, related_table};
+use crate::commands::ticket::{
+    attachment_label, detail_document, image_label, metadata_table, related_table,
+};
 use crate::markdown::{self, Link, Tone};
 
 /// The rendered pane with line indices of sections and timeline entries.
@@ -56,6 +58,14 @@ pub fn render(content: &Detail, view: ActivityView, width: u16, graphics: bool) 
         &content.activity,
         view,
     );
+    if !content.attachments.is_empty() {
+        let mut attachments = String::from("## Attachments\n\n");
+        for (index, attachment) in content.attachments.iter().enumerate() {
+            attachments.push_str(&format!("* {}\n", attachment_label(index + 1, attachment)));
+        }
+        attachments.push_str("\n*Press `D` to open or download an attachment.*\n");
+        document.markdown(attachments);
+    }
     if !content.images.is_empty() {
         let mut images = String::from("## Images\n\n");
         for (index, image) in content.images.iter().enumerate() {

@@ -2,6 +2,7 @@ mod actions;
 mod activity;
 mod amb;
 mod assignment;
+mod attachments;
 mod attention;
 mod categorization;
 mod change;

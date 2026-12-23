@@ -7,9 +7,9 @@ use anyhow::{Context, bail};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use reqwest::Url;
 use scraper::{Html, Selector};
-use serde::Deserialize;
 
 use crate::activity::ActivityEntry;
+use crate::attachments::Attachment;
 use crate::client::{Download, ServiceNowClient};
 
 const INLINE_NAME: &str = "Inline image";
@@ -55,15 +55,6 @@ pub struct ImageRef {
     pub location: ImageLocation,
     /// Raw `src` attributes in the description that point at this image.
     srcs: Vec<String>,
-}
-
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
-pub struct Attachment {
-    pub sys_id: String,
-    #[serde(default)]
-    pub file_name: String,
-    #[serde(default)]
-    pub content_type: String,
 }
 
 /// Collects images referenced in the description HTML followed by image attachments that are
