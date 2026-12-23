@@ -50,6 +50,7 @@ impl Assignments {
         let context = attention::Context {
             seen,
             user_name: self.user.user_name.as_deref(),
+            user_sys_id: self.user.user_sys_id.as_deref(),
         };
         let lists = [
             (TicketKind::Incident, &self.incidents),
@@ -537,6 +538,12 @@ fn format_status(
 
 #[cfg(test)]
 mod tests {
+    /// The status reply query: unresolved, not the user's own tickets.
+    const REPLY: &str = "u_customer_reply_pending=true^stateNOT IN6,20\
+        ^ref_incident.caller_id!=javascript:gs.getUserID()^ORref_incident.caller_idISEMPTY\
+        ^ref_sn_customerservice_unibe_case.u_affected_user!=javascript:gs.getUserID()\
+        ^ORref_sn_customerservice_unibe_case.u_affected_userISEMPTY";
+
     use mockito::{Matcher, Server};
 
     use super::*;
@@ -622,9 +629,10 @@ mod tests {
                     .mock("GET", format!("/api/now/v2/table/{table}").as_str())
                     .match_query(Matcher::UrlEncoded(
                         "sysparm_query".into(),
-                        "active=true^u_customer_reply_pending=true^assigned_to=abc123\
+                        format!(
+                            "active=true^{REPLY}^assigned_to=abc123\
                          ^ORDERBYDESCsys_updated_on"
-                            .into(),
+                        ),
                     ))
                     .with_body(r#"{"result":[]}"#)
                     .create_async()
@@ -700,9 +708,10 @@ mod tests {
                     .mock("GET", format!("/api/now/v2/table/{table}").as_str())
                     .match_query(Matcher::UrlEncoded(
                         "sysparm_query".into(),
-                        "active=true^u_customer_reply_pending=true^assigned_to=user1\
+                        format!(
+                            "active=true^{REPLY}^assigned_to=user1\
                          ^ORassignment_groupINgrp1,grp2^ORDERBYDESCsys_updated_on"
-                            .into(),
+                        ),
                     ))
                     .with_body(r#"{"result":[{"number":{"display_value":"Reply","value":"Reply"},"u_customer_reply_pending":{"display_value":"true","value":"true"}}]}"#)
                     .create_async()
@@ -803,8 +812,18 @@ mod tests {
         updated.tracking.sys_id = "t1".into();
         updated.tracking.updated_on = "2999-01-01 00:00:00".into();
         updated.tracking.updated_by = "bob".into();
-        let mut assignments = assignments(vec![new, reply.clone()], Vec::new());
-        assignments.user = serde_json::from_str(r#"{"user_name":"jane"}"#).unwrap();
+        let mut resolved = ticket("INC003", "Thanks!", "Resolved");
+        resolved.tracking.state_value = "6".into();
+        resolved.tracking.reply_pending = true;
+        let mut own = ticket("INC004", "My own", "Resolved");
+        own.tracking.state_value = "6".into();
+        own.tracking.reply_pending = true;
+        own.tracking.customer_sys_id = "0123456789abcdef0123456789abcdef".into();
+        let mut assignments = assignments(vec![new, reply.clone(), resolved, own], Vec::new());
+        assignments.user = serde_json::from_str(
+            r#"{"user_name":"jane","user_sys_id":"0123456789abcdef0123456789abcdef"}"#,
+        )
+        .unwrap();
         assignments.tasks = vec![updated, ticket("TASK002", "Quiet", "Open")];
         assignments.replies = vec![(TicketKind::Incident, reply)];
 
@@ -820,6 +839,7 @@ mod tests {
             [
                 ("INC001", "Reply"),
                 ("INC002", "New"),
+                ("INC003", "Resolved reply"),
                 ("TASK001", "Updated")
             ]
         );

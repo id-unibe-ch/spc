@@ -38,7 +38,10 @@ const KEY_HELP: &[(&str, &str)] = &[
     ("s", "sort the list"),
     ("/", "full-text search"),
     ("u", "next ticket needing attention"),
-    ("  ● + •", "  customer replied / new / updated by others"),
+    (
+        "  ● + ○ •",
+        "  customer replied / new / commented after resolution / updated",
+    ),
     ("w", "add a work note"),
     ("M", "remind me (work note and calendar event)"),
     ("R", "reply to the customer"),
@@ -234,6 +237,9 @@ fn draw_list(frame: &mut Frame, app: &mut App, area: Rect, theme: &Theme) {
             ),
             Some(attention @ Attention::New) => {
                 Span::styled(attention.marker(), Style::default().fg(theme.accent))
+            }
+            Some(attention @ Attention::ResolvedReply) => {
+                Span::styled(attention.marker(), Style::default().fg(theme.warning))
             }
             Some(attention) => Span::raw(attention.marker()),
             None => Span::raw(""),

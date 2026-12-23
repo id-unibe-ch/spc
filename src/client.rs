@@ -20,6 +20,7 @@ use crate::assignment::{
     parse_update_response, split_user_qualifier,
 };
 use crate::attachments::Attachment;
+use crate::attention::Attention;
 use crate::categorization::{
     CategorizationForm, CategorizationUpdate, OfferingRow, UpdatedCategorization,
     parse_categorization_form, parse_categorization_response, parse_offering_rows,
@@ -99,7 +100,10 @@ const PORTAL_PAGE_PATH: &str = "/api/now/sp/page";
 const BUILD_PAGE_PATH: &str = "/login.do";
 const MAX_BUILD_PAGE_BYTES: usize = 4 * 1024 * 1024;
 const TICKET_PAGE_ID: &str = "ticket";
-const TICKET_LIST_FIELDS: &str = "number,short_description,state,priority,assignment_group,assigned_to,sys_id,u_customer_reply_pending,sys_updated_on,sys_updated_by";
+const TICKET_LIST_FIELDS: &str = "number,short_description,state,priority,assignment_group,assigned_to,sys_id,u_customer_reply_pending,caller_id,u_affected_user,sys_updated_on,sys_updated_by";
+/// Mixed `task` lists: the customer fields dot-walked ([`TicketKind::customer_query_field`]).
+const TASK_CUSTOMER_FIELDS: &str =
+    "ref_incident.caller_id,ref_sn_customerservice_unibe_case.u_affected_user";
 const OUTAGE_LIST_FIELDS: &str =
     "number,short_description,cmdb_ci,begin,end,duration,type,sys_id,sys_updated_on,sys_updated_by";
 /// The new-record form; opening it does not create anything.
@@ -442,8 +446,9 @@ impl ServiceNowClient {
         Ok(tickets)
     }
 
-    /// Active tickets of `kind` with an unanswered customer reply, assigned to the user or to one
-    /// of their groups, most recently updated first.
+    /// Active, unresolved tickets of `kind` with an unanswered customer reply
+    /// ([`Attention::Reply`], so not the user's own tickets), assigned to the user or to one of
+    /// their groups, most recently updated first.
     pub async fn reply_pending(
         &self,
         kind: TicketKind,
@@ -451,15 +456,13 @@ impl ServiceNowClient {
         user_sys_id: &str,
         limit: u32,
     ) -> anyhow::Result<Vec<TicketSummary>> {
-        self.assigned_or_group(
-            kind,
-            group_ids,
-            user_sys_id,
-            "u_customer_reply_pending=true^",
-            false,
-            limit,
-        )
-        .await
+        let mut extra = String::new();
+        for condition in Attention::Reply.conditions().unwrap_or_default() {
+            extra.push_str(&condition.encode()?);
+            extra.push('^');
+        }
+        self.assigned_or_group(kind, group_ids, user_sys_id, &extra, false, limit)
+            .await
     }
 
     /// Active tickets of `kind` assigned to the user or to one of their groups (and, with
@@ -668,7 +671,7 @@ impl ServiceNowClient {
                     (
                         "sysparm_fields",
                         if mixed {
-                            format!("{TICKET_LIST_FIELDS},sys_class_name")
+                            format!("{TICKET_LIST_FIELDS},{TASK_CUSTOMER_FIELDS},sys_class_name")
                         } else {
                             list_fields(kind.expect("single-table source has a kind")).into()
                         },
@@ -2350,7 +2353,7 @@ mod tests {
                 Matcher::UrlEncoded("sysparm_offset".into(), "10".into()),
                 Matcher::UrlEncoded(
                     "sysparm_fields".into(),
-                    "number,short_description,state,priority,assignment_group,assigned_to,sys_id,u_customer_reply_pending,sys_updated_on,sys_updated_by".into(),
+                    "number,short_description,state,priority,assignment_group,assigned_to,sys_id,u_customer_reply_pending,caller_id,u_affected_user,sys_updated_on,sys_updated_by".into(),
                 ),
                 Matcher::UrlEncoded("sysparm_display_value".into(), "all".into()),
             ]))

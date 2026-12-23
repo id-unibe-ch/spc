@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use crate::attention::{Attention, customer_reply};
 use crate::config::NotifySettings;
 use crate::ticket::{TicketKind, TicketSummary};
 
@@ -11,6 +12,8 @@ const SYSTEM_USER: &str = "system";
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Event {
     Reply,
+    /// The customer commented on a resolved ticket.
+    ResolvedReply,
     AssignedToMe,
     NewInGroup,
     Updated,
@@ -22,6 +25,7 @@ impl Event {
     pub fn label(self) -> &'static str {
         match self {
             Self::Reply => "Customer reply",
+            Self::ResolvedReply => "Customer reply on resolved ticket",
             Self::AssignedToMe => "Assigned to you",
             Self::NewInGroup => "New in your group",
             Self::Updated => "Updated",
@@ -32,6 +36,7 @@ impl Event {
     fn enabled(self, settings: &NotifySettings) -> bool {
         match self {
             Self::Reply => settings.reply,
+            Self::ResolvedReply => settings.resolved_reply,
             Self::AssignedToMe => settings.assigned_to_me,
             Self::NewInGroup => settings.new_in_group,
             Self::Updated => settings.updated,
@@ -51,7 +56,8 @@ pub struct Notification {
 
 #[derive(Clone, Debug)]
 struct Entry {
-    reply_pending: bool,
+    /// A customer reply that counts ([`customer_reply`]): not on the user's own tickets.
+    reply: Option<Attention>,
     assigned_to_me: bool,
     updated_on: String,
 }
@@ -97,7 +103,7 @@ impl Watcher {
                 continue;
             }
             let entry = Entry {
-                reply_pending: tracking.reply_pending && kind.supports_reply(),
+                reply: customer_reply(kind, tracking, Some(&self.user_sys_id)),
                 assigned_to_me: ticket
                     .assigned_to
                     .as_ref()
@@ -149,8 +155,15 @@ impl Watcher {
             // Only loaded because the user watches it; a new entry means someone added them.
             return by_other.then_some(Event::Watched);
         }
-        if entry.reply_pending && !previous.is_some_and(|previous| previous.reply_pending) {
-            return Some(Event::Reply);
+        // Resolving or reopening a ticket with a pending reply is no new reply.
+        if let Some(reply) = entry.reply
+            && !previous.is_some_and(|previous| previous.reply.is_some())
+        {
+            return Some(if reply == Attention::ResolvedReply {
+                Event::ResolvedReply
+            } else {
+                Event::Reply
+            });
         }
         if entry.assigned_to_me
             && !previous.is_some_and(|previous| previous.assigned_to_me)
@@ -208,6 +221,7 @@ mod tests {
                 sys_id: sys_id.into(),
                 state_value: "2".into(),
                 reply_pending: false,
+                customer_sys_id: String::new(),
                 updated_on: updated_on.into(),
                 updated_by: updated_by.into(),
             },
@@ -350,5 +364,42 @@ mod tests {
         let mut later = original;
         later.tracking.updated_on = "2026-01-01 11:00:00".into();
         assert!(watcher.update(TicketKind::Incident, &[later]).is_empty());
+    }
+
+    #[test]
+    fn replies_on_resolved_tickets_have_their_own_event_and_own_tickets_none() {
+        let original = ticket("1", ME, "2026-01-01 10:00:00", "other");
+        let mut own = ticket("2", ME, "2026-01-01 10:00:00", "other");
+        own.tracking.customer_sys_id = ME.into();
+        let mut resolved = original.clone();
+        resolved.tracking.state_value = "6".into();
+        resolved.tracking.reply_pending = true;
+        resolved.tracking.customer_sys_id = OTHER.into();
+        resolved.tracking.updated_on = "2026-01-01 11:00:00".into();
+        let mut own_reply = own.clone();
+        own_reply.tracking.reply_pending = true;
+        own_reply.tracking.updated_on = "2026-01-01 11:00:00".into();
+
+        let mut loud = watcher(NotifySettings::default());
+        loud.update(TicketKind::Incident, &[original.clone(), own.clone()]);
+        assert_eq!(
+            events(loud.update(TicketKind::Incident, &[resolved.clone(), own_reply.clone()])),
+            vec![
+                ("INC1".into(), Event::ResolvedReply),
+                // The user's own comment is an ordinary update (by "other" here).
+                ("INC2".into(), Event::Updated),
+            ]
+        );
+        assert_eq!(
+            Event::ResolvedReply.label(),
+            "Customer reply on resolved ticket"
+        );
+
+        let mut quiet = watcher(NotifySettings {
+            resolved_reply: false,
+            ..NotifySettings::default()
+        });
+        quiet.update(TicketKind::Incident, &[original]);
+        assert!(quiet.update(TicketKind::Incident, &[resolved]).is_empty());
     }
 }

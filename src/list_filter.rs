@@ -208,6 +208,10 @@ impl Parsed {
     pub fn conditions(&self, context: &Lookups) -> anyhow::Result<Vec<Condition>> {
         let mut conditions = Vec::new();
         for term in &self.terms {
+            if term.qualifier == Qualifier::Attention {
+                conditions.extend(attention_conditions(term)?);
+                continue;
+            }
             let atoms = term_atoms(term, context)?;
             if term.negated {
                 // NOT (a OR b) is (NOT a) AND (NOT b).
@@ -314,30 +318,95 @@ fn term_atoms(term: &Term, context: &Lookups) -> anyhow::Result<Vec<Atom>> {
                 ));
             }
         }
-        Qualifier::Attention => {
-            for value in &term.values {
-                atoms.push(
-                    attention_value(value)?
-                        .atom()
-                        .context("attention filter is local only")?,
-                );
-            }
-        }
+        Qualifier::Attention => bail!("attention filters are not single conditions"),
     }
     Ok(atoms)
 }
 
-/// `reply` and `new` are server-side fields; `updated` depends on what this machine has seen,
+/// Attentions are AND-combined conditions themselves: alternatives are distributed into one
+/// clause per combination (dropping clauses that always hold or are implied by others),
+/// negations are concatenated.
+fn attention_conditions(term: &Term) -> anyhow::Result<Vec<Condition>> {
+    let mut combined: Option<Vec<Condition>> = None;
+    for value in &term.values {
+        let attention = attention_value(value)?;
+        let conditions = if term.negated {
+            attention.negated_conditions()
+        } else {
+            attention.conditions()
+        }
+        .context("attention filter is local only")?;
+        combined = Some(match combined {
+            None => conditions,
+            Some(previous) if term.negated => [previous, conditions].concat(),
+            Some(previous) => previous
+                .iter()
+                .flat_map(|left| {
+                    conditions.iter().map(move |right| {
+                        let mut any_of = left.any_of.clone();
+                        for atom in &right.any_of {
+                            if !any_of.contains(atom) {
+                                any_of.push(atom.clone());
+                            }
+                        }
+                        Condition { any_of }
+                    })
+                })
+                .filter(|condition| !always_holds(condition))
+                .collect(),
+        });
+    }
+    Ok(absorb(combined.unwrap_or_default()))
+}
+
+/// Drops clauses implied by another one (a superset of its atoms), keeping the first of equals.
+fn absorb(conditions: Vec<Condition>) -> Vec<Condition> {
+    let within = |small: &Condition, large: &Condition| {
+        small.any_of.iter().all(|atom| large.any_of.contains(atom))
+    };
+    conditions
+        .iter()
+        .enumerate()
+        .filter(|(index, condition)| {
+            !conditions.iter().enumerate().any(|(other_index, other)| {
+                other_index != *index
+                    && within(other, condition)
+                    && (!within(condition, other) || other_index < *index)
+            })
+        })
+        .map(|(_, condition)| condition.clone())
+        .collect()
+}
+
+/// Whether an OR clause contains a comparison and its complement.
+fn always_holds(condition: &Condition) -> bool {
+    condition.any_of.iter().any(|atom| {
+        let complement = match atom.operator {
+            Operator::In => Operator::NotIn,
+            Operator::Equals => Operator::NotEquals,
+            _ => return false,
+        };
+        condition.any_of.iter().any(|other| {
+            other.field == atom.field && other.operator == complement && other.values == atom.values
+        })
+    })
+}
+
+/// `reply`, `resolved-reply`, and `new` are server-side fields; `updated` depends on what this machine has seen,
 /// so filtering on it would break paging and is rejected.
 fn attention_value(value: &Value) -> anyhow::Result<Attention> {
     match value.text.to_ascii_lowercase().as_str() {
         "reply" => Ok(Attention::Reply),
+        "resolved-reply" => Ok(Attention::ResolvedReply),
         "new" => Ok(Attention::New),
         "updated" => bail!(
             "attention:updated cannot be filtered on the server (it is tracked locally); \
              updated tickets are marked in the list instead"
         ),
-        _ => bail!("unknown attention {:?} (expected reply or new)", value.text),
+        _ => bail!(
+            "unknown attention {:?} (expected reply, resolved-reply, or new)",
+            value.text
+        ),
     }
 }
 
@@ -573,13 +642,37 @@ mod tests {
     #[test]
     fn attention_uses_server_fields_and_rejects_local_updated() {
         let lookups = Lookups::default();
+        let caller = "ref_incident.caller_id";
+        let affected = "ref_sn_customerservice_unibe_case.u_affected_user";
+        let me = "javascript:gs.getUserID()";
+        let not_mine =
+            format!("{caller}!={me}^OR{caller}ISEMPTY^{affected}!={me}^OR{affected}ISEMPTY");
         assert_eq!(
             encode("attention:reply,NEW", &lookups).unwrap(),
-            "u_customer_reply_pending=true^ORstateIN1,101^ORDERBYDESCnumber"
+            format!(
+                "u_customer_reply_pending=true^ORstateIN1,101^stateNOT IN6,20^ORstateIN1,101\
+                 ^{caller}!={me}^OR{caller}ISEMPTY^ORstateIN1,101\
+                 ^{affected}!={me}^OR{affected}ISEMPTY^ORstateIN1,101^ORDERBYDESCnumber"
+            )
+        );
+        // Both reply kinds together no longer depend on the state.
+        assert_eq!(
+            encode("attention:reply,resolved-reply", &lookups).unwrap(),
+            format!("u_customer_reply_pending=true^{not_mine}^ORDERBYDESCnumber")
         );
         assert_eq!(
             encode("-attention:reply", &lookups).unwrap(),
-            "u_customer_reply_pending!=true^ORDERBYDESCnumber"
+            format!(
+                "u_customer_reply_pending!=true^ORstateIN6,20^OR{caller}={me}^OR{affected}={me}\
+                 ^ORDERBYDESCnumber"
+            )
+        );
+        assert_eq!(
+            encode("-attention:resolved-reply,new", &lookups).unwrap(),
+            format!(
+                "u_customer_reply_pending!=true^ORstateNOT IN6,20^OR{caller}={me}^OR{affected}={me}\
+                 ^stateNOT IN1,101^ORDERBYDESCnumber"
+            )
         );
         let error = parse("attention:updated").unwrap_err().to_string();
         assert!(error.contains("tracked locally"), "{error}");

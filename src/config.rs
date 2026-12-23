@@ -33,6 +33,8 @@ pub enum Transport {
 #[serde(default)]
 pub struct NotifySettings {
     pub reply: bool,
+    /// Customer comments on resolved tickets (often thanks, possibly "not fixed").
+    pub resolved_reply: bool,
     pub new_in_group: bool,
     pub assigned_to_me: bool,
     pub updated: bool,
@@ -45,6 +47,7 @@ impl Default for NotifySettings {
     fn default() -> Self {
         Self {
             reply: true,
+            resolved_reply: true,
             new_in_group: true,
             assigned_to_me: true,
             updated: true,
@@ -232,7 +235,7 @@ mod tests {
     fn reads_daemon_section() {
         let config = parse(
             "[daemon]\npoll_interval = 120\ntransport = \"poll\"\nkinds = [\"incident\", \"case\"]\n\
-             [daemon.notify]\nupdated = false\nwatched = false\n",
+             [daemon.notify]\nupdated = false\nwatched = false\nresolved_reply = false\n",
         )
         .unwrap();
         assert_eq!(config.poll_interval, 120);
@@ -241,7 +244,7 @@ mod tests {
             config.kinds,
             vec![TicketKind::Incident, TicketKind::UniBeCase]
         );
-        assert!(!config.notify.updated && !config.notify.watched);
+        assert!(!config.notify.updated && !config.notify.watched && !config.notify.resolved_reply);
         assert!(config.notify.reply && config.notify.new_in_group && config.notify.assigned_to_me);
     }
 

@@ -338,31 +338,49 @@ fn print_warning(text: String) {
     eprintln!("warning: {text}");
 }
 
-/// The current user's user name, looked up only when an [`Attention::Updated`] marker depends
-/// on it (the other markers need no request).
+/// The current user's user name and sys_id, looked up only when a marker depends on them
+/// ([`Attention::Updated`], replies on the user's own tickets); the others need no request.
+#[derive(Default)]
+struct AttentionUser {
+    name: Option<String>,
+    sys_id: Option<String>,
+}
+
+impl AttentionUser {
+    fn context<'a>(&'a self, seen: &'a Seen) -> attention::Context<'a> {
+        attention::Context {
+            seen,
+            user_name: self.name.as_deref(),
+            user_sys_id: self.sys_id.as_deref(),
+        }
+    }
+}
+
 async fn attention_user(
     client: &ServiceNowClient,
     kind: TicketKind,
     seen: &Seen,
     trackings: &[&Tracking],
-) -> Option<String> {
-    let context = attention::Context {
-        seen,
-        user_name: None,
-    };
-    let needed = trackings.iter().any(|tracking| {
-        context.attention(kind, tracking).is_none() && context.may_be_updated(tracking)
-    });
+) -> AttentionUser {
+    let unknown = AttentionUser::default();
+    let context = unknown.context(seen);
+    let needed = trackings
+        .iter()
+        .any(|tracking| context.needs_user(kind, tracking));
     if !needed {
-        return None;
+        return AttentionUser::default();
     }
     match client.current_user().await {
-        Ok(user) => user.user_name.filter(|name| !name.is_empty()),
+        Ok(user) => AttentionUser {
+            name: user.user_name.filter(|name| !name.is_empty()),
+            sys_id: user.user_sys_id.filter(|id| !id.is_empty()),
+        },
         Err(error) => {
             print_warning(format!(
-                "could not load the current user; updates are not marked: {error:#}"
+                "could not load the current user; updates and own tickets are not marked: \
+                 {error:#}"
             ));
-            None
+            AttentionUser::default()
         }
     }
 }
@@ -525,7 +543,9 @@ Filter query:
   priority:<1-5>              priority
   number:<prefix>             ticket number starts with
   short:<text>                short description contains
-  attention:reply|new         customer replied and awaits an answer / still new
+  attention:reply|resolved-reply|new
+                              customer replied and awaits an answer / commented
+                              on a resolved ticket / still new
 
 Examples:
   spc incident list -f 'assignee:me state:new,\"in progress\"'
@@ -534,8 +554,11 @@ Examples:
   spc case list -f 'group:mine attention:reply'
 
 The Attention column marks tickets that need you: reply (the customer answered
-and no agent replied since), new (still in its initial state), or updated
-(changed by someone else since you last opened it with show or the TUI).";
+and no agent replied since), new (still in its initial state), resolved reply
+(the customer commented on a resolved ticket; ServiceNow keeps this until an
+agent comments or the ticket closes), or updated (changed by someone else since
+you last opened it with show or the TUI). Comments on tickets where you are the
+customer are never treated as replies.";
 
 impl ListArgs {
     fn options(&self) -> ListOptions {
@@ -562,11 +585,8 @@ impl ListArgs {
         let tickets = client.list(kind, &query, request).await?;
         let seen = Seen::load_or_warn(&mut print_warning);
         let trackings: Vec<_> = tickets.iter().map(|ticket| &ticket.tracking).collect();
-        let user_name = attention_user(&client, kind, &seen, &trackings).await;
-        let context = attention::Context {
-            seen: &seen,
-            user_name: user_name.as_deref(),
-        };
+        let user = attention_user(&client, kind, &seen, &trackings).await;
+        let context = user.context(&seen);
         let rows: Vec<ListRow> = tickets
             .into_iter()
             .map(|summary| ListRow {
@@ -609,12 +629,10 @@ impl ShowArgs {
         let attention = if self.open {
             None
         } else {
-            let user_name = attention_user(&client, kind, &seen, &[&tracking]).await;
-            attention::Context {
-                seen: &seen,
-                user_name: user_name.as_deref(),
-            }
-            .attention(kind, &tracking)
+            attention_user(&client, kind, &seen, &[&tracking])
+                .await
+                .context(&seen)
+                .attention(kind, &tracking)
         };
         seen.mark_and_save(&tracking, &mut print_warning);
         if self.open {
@@ -1546,6 +1564,7 @@ fn attention_cell(attention: Option<Attention>) -> Cell {
     match attention {
         Attention::Reply => cell.fg(Color::Yellow).add_attribute(Attribute::Bold),
         Attention::New => cell.fg(Color::Cyan),
+        Attention::ResolvedReply => cell.fg(Color::Yellow).add_attribute(Attribute::Dim),
         Attention::Updated => cell,
     }
 }

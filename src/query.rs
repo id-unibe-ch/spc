@@ -275,7 +275,7 @@ pub struct Condition {
 }
 
 impl Condition {
-    fn encode(&self) -> anyhow::Result<String> {
+    pub fn encode(&self) -> anyhow::Result<String> {
         if self.any_of.is_empty() {
             bail!("empty filter condition");
         }
@@ -366,8 +366,12 @@ impl ListQuery {
         for condition in &self.conditions {
             terms.push(condition.encode()?);
         }
-        if let Some(atom) = self.attention.and_then(Attention::atom) {
-            terms.push(atom.encode()?);
+        for condition in self
+            .attention
+            .and_then(Attention::conditions)
+            .unwrap_or_default()
+        {
+            terms.push(condition.encode()?);
         }
         if let Some(search) = self.search.as_deref().filter(|s| !s.trim().is_empty()) {
             terms.push(format!("123TEXTQUERY321={}", query_value(search)?));

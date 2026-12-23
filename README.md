@@ -126,6 +126,7 @@ kinds = ["incident", "case", "task", "change", "change-task", "problem", "outage
 
 [daemon.notify]
 reply = true            # a customer replied
+resolved_reply = true   # a customer commented on a resolved ticket
 assigned_to_me = true   # a ticket was assigned to you
 new_in_group = true     # a new ticket arrived in one of your groups
 updated = true          # someone else changed a ticket
@@ -218,11 +219,16 @@ most important first:
 | --- | --- | --- |
 | `Reply` | `●` | The customer answered and no agent has replied since (incidents and cases) |
 | `New` | `+` | The ticket is still in its initial state (New, or Open for tasks) |
+| `Resolved reply` | `○` | The customer commented on a resolved ticket (often thanks; reopen or reply if it is not fixed) |
 | `Updated` | `•` | Someone else changed the ticket since you last opened it |
 
-`Updated` is tracked on this computer; opening a ticket with `show` or in the
-TUI marks it as seen. Use `attention:reply` or `attention:new` in a list filter
-to find those types of tickets.
+ServiceNow keeps a customer reply pending until an agent comments, also after
+resolving, so a resolved ticket shows `Resolved reply` until it closes or
+someone comments. Comments on tickets where you are the customer (caller or
+affected user) are never replies. `Updated` is tracked on this computer;
+opening a ticket with `show` or in the TUI marks it as seen. Use
+`attention:reply`, `attention:resolved-reply`, or `attention:new` in a list
+filter to find those types of tickets.
 
 ### Get desktop notifications
 
@@ -294,7 +300,7 @@ spc incident list -s "vpn timeout"
 | `priority:<1-5>` | Priority |
 | `number:<prefix>` | Ticket number starts with the value |
 | `short:<text>` | Short description contains the value |
-| `attention:reply` / `new` | Customer reply awaits an answer / ticket is still new (`updated` cannot be filtered) |
+| `attention:reply` / `resolved-reply` / `new` | Customer reply awaits an answer / customer commented on a resolved ticket / ticket is still new (`updated` cannot be filtered) |
 
 - Commas separate alternatives (OR).
 - Put `-` before a qualifier to exclude matches.
