@@ -286,6 +286,27 @@ mod tests {
     }
 
     #[test]
+    fn detects_new_change_requests_in_their_initial_state() {
+        let mut watcher = watcher(NotifySettings::default());
+        let mut existing = ticket("1", "", "2026-01-01 10:00:00", "other");
+        existing.number = "CHG001".into();
+        assert!(
+            watcher
+                .update(TicketKind::Change, std::slice::from_ref(&existing))
+                .is_empty()
+        );
+
+        let mut change = ticket("2", "", "2026-01-01 11:00:00", "other");
+        change.number = "CHG002".into();
+        change.tracking.state_value = "-5".into();
+
+        assert_eq!(
+            events(watcher.update(TicketKind::Change, &[existing, change])),
+            vec![("CHG002".into(), Event::NewInGroup)]
+        );
+    }
+
+    #[test]
     fn outage_updates_notify_as_public_record_updates() {
         let mut watcher = watcher(NotifySettings::default());
         let mut outage = ticket("OUT1", "", "2026-01-01 10:00:00", "other");

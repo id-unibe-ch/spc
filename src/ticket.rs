@@ -272,6 +272,7 @@ impl TicketKind {
     /// Raw `state` value of a new record.
     pub fn new_state(self) -> Option<&'static str> {
         match self {
+            Self::Change => Some("-5"),
             Self::Problem => Some("101"),
             Self::Outage => None,
             _ => Some("1"),
