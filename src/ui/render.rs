@@ -58,6 +58,10 @@ const KEY_HELP: &[(&str, &str)] = &[
     ("S / F", "set the actual start / end of a change"),
     ("i", "view images"),
     ("o", "open an image in the browser"),
+    ("L", "open a link of the ticket in the browser"),
+    ("] / [", "next / previous timeline entry"),
+    ("} / {", "next / previous section"),
+    ("v", "toggle conversation / full timeline"),
     ("?", "this help"),
     ("q / Ctrl-C", "quit"),
 ];
@@ -321,14 +325,20 @@ fn draw_detail(frame: &mut Frame, app: &mut App, area: Rect, theme: &Theme) {
         frame.render_widget(Paragraph::new("Loading…".dim()), inner);
         return;
     };
+    let activity_view = app.activity_view;
     if view
         .cache
         .as_ref()
-        .is_none_or(|(width, _)| *width != inner.width)
+        .is_none_or(|(width, cached, _)| *width != inner.width || *cached != activity_view)
     {
-        view.cache = Some((inner.width, detail::render(content, inner.width, graphics)));
+        view.cache = Some((
+            inner.width,
+            activity_view,
+            detail::render(content, activity_view, inner.width, graphics),
+        ));
     }
-    let (_, text) = view.cache.as_ref().expect("cache was filled");
+    let (_, _, rendered) = view.cache.as_ref().expect("cache was filled");
+    let text = &rendered.text;
     let max = text.lines.len().saturating_sub(usize::from(inner.height));
     view.scroll = view.scroll.min(max);
     let visible: Vec<Line> = text
@@ -429,7 +439,10 @@ fn draw_modal(frame: &mut Frame, app: &mut App, theme: &Theme) {
                 rect,
             );
         }
-        Modal::Sort(picker) | Modal::OpenImage(picker) | Modal::Pick { picker, .. } => {
+        Modal::Sort(picker)
+        | Modal::OpenImage(picker)
+        | Modal::OpenLink(picker, _)
+        | Modal::Pick { picker, .. } => {
             draw_picker(frame, picker, area, theme);
         }
         Modal::Filter(dialog) => draw_filter(frame, dialog, area, theme),

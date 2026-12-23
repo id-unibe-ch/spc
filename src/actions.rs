@@ -9,7 +9,7 @@ use std::path::PathBuf;
 
 use anyhow::{Context, bail};
 
-use crate::activity::{ActivityEntry, parse_journal};
+use crate::activity::{ActivityEntry, complete_truncated, merge_emails, parse_journal};
 use crate::assignment::{
     AUTOMATIC_GROUP_LABEL, AssignmentForm, AssignmentUpdate, Choice, FieldValue, Target,
     UpdatedAssignment, assignee_update, default_work_note, enforced_group_notice, find_me,
@@ -104,18 +104,31 @@ pub async fn load_images(
 }
 
 /// Loads the portal activity stream; falls back to the journal fields with a warning.
+/// Truncated journal values are completed from the journal field; with `emails` the record's
+/// emails are merged in (a failure only warns).
 pub async fn load_activity(
     client: &ServiceNowClient,
     kind: TicketKind,
     ticket: &Ticket,
+    emails: bool,
     warn: &mut impl FnMut(String),
 ) -> Vec<ActivityEntry> {
     let fallback = || parse_journal(&ticket.comments_and_work_notes);
     if ticket.sys_id.is_empty() {
         return fallback();
     }
-    match client.activity(kind, &ticket.sys_id).await {
-        Ok(Some(entries)) => entries,
+    let (stream, mail) = tokio::join!(client.activity(kind, &ticket.sys_id), async {
+        if emails {
+            Some(client.emails(kind, &ticket.sys_id).await)
+        } else {
+            None
+        }
+    });
+    let mut entries = match stream {
+        Ok(Some(mut entries)) => {
+            complete_truncated(&mut entries, &ticket.comments_and_work_notes);
+            entries
+        }
         Ok(None) => {
             warn("activity stream not found; showing notes and comments only".to_owned());
             fallback()
@@ -126,7 +139,13 @@ pub async fn load_activity(
             ));
             fallback()
         }
+    };
+    match mail {
+        Some(Ok(mail)) => merge_emails(&mut entries, mail),
+        Some(Err(error)) => warn(format!("could not load emails: {error:#}")),
+        None => {}
     }
+    entries
 }
 
 /// Loads records linked to the ticket; lookup errors only produce a warning.
@@ -2320,7 +2339,10 @@ async fn with_ticket_context(
     ui: &mut impl Interaction,
 ) -> Header {
     let mut warnings = Vec::new();
-    let entries = load_activity(client, kind, ticket, &mut |warning| warnings.push(warning)).await;
+    let entries = load_activity(client, kind, ticket, false, &mut |warning| {
+        warnings.push(warning)
+    })
+    .await;
     for warning in warnings {
         ui.warn(warning);
     }

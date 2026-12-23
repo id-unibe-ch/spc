@@ -6,13 +6,12 @@ use comfy_table::{
     Attribute, Cell, Color, ContentArrangement, Table, presets::UTF8_FULL_CONDENSED,
 };
 use serde::Serialize;
-use termimad::MadSkin;
 use url::Url;
 
 use crate::actions::{
     self, Interaction, WatchRequest, load_activity, load_images, load_related, load_watchers,
 };
-use crate::activity::{ActivityEntry, activity_markdown};
+use crate::activity::{ActivityEntry, ActivityView, activity_document};
 use crate::attention::{self, Attention};
 use crate::change::{PlanField, WorkTime};
 use crate::client::ServiceNowClient;
@@ -21,10 +20,12 @@ use crate::credentials::KeyringCredentialStore;
 use crate::description::description_markdown;
 use crate::editor;
 use crate::images::{
-    self, ImageRef, description_markers, render_in_terminal, terminal_graphics_supported,
+    self, ImageRef, description_markers, link_inline_images, render_in_terminal,
+    terminal_graphics_supported,
 };
 use crate::journal::JournalKind;
 use crate::list_filter::ListOptions;
+use crate::markdown::{self, Document, Rendered};
 use crate::query::{Column, Sort};
 use crate::seen::Seen;
 use crate::ticket::{
@@ -575,7 +576,8 @@ pub struct ShowArgs {
     /// Output format
     #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
     pub format: OutputFormat,
-    /// Show the activity timeline (work notes, comments and field changes)
+    /// Show the full timeline (field changes, attachments, and emails) instead of only the
+    /// conversation (comments, work notes, and attachments)
     #[arg(long)]
     pub timeline: bool,
 }
@@ -623,11 +625,13 @@ impl ShowArgs {
             .chain(watcher_warnings)
             .for_each(print_warning);
         ticket.watchers = watchers;
-        let activity = if self.timeline {
-            Some(load_activity(&client, kind, &ticket, &mut print_warning).await)
+        let view = if self.timeline {
+            ActivityView::Full
         } else {
-            None
+            ActivityView::Conversation
         };
+        let activity =
+            load_activity(&client, kind, &ticket, self.timeline, &mut print_warning).await;
         let next_states = if kind.supports_change_process() {
             match client.next_states(&ticket.sys_id).await {
                 Ok(states) => Some(states.lines()),
@@ -641,21 +645,28 @@ impl ShowArgs {
         };
         match self.format {
             OutputFormat::Json => {
+                let activity: Vec<ActivityEntry> = activity
+                    .into_iter()
+                    .filter(|entry| view.includes(&entry.kind))
+                    .collect();
                 let detail = TicketDetail {
                     ticket: &ticket,
                     attention,
                     related: (!related.is_empty()).then_some(&related),
-                    activity: activity.as_deref(),
+                    activity: Some(&activity),
                     next_states,
                 };
                 println!("{}", serde_json::to_string_pretty(&detail)?);
             }
             OutputFormat::Text => {
-                let images = if kind.supports_images() {
+                let mut images = if kind.supports_images() {
                     load_images(&client, kind, &ticket, &mut print_warning).await
                 } else {
                     Vec::new()
                 };
+                if kind.supports_images() {
+                    link_inline_images(&mut images, &activity, client.base_url());
+                }
                 let styled = std::io::stdout().is_terminal();
                 println!("{}", format_metadata(kind, &ticket, attention));
                 if !related.is_empty() {
@@ -664,24 +675,31 @@ impl ShowArgs {
                     println!("{}", related_table(&related, None));
                 }
                 println!();
-                print!("{}", format_description(kind, &ticket, &images, styled));
-                if kind.shows_close_sections() {
-                    print!(
-                        "{}",
-                        render_markdown(&close_sections(kind, &ticket), styled)
-                    );
-                    if let Some(states) = &next_states {
-                        print!("{}", render_markdown(&next_states_section(states), styled));
-                        println!("Move on: spc change transition {} [STATE]", ticket.number);
-                    }
-                }
-                if let Some(activity) = &activity {
-                    println!();
-                    print!("{}", format_activity(activity, styled));
+                let hint = format!(
+                    "Move on: `spc change transition {} [STATE]`\n",
+                    ticket.number
+                );
+                let document = detail_document(
+                    kind,
+                    &ticket,
+                    &images,
+                    next_states.as_deref(),
+                    &hint,
+                    &activity,
+                    view,
+                );
+                let rendered = styled.then(|| document.render(terminal_width()));
+                match &rendered {
+                    Some(rendered) => print!("{}", markdown::to_ansi(rendered, true)),
+                    None => print!("{}", document.to_markdown()),
                 }
                 if !images.is_empty() {
                     println!();
                     print_images(&client, kind, &ticket.number, &images, styled).await;
+                }
+                if let Some(rendered) = rendered.filter(|rendered| !rendered.links.is_empty()) {
+                    println!();
+                    print!("{}", format_links(&rendered));
                 }
             }
         }
@@ -1742,16 +1760,6 @@ pub fn metadata_table(
     table.to_string()
 }
 
-/// Renders the description as styled Markdown on a terminal, or as raw Markdown otherwise.
-pub fn format_description(
-    kind: TicketKind,
-    ticket: &Ticket,
-    images: &[ImageRef],
-    styled: bool,
-) -> String {
-    render_markdown(&description_section(kind, ticket, images), styled)
-}
-
 /// The description section as Markdown, with image markers numbered like the image list.
 pub fn description_section(kind: TicketKind, ticket: &Ticket, images: &[ImageRef]) -> String {
     let markdown = description_markdown(
@@ -1763,6 +1771,31 @@ pub fn description_section(kind: TicketKind, ticket: &Ticket, images: &[ImageRef
     format!("## Description\n\n{markdown}\n")
 }
 
+/// Description, close sections, next states (followed by `transition_hint`), and the timeline.
+pub fn detail_document(
+    kind: TicketKind,
+    ticket: &Ticket,
+    images: &[ImageRef],
+    next_states: Option<&[String]>,
+    transition_hint: &str,
+    activity: &[ActivityEntry],
+    view: ActivityView,
+) -> Document {
+    let mut document = Document::default();
+    document.markdown(description_section(kind, ticket, images));
+    if kind.shows_close_sections() {
+        document.markdown(close_sections(kind, ticket));
+        if let Some(states) = next_states {
+            document.markdown(format!(
+                "{}\n{transition_hint}",
+                next_states_section(states)
+            ));
+        }
+    }
+    document.append(activity_document(activity, view, images));
+    document
+}
+
 fn text_or(value: &str, missing: &str) -> String {
     if value.is_empty() {
         missing.to_owned()
@@ -1771,18 +1804,21 @@ fn text_or(value: &str, missing: &str) -> String {
     }
 }
 
-/// Renders the activity timeline as styled Markdown on a terminal, or as raw Markdown otherwise.
-pub fn format_activity(entries: &[ActivityEntry], styled: bool) -> String {
-    render_markdown(&activity_section(entries), styled)
+/// The numbered link list printed after a styled `show`.
+fn format_links(rendered: &Rendered) -> String {
+    markdown::to_ansi(&markdown::links_section(&rendered.links), true)
 }
 
-pub fn activity_section(entries: &[ActivityEntry]) -> String {
-    format!("## Activity\n\n{}", activity_markdown(entries))
+fn terminal_width() -> usize {
+    crossterm::terminal::size().map_or(100, |(width, _)| usize::from(width))
 }
 
+/// Renders Markdown with styles on a terminal, or returns it unchanged otherwise.
 fn render_markdown(markdown: &str, styled: bool) -> String {
     if styled {
-        MadSkin::default().term_text(markdown).to_string()
+        let mut document = Document::default();
+        document.markdown(markdown);
+        markdown::to_ansi(&document.render(terminal_width()), true)
     } else {
         markdown.to_owned()
     }
@@ -2051,7 +2087,10 @@ mod tests {
             crate::images::collect_images(ticket.description_html(TicketKind::Outage), &base, &[]);
 
         assert_eq!(images.len(), 1);
-        let description = format_description(TicketKind::Outage, &ticket, &images, false);
+        let description = render_markdown(
+            &description_section(TicketKind::Outage, &ticket, &images),
+            false,
+        );
         assert!(
             description.contains("Maintenance **window** [image 1: Status]"),
             "{description}"
@@ -2104,21 +2143,49 @@ mod tests {
     }
 
     #[test]
-    fn plain_activity_has_heading_and_no_ansi() {
+    fn detail_document_shows_conversation_with_links() {
+        let mut ticket = ticket();
+        ticket.u_description_html =
+            r#"<p>Texte: <a href="https://x.invalid/doc">NL.docx</a></p>"#.into();
         let activity = crate::activity::parse_journal(
-            "10.12.2026 15:57:13 - Tech (Additional comments)\nHallo\n",
+            "10.12.2026 15:57:13 - Tech (Additional comments)\nHallo *du* https://x.invalid/a\n",
         );
 
-        let output = format_activity(&activity, false);
+        let document = detail_document(
+            TicketKind::Incident,
+            &ticket,
+            &[],
+            None,
+            "",
+            &activity,
+            ActivityView::Conversation,
+        );
+        let markdown = document.to_markdown();
+        let rendered = document.render(80);
+        let text: Vec<String> = rendered.lines.iter().map(|line| line.plain()).collect();
 
-        assert!(output.starts_with("## Activity"));
-        assert!(output.contains("> Hallo"));
-        assert!(!output.contains('\u{1b}'));
+        assert!(markdown.contains("[NL.docx](https://x.invalid/doc)"));
+        assert!(markdown.contains("## Conversation"));
+        assert!(markdown.contains("> Hallo \\*du\\* https://x.invalid/a"));
+        assert!(text.contains(&"Texte: NL.docx[1]".to_owned()), "{text:?}");
+        assert!(
+            text.contains(&"│ Hallo *du* https://x.invalid/a[2]".to_owned()),
+            "{text:?}"
+        );
+        assert_eq!(rendered.sections, vec![0, 4]);
+        assert_eq!(rendered.entries, vec![6]);
+        let links = format_links(&rendered);
+        assert!(links.contains("\x1b]8;;https://x.invalid/doc\x1b\\"));
+        assert!(links.contains("[2] "));
+        assert!(links.contains("https://x.invalid/a\x1b[0m"));
     }
 
     #[test]
     fn plain_description_is_markdown_without_ansi() {
-        let output = format_description(TicketKind::Incident, &ticket(), &[], false);
+        let output = render_markdown(
+            &description_section(TicketKind::Incident, &ticket(), &[]),
+            false,
+        );
 
         assert!(output.contains("# Steps"));
         assert!(output.contains("**password**"));
@@ -2133,7 +2200,10 @@ mod tests {
         let base = reqwest::Url::parse("https://x.invalid/").unwrap();
         let images = crate::images::collect_images(&ticket.u_description_html, &base, &[]);
 
-        let description = format_description(TicketKind::Incident, &ticket, &images, false);
+        let description = render_markdown(
+            &description_section(TicketKind::Incident, &ticket, &images),
+            false,
+        );
         let list = format_image_list(&images);
 
         assert!(
@@ -2148,7 +2218,10 @@ mod tests {
 
     #[test]
     fn styled_description_renders_markdown() {
-        let output = format_description(TicketKind::Incident, &ticket(), &[], true);
+        let output = render_markdown(
+            &description_section(TicketKind::Incident, &ticket(), &[]),
+            true,
+        );
 
         assert!(output.contains("Steps"));
         assert!(output.contains("password"));

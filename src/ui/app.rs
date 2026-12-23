@@ -8,7 +8,6 @@ use std::time::Duration;
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use image::DynamicImage;
 use ratatui::layout::Rect;
-use ratatui::text::Text;
 use ratatui::widgets::TableState;
 use ratatui_image::Resize;
 use ratatui_image::picker::Picker as ImagePicker;
@@ -17,10 +16,11 @@ use tokio::sync::{mpsc::UnboundedSender, oneshot};
 
 use super::bridge::{Bridge, Note, Prompt};
 use super::create::{CreateDialog, CreateOutcome};
+use super::detail::RenderedDetail;
 use super::filter::{EMPTY_LABEL, EMPTY_VALUE, FilterDialog, FilterOutcome};
 use super::picker::{Item, Picker, PickerOutcome, TextInput};
 use crate::actions::{self, CreateInput, load_activity, load_images, load_related, load_watchers};
-use crate::activity::ActivityEntry;
+use crate::activity::{ActivityEntry, ActivityView};
 use crate::assignment::Choice;
 use crate::attention::{self, Attention};
 use crate::categorization::ServiceOffering;
@@ -28,8 +28,9 @@ use crate::change::WorkTime;
 use crate::client::{CurrentUser, ServiceNowClient};
 use crate::creation::{CreateField, CreateForm, CreatedTicket};
 use crate::editor::Header;
-use crate::images::{self, ImageRef};
+use crate::images::{self, ImageRef, link_inline_images};
 use crate::journal::JournalKind;
+use crate::markdown::Link;
 use crate::query::{Column, ListQuery, Sort};
 use crate::resolution::{FieldChoice, fallback_states};
 use crate::saved_lists::{SavedList, Source, SourceKind};
@@ -203,8 +204,8 @@ pub struct DetailView {
     pub error: Option<String>,
     pub loading: bool,
     pub scroll: usize,
-    /// Rendered text for the width it was rendered at.
-    pub cache: Option<(u16, Text<'static>)>,
+    /// Rendered pane for the width and activity view it was rendered at.
+    pub cache: Option<(u16, ActivityView, RenderedDetail)>,
 }
 
 pub struct ImageViewer {
@@ -248,6 +249,8 @@ pub enum Modal {
     },
     Images(Box<ImageViewer>),
     OpenImage(Picker),
+    /// Picker of the links in the detail pane.
+    OpenLink(Picker, Vec<Link>),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -308,6 +311,8 @@ pub struct App {
     /// Visible list rows and detail lines at the last render, for paging and scrolling.
     pub list_height: usize,
     pub detail_height: usize,
+    /// Conversation or full timeline in the detail pane, kept across tickets.
+    pub activity_view: ActivityView,
 }
 
 impl App {
@@ -356,6 +361,7 @@ impl App {
             quit: false,
             list_height: 10,
             detail_height: 10,
+            activity_view: ActivityView::default(),
         }
     }
 
@@ -719,7 +725,7 @@ impl App {
             let lines = detail
                 .cache
                 .as_ref()
-                .map_or(0, |(_, text)| text.lines.len());
+                .map_or(0, |(_, _, rendered)| rendered.text.lines.len());
             let max = lines.saturating_sub(height);
             detail.scroll = detail.scroll.saturating_add_signed(delta).min(max);
         }
@@ -866,6 +872,89 @@ impl App {
                     0,
                 )));
             }
+        }
+    }
+
+    fn toggle_activity_view(&mut self) {
+        self.activity_view = self.activity_view.toggled();
+        if let Some(detail) = &mut self.detail {
+            detail.cache = None;
+        }
+        self.info(format!(
+            "showing the {}",
+            self.activity_view.title().to_lowercase()
+        ));
+    }
+
+    /// Scrolls the detail pane so the next or previous section or timeline entry is on top.
+    fn jump_detail(&mut self, anchor: Anchor, forward: bool) {
+        let Some(detail) = &mut self.detail else {
+            return;
+        };
+        let Some((_, _, rendered)) = &detail.cache else {
+            return;
+        };
+        let lines = match anchor {
+            Anchor::Section => &rendered.sections,
+            Anchor::Entry => &rendered.entries,
+        };
+        let max = rendered.text.lines.len().saturating_sub(self.detail_height);
+        let current = detail.scroll;
+        let target = if forward {
+            lines
+                .iter()
+                .copied()
+                .find(|&line| line > current && current < max)
+        } else {
+            lines.iter().rev().copied().find(|&line| line < current)
+        };
+        match target {
+            Some(line) => {
+                detail.scroll = line.min(max);
+                self.focus = Focus::Detail;
+            }
+            None => {
+                let what = match anchor {
+                    Anchor::Section => "section",
+                    Anchor::Entry => "timeline entry",
+                };
+                let direction = if forward { "next" } else { "previous" };
+                self.info(format!("no {direction} {what}"));
+            }
+        }
+    }
+
+    fn choose_link_to_open(&mut self) {
+        let Some((_, _, rendered)) = self
+            .detail
+            .as_ref()
+            .and_then(|detail| detail.cache.as_ref())
+        else {
+            self.warn("the ticket is still loading");
+            return;
+        };
+        let links = rendered.links.clone();
+        match links.len() {
+            0 => self.info("this ticket has no links"),
+            1 => self.open_link(&links[0]),
+            _ => {
+                let labels = links
+                    .iter()
+                    .enumerate()
+                    .map(|(index, link)| link_label(index, link))
+                    .collect();
+                self.modal = Some(Modal::OpenLink(
+                    Picker::single("Open link in browser", labels, 0),
+                    links,
+                ));
+            }
+        }
+    }
+
+    fn open_link(&mut self, link: &Link) {
+        match open::that_detached(&link.url) {
+            Ok(()) => self.info(format!("opened {}", link.url)),
+            Err(error) => self.warn(format!("could not open {}: {error}", link.url)),
         }
     }
 
@@ -1722,6 +1811,12 @@ impl App {
             KeyCode::Char('u') => self.next_attention(),
             KeyCode::Char('i') => self.open_viewer(),
             KeyCode::Char('o') => self.choose_image_to_open(),
+            KeyCode::Char('L') => self.choose_link_to_open(),
+            KeyCode::Char('v') => self.toggle_activity_view(),
+            KeyCode::Char(']') => self.jump_detail(Anchor::Entry, true),
+            KeyCode::Char('[') => self.jump_detail(Anchor::Entry, false),
+            KeyCode::Char('}') => self.jump_detail(Anchor::Section, true),
+            KeyCode::Char('{') => self.jump_detail(Anchor::Section, false),
             KeyCode::Char('w') => self.start_action(Action::WorkNote),
             KeyCode::Char('M') => self.start_action(Action::RemindMe),
             KeyCode::Char('R') => self.start_action(Action::Reply),
@@ -2016,6 +2111,14 @@ impl App {
                 }
                 _ => Some(Modal::Images(viewer)),
             },
+            Modal::OpenLink(mut picker, links) => match picker.handle(key) {
+                PickerOutcome::Accept(Some(index)) => {
+                    self.open_link(&links[index]);
+                    None
+                }
+                PickerOutcome::Accept(None) | PickerOutcome::Cancel => None,
+                _ => Some(Modal::OpenLink(picker, links)),
+            },
             Modal::OpenImage(mut picker) => match picker.handle(key) {
                 PickerOutcome::Accept(Some(index)) => {
                     self.open_image(index);
@@ -2058,7 +2161,7 @@ async fn fetch_detail(
     let mut watcher_warnings = Vec::new();
     let mut warn_watchers = |text| watcher_warnings.push(text);
     let (activity, images, related, watchers, next_states) = tokio::join!(
-        load_activity(client, kind, &ticket, &mut warn_activity),
+        load_activity(client, kind, &ticket, true, &mut warn_activity),
         async {
             if kind.supports_images() {
                 load_images(client, kind, &ticket, &mut warn_images).await
@@ -2081,6 +2184,10 @@ async fn fetch_detail(
             }
         },
     );
+    let mut images = images;
+    if kind.supports_images() {
+        link_inline_images(&mut images, &activity, client.base_url());
+    }
     activity_warnings.extend(image_warnings);
     activity_warnings.extend(related_warnings);
     activity_warnings.extend(watcher_warnings);
@@ -2096,6 +2203,20 @@ async fn fetch_detail(
         warnings: activity_warnings,
         attention: None,
     })
+}
+
+#[derive(Clone, Copy)]
+enum Anchor {
+    Section,
+    Entry,
+}
+
+fn link_label(index: usize, link: &Link) -> String {
+    if link.text.is_empty() || link.text == link.url {
+        format!("[{}] {}", index + 1, link.url)
+    } else {
+        format!("[{}] {} — {}", index + 1, link.text, link.url)
+    }
 }
 
 #[cfg(test)]
@@ -2147,6 +2268,73 @@ mod tests {
                 Matcher::UrlEncoded("sysparm_limit".into(), "50".into()),
             ]))
             .with_body(body)
+    }
+
+    #[tokio::test]
+    async fn detail_keys_jump_between_entries_and_sections_toggle_view_and_pick_links() {
+        let server = Server::new_async().await;
+        let (mut app, _rx) = app(&server);
+        let ticket: Ticket = serde_json::from_str(
+            r#"{"number":"INC0000001","short_description":"Mail",
+                "description":"See https://x.invalid/a and https://x.invalid/b"}"#,
+        )
+        .unwrap();
+        let activity = crate::activity::parse_journal(
+            "10.12.2026 15:57:13 - Tech (Additional comments)\nOne\n\n\
+             10.12.2026 15:58:13 - Tech (Work notes)\nTwo\n",
+        );
+        let content = Detail {
+            kind: TicketKind::Incident,
+            ticket,
+            activity,
+            images: Vec::new(),
+            related: Related::default(),
+            next_states: None,
+            warnings: Vec::new(),
+            attention: None,
+        };
+        let rendered = super::super::detail::render(&content, app.activity_view, 60, false);
+        let entries = rendered.entries.clone();
+        let sections = rendered.sections.clone();
+        assert_eq!(entries.len(), 2);
+        app.detail_height = 1;
+        app.detail = Some(DetailView {
+            kind: TicketKind::Incident,
+            number: "INC0000001".into(),
+            content: Some(Box::new(content)),
+            error: None,
+            loading: false,
+            scroll: 0,
+            cache: Some((60, app.activity_view, rendered)),
+        });
+
+        app.handle(key(KeyCode::Char(']')));
+        assert_eq!(app.detail.as_ref().unwrap().scroll, entries[0]);
+        assert_eq!(app.focus, Focus::Detail);
+        app.handle(key(KeyCode::Char(']')));
+        assert_eq!(app.detail.as_ref().unwrap().scroll, entries[1]);
+        app.handle(key(KeyCode::Char('[')));
+        assert_eq!(app.detail.as_ref().unwrap().scroll, entries[0]);
+        app.handle(key(KeyCode::Char('{')));
+        let previous = *sections
+            .iter()
+            .rev()
+            .find(|&&line| line < entries[0])
+            .unwrap();
+        assert_eq!(app.detail.as_ref().unwrap().scroll, previous);
+
+        app.handle(key(KeyCode::Char('L')));
+        let Some(Modal::OpenLink(_, links)) = &app.modal else {
+            panic!("link picker expected");
+        };
+        assert_eq!(links.len(), 2);
+        assert_eq!(links[1].url, "https://x.invalid/b");
+        app.handle(key(KeyCode::Esc));
+        assert!(app.modal.is_none());
+
+        app.handle(key(KeyCode::Char('v')));
+        assert_eq!(app.activity_view, ActivityView::Full);
+        assert!(app.detail.as_ref().unwrap().cache.is_none());
     }
 
     #[tokio::test]
