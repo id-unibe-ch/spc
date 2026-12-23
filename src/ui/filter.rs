@@ -390,7 +390,7 @@ mod tests {
         dialog.handle(key(KeyCode::Enter));
         assert_eq!(
             dialog.query().encode().unwrap(),
-            "active=true^stateIN1,101^ORDERBYDESCnumber"
+            "active=true^stateIN1,-5,101^ORDERBYDESCnumber"
         );
         dialog.handle(key(KeyCode::Enter));
         assert_eq!(dialog.attention(), None);

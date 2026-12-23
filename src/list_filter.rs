@@ -650,9 +650,10 @@ mod tests {
         assert_eq!(
             encode("attention:reply,NEW", &lookups).unwrap(),
             format!(
-                "u_customer_reply_pending=true^ORstateIN1,101^stateNOT IN6,20^ORstateIN1,101\
-                 ^{caller}!={me}^OR{caller}ISEMPTY^ORstateIN1,101\
-                 ^{affected}!={me}^OR{affected}ISEMPTY^ORstateIN1,101^ORDERBYDESCnumber"
+                "u_customer_reply_pending=true^ORstateIN1,-5,101^stateNOT IN6,20\
+                 ^ORstateIN1,-5,101^{caller}!={me}^OR{caller}ISEMPTY\
+                 ^ORstateIN1,-5,101^{affected}!={me}^OR{affected}ISEMPTY\
+                 ^ORstateIN1,-5,101^ORDERBYDESCnumber"
             )
         );
         // Both reply kinds together no longer depend on the state.
@@ -671,7 +672,7 @@ mod tests {
             encode("-attention:resolved-reply,new", &lookups).unwrap(),
             format!(
                 "u_customer_reply_pending!=true^ORstateNOT IN6,20^OR{caller}={me}^OR{affected}={me}\
-                 ^stateNOT IN1,101^ORDERBYDESCnumber"
+                 ^stateNOT IN1,-5,101^ORDERBYDESCnumber"
             )
         );
         let error = parse("attention:updated").unwrap_err().to_string();

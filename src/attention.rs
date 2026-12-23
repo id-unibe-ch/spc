@@ -267,6 +267,14 @@ mod tests {
             context.attention(incident, &tracking("2", false, "bob")),
             Some(Attention::Updated)
         );
+        assert_eq!(
+            context.attention(TicketKind::Change, &tracking("-5", false, "bob")),
+            Some(Attention::New)
+        );
+        assert_eq!(
+            context.attention(TicketKind::Change, &tracking("1", false, "bob")),
+            Some(Attention::Updated)
+        );
         // Problems start in state 101; their state 1 does not exist and is not new.
         assert_eq!(
             context.attention(TicketKind::Problem, &tracking("101", false, "me")),
@@ -387,7 +395,11 @@ mod tests {
         );
         assert_eq!(
             encode(Attention::New.negated_conditions().unwrap()),
-            "stateNOT IN1,101^ORDERBYDESCnumber"
+            "stateNOT IN1,-5,101^ORDERBYDESCnumber"
+        );
+        assert_eq!(
+            encode(Attention::New.conditions().unwrap()),
+            "stateIN1,-5,101^ORDERBYDESCnumber"
         );
         assert!(Attention::Updated.conditions().is_none());
         for kind in TicketKind::TASK_KINDS {

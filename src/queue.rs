@@ -185,7 +185,7 @@ mod tests {
                 "result": [{
                     "sys_id": format!("{:0<32}", number),
                     "number": number,
-                    "state": {"value":"1","display_value":"New"},
+                    "state": {"value":kind.new_state().unwrap(),"display_value":"New"},
                     "sys_updated_on": updated
                 }]
             });
