@@ -19,6 +19,7 @@ mod images;
 mod instance;
 mod journal;
 mod list_filter;
+mod markdown;
 mod notifier;
 mod query;
 mod reminder;

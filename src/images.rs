@@ -9,6 +9,7 @@ use reqwest::Url;
 use scraper::{Html, Selector};
 use serde::Deserialize;
 
+use crate::activity::ActivityEntry;
 use crate::client::{Download, ServiceNowClient};
 
 const INLINE_NAME: &str = "Inline image";
@@ -19,6 +20,8 @@ const MAX_RENDER_WIDTH: u32 = 100;
 pub enum ImageSource {
     Description,
     Attachment,
+    /// Inline in a comment or work note and not otherwise listed.
+    Journal,
 }
 
 impl ImageSource {
@@ -26,6 +29,7 @@ impl ImageSource {
         match self {
             ImageSource::Description => "description",
             ImageSource::Attachment => "attachment",
+            ImageSource::Journal => "comment",
         }
     }
 }
@@ -148,6 +152,49 @@ pub fn collect_images(html: &str, base: &Url, attachments: &[Attachment]) -> Vec
     }
 
     images
+}
+
+/// Registers `<img>` sources of journal HTML so their markers match the image list: sources of
+/// listed images are added to them, other images are appended (source [`ImageSource::Journal`]).
+pub fn link_inline_images(images: &mut Vec<ImageRef>, entries: &[ActivityEntry], base: &Url) {
+    let selector = Selector::parse("img[src]").expect("valid selector");
+    for html in entries.iter().filter_map(|entry| entry.html.as_deref()) {
+        let document = Html::parse_fragment(html);
+        for element in document.select(&selector) {
+            let src = element.value().attr("src").unwrap_or_default().trim();
+            if src.is_empty()
+                || images
+                    .iter()
+                    .any(|image| image.srcs.iter().any(|s| s == src))
+            {
+                continue;
+            }
+            let Some(location) = image_location(src, base) else {
+                continue;
+            };
+            if let Some(existing) = images.iter_mut().find(|image| image.location == location) {
+                existing.srcs.push(src.to_owned());
+                continue;
+            }
+            let name = element
+                .value()
+                .attr("alt")
+                .map(str::trim)
+                .filter(|alt| !alt.is_empty())
+                .map_or_else(|| default_name(&location), str::to_owned);
+            let content_type = match &location {
+                ImageLocation::Data { content_type, .. } => Some(content_type.clone()),
+                _ => None,
+            };
+            images.push(ImageRef {
+                name,
+                source: ImageSource::Journal,
+                content_type,
+                location,
+                srcs: vec![src.to_owned()],
+            });
+        }
+    }
 }
 
 /// Maps raw description `src` attributes to text markers such as `[image 1: screenshot]`.

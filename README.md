@@ -152,6 +152,10 @@ sort refine the view without changing the saved list in ServiceNow.
 Press `u` to jump to the next ticket needing attention. Opening a ticket marks
 it as seen; press `W` in its details to manage its watch lists.
 
+In the details, `]`/`[` jump to the next/previous comment or work note,
+`}`/`{` to the next/previous section, `v` switches between the conversation and
+the full timeline, and `L` opens one of the ticket's links in the browser.
+
 
 ### Use quick commands
 
@@ -174,6 +178,11 @@ spc outage show OUT0001072
 
 Add `--open` to `show` to open the ticket in your system browser without
 printing its details.
+
+`show` includes the conversation (comments, work notes, and attachments, oldest
+first). Add `--timeline` for the full history with field changes and the emails
+ServiceNow sent. Links are clickable in terminals that support it and are also
+listed numbered after the details.
 
 `show` also displays linked records when available: for example, an incident's
 tasks, case, and changes, or a change's related incident and tasks.

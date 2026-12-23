@@ -13,7 +13,7 @@ use reqwest::{
 };
 use serde::Deserialize;
 
-use crate::activity::{ActivityEntry, parse_portal_stream};
+use crate::activity::{ActivityEntry, parse_emails, parse_portal_stream};
 use crate::assignment::{
     AssignmentForm, AssignmentUpdate, Choice, FieldValue, UpdatedAssignment, encoded_query,
     field_value, parse_assignment_form, parse_choices, parse_member_ids, parse_reference_ids,
@@ -88,6 +88,9 @@ const OUTAGE_FIELDS: &str = "sys_id,number,short_description,cmdb_ci,begin,end,d
 /// The Change Management API (`sn_chg_rest`): process states, transitions, and creation.
 const CHANGE_API_PATH: &str = "/api/sn_chg_rest/v1/change";
 const CI_PATH: &str = "/api/now/v2/table/cmdb_ci";
+const EMAIL_PATH: &str = "/api/now/v2/table/sys_email";
+/// Upper bound of emails shown in a timeline.
+const EMAIL_LIMIT: &str = "200";
 /// Upper bound of configuration items returned by the search.
 const CI_SEARCH_LIMIT: &str = "50";
 const PORTAL_PAGE_PATH: &str = "/api/now/sp/page";
@@ -721,6 +724,33 @@ impl ServiceNowClient {
     ) -> anyhow::Result<Option<Vec<ActivityEntry>>> {
         let body = self.portal_page(TICKET_PAGE_ID, kind, sys_id).await?;
         parse_portal_stream(&body, sys_id)
+    }
+
+    /// Loads the emails sent or received for a record (`sys_email`, rows filtered by ACLs).
+    pub async fn emails(
+        &self,
+        kind: TicketKind,
+        sys_id: &str,
+    ) -> anyhow::Result<Vec<ActivityEntry>> {
+        ensure_sys_id(kind, sys_id)?;
+        let body = self
+            .get(
+                EMAIL_PATH,
+                &[
+                    (
+                        "sysparm_query",
+                        format!("instance={sys_id}^ORDERBYsys_created_on"),
+                    ),
+                    (
+                        "sysparm_fields",
+                        "type,subject,recipients,copied,sys_created_on".to_owned(),
+                    ),
+                    ("sysparm_display_value", "all".to_owned()),
+                    ("sysparm_limit", EMAIL_LIMIT.to_owned()),
+                ],
+            )
+            .await?;
+        parse_emails(&body)
     }
 
     /// Loads current assignment values and evaluated reference qualifiers from the portal form.
