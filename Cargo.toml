@@ -2,6 +2,10 @@
 name = "spc"
 version = "0.5.0-dev"
 edition = "2024"
+description = "CLI and TUI for the University of Bern ServiceNow portal"
+authors = ["University of Bern, IT-Services"]
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/id-unibe-ch/spc"
 
 [dependencies]
 ansi-to-tui = "9"
@@ -40,6 +44,9 @@ semver = "1"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 webkit2gtk = { version = "3.1.0", features = ["v2_38"] }
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1.34"
 
 [dev-dependencies]
 mockito = "1.7.2"
