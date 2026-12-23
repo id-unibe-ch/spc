@@ -302,6 +302,8 @@ pub struct App {
     pub sources: Vec<Source>,
     pub lists: Vec<TicketList>,
     user_name: Option<String>,
+    /// The current user's sys_id, so replies on their own tickets are not marked.
+    user_sys_id: Option<String>,
     /// Which ticket versions the user has opened, for the "updated" marker.
     seen: Seen,
     pub detail: Option<DetailView>,
@@ -356,6 +358,7 @@ impl App {
             sources: KINDS.into_iter().map(Source::default).collect(),
             lists: KINDS.iter().map(|_| TicketList::new(None)).collect(),
             user_name: user.user_name.clone(),
+            user_sys_id: user.user_sys_id.clone(),
             seen,
             detail: None,
             detail_generation: 0,
@@ -574,6 +577,7 @@ impl App {
         attention::Context {
             seen: &self.seen,
             user_name: self.user_name.as_deref(),
+            user_sys_id: self.user_sys_id.as_deref(),
         }
         .attention(kind, &summary.tracking)
     }
@@ -704,6 +708,7 @@ impl App {
                 content.attention = attention::Context {
                     seen: &self.seen,
                     user_name: self.user_name.as_deref(),
+                    user_sys_id: self.user_sys_id.as_deref(),
                 }
                 .attention(content.kind, &tracking);
                 view.error = None;

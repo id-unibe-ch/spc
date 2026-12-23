@@ -232,7 +232,8 @@ impl FilterDialog {
                     // Only one value: saved lists cannot combine local alternatives with OR.
                     self.query.attention = match self.query.attention {
                         None => Some(Attention::Reply),
-                        Some(Attention::Reply) => Some(Attention::New),
+                        Some(Attention::Reply) => Some(Attention::ResolvedReply),
+                        Some(Attention::ResolvedReply) => Some(Attention::New),
                         Some(_) => None,
                     };
                     FilterOutcome::None
@@ -372,11 +373,20 @@ mod tests {
         dialog.cursor = row_index(Row::Attention);
         dialog.handle(key(KeyCode::Enter));
         assert_eq!(dialog.attention(), Some(Attention::Reply));
-        assert_eq!(
-            dialog.query().encode().unwrap(),
-            "active=true^u_customer_reply_pending=true^ORDERBYDESCnumber"
+        assert!(
+            dialog
+                .query()
+                .encode()
+                .unwrap()
+                .starts_with("active=true^u_customer_reply_pending=true^stateNOT IN6,20^")
         );
         assert_eq!(summary(&dialog.query()), "active · attention: reply");
+        dialog.handle(key(KeyCode::Enter));
+        assert_eq!(dialog.attention(), Some(Attention::ResolvedReply));
+        assert_eq!(
+            summary(&dialog.query()),
+            "active · attention: resolved-reply"
+        );
         dialog.handle(key(KeyCode::Enter));
         assert_eq!(
             dialog.query().encode().unwrap(),

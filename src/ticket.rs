@@ -24,7 +24,27 @@ pub enum TicketKind {
     Outage,
 }
 
-fn normalize_record_for_kind(record: &mut Value, kind: TicketKind) {
+/// [`normalize_record`] plus the kind's raw customer sys_id as `customer_sys_id`, read from the
+/// customer field or, in mixed `task` lists, its dot-walked form.
+pub(crate) fn normalize_record_for_kind(record: &mut Value, kind: TicketKind) {
+    if let Some(fields) = record.as_object_mut()
+        && let Some((field, walked)) = kind.customer_field().zip(kind.customer_query_field())
+    {
+        let customer = [field, walked]
+            .into_iter()
+            .filter_map(|name| fields.get(name))
+            .find_map(|value| match value {
+                Value::Object(object) => object
+                    .get("value")
+                    .and_then(Value::as_str)
+                    .filter(|id| is_valid_sys_id(id)),
+                _ => None,
+            })
+            .map(str::to_owned);
+        if let Some(customer) = customer {
+            fields.insert("customer_sys_id".to_owned(), Value::String(customer));
+        }
+    }
     normalize_record(record);
     if kind == TicketKind::Outage
         && let Some(fields) = record.as_object_mut()
@@ -216,6 +236,37 @@ impl TicketKind {
             bail!("{} are read-only in spc", self.plural());
         }
         Ok(())
+    }
+
+    /// Raw `state` values of a resolved record that may still be reopened (closed records are
+    /// inactive).
+    pub fn resolved_states(self) -> &'static [&'static str] {
+        match self {
+            Self::Incident => &["6"],
+            // 6 Resolved, 20 Resolved without Response.
+            Self::UniBeCase => &["6", "20"],
+            _ => &[],
+        }
+    }
+
+    /// Reference to the customer the ticket is for (`incident.caller_id`, the case's affected
+    /// user); kinds without customer replies have none.
+    pub fn customer_field(self) -> Option<&'static str> {
+        match self {
+            Self::Incident => Some("caller_id"),
+            Self::UniBeCase => Some("u_affected_user"),
+            _ => None,
+        }
+    }
+
+    /// [`TicketKind::customer_field`] dot-walked from the shared `task` table, so the same
+    /// condition or list field works on every task table (empty for other kinds).
+    pub fn customer_query_field(self) -> Option<&'static str> {
+        match self {
+            Self::Incident => Some("ref_incident.caller_id"),
+            Self::UniBeCase => Some("ref_sn_customerservice_unibe_case.u_affected_user"),
+            _ => None,
+        }
     }
 
     /// Raw `state` value of a new record.
@@ -469,6 +520,9 @@ pub struct Tracking {
         deserialize_with = "flag"
     )]
     pub reply_pending: bool,
+    /// Raw sys_id of the customer ([`TicketKind::customer_field`]); empty if unknown or none.
+    #[serde(default, deserialize_with = "nullable_string")]
+    pub customer_sys_id: String,
     /// Last update in UTC (`YYYY-MM-DD HH:MM:SS`, sortable as text).
     #[serde(
         default,
@@ -627,6 +681,8 @@ pub struct Ticket {
         skip_serializing
     )]
     pub reply_pending: bool,
+    #[serde(default, deserialize_with = "nullable_string", skip_serializing)]
+    pub customer_sys_id: String,
     #[serde(
         default,
         rename = "sys_updated_on",
@@ -663,6 +719,7 @@ impl Ticket {
             sys_id: self.sys_id.clone(),
             state_value: self.state_value.clone(),
             reply_pending: self.reply_pending,
+            customer_sys_id: self.customer_sys_id.clone(),
             updated_on: self.updated_on.clone(),
             updated_by: self.updated_by.clone(),
         }
@@ -1192,6 +1249,17 @@ mod tests {
         assert!(!tracking.reply_pending);
         assert_eq!(tracking.updated_on, "2026-02-01 08:00:00");
         assert_eq!(tracking.updated_by, "ann");
+        assert_eq!(tracking.customer_sys_id, "0123456789abcdef0123456789abcdef");
+        // Other kinds take their own customer field only.
+        let case = parse_lookup_response(
+            &String::from_utf8_lossy(body)
+                .replace("INC1", "CS1")
+                .into_bytes(),
+            TicketKind::UniBeCase,
+            "CS1",
+        )
+        .unwrap();
+        assert!(case.tracking().customer_sys_id.is_empty());
     }
 
     #[test]

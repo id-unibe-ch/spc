@@ -2,7 +2,7 @@ use anyhow::{Context, bail};
 use serde_json::Value;
 
 use crate::query::{Column, ListQuery, Sort};
-use crate::ticket::{ListedTicket, TicketKind, TicketSummary, normalize_record};
+use crate::ticket::{ListedTicket, TicketKind, TicketSummary, normalize_record_for_kind};
 
 #[derive(Clone, Debug)]
 pub struct SavedList {
@@ -182,11 +182,9 @@ impl SavedList {
             |(terms, sort)| (terms, sort),
         );
         if !local_terms.is_empty() {
-            if local_terms.split('^').any(|term| {
-                term.starts_with("NQ")
-                    || (term.starts_with("OR")
-                        && !(kind == Some(TicketKind::Outage) && term == "ORendISEMPTY"))
-            }) {
+            // `^OR` binds only to the term before it and local terms never start with one, so
+            // `saved^a^ORb` is `saved AND (a OR b)`; new queries (`NQ`) would escape the list.
+            if local_terms.split('^').any(|term| term.starts_with("NQ")) {
                 bail!("this filter cannot safely refine the saved list");
             }
             terms.push(local_terms.to_owned());
@@ -213,7 +211,7 @@ pub fn parse_task_rows(body: &[u8]) -> anyhow::Result<Vec<ListedTicket>> {
                 bail!("task list contains an unsupported ticket class");
             };
             let mut record = row.clone();
-            normalize_record(&mut record);
+            normalize_record_for_kind(&mut record, kind);
             let summary: TicketSummary =
                 serde_json::from_value(record).context("invalid task list row")?;
             Ok(ListedTicket::from_summary(kind, summary))
@@ -224,6 +222,7 @@ pub fn parse_task_rows(body: &[u8]) -> anyhow::Result<Vec<ListedTicket>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::attention::Attention;
     use crate::query::{Filter, TextFilter};
 
     #[test]
@@ -343,11 +342,25 @@ mod tests {
         );
         query.ticket_type = None;
         assert!(saved.encode(None, &query, false).is_err());
+
+        // Attention clauses contain `^OR` alternatives, which bind to their own condition.
+        let replies = ListQuery {
+            attention: Some(Attention::Reply),
+            ..ListQuery::default()
+        };
+        let encoded = saved.encode(None, &replies, false).unwrap();
+        assert!(
+            encoded.contains(
+                ",problem^u_customer_reply_pending=true^stateNOT IN6,20\
+                 ^ref_incident.caller_id!=javascript:gs.getUserID()^ORref_incident.caller_idISEMPTY^"
+            ),
+            "{encoded}"
+        );
     }
 
     #[test]
     fn task_rows_keep_raw_class_and_displayed_fields() {
-        let body = br#"{"result":[{"sys_class_name":{"value":"incident","display_value":"Vorfall"},"number":{"value":"INC0001","display_value":"INC0001"},"short_description":{"value":"Printer","display_value":"Printer"},"state":{"value":"1","display_value":"New"},"assignment_group":{"value":"group-id","display_value":"Desk"}},{"sys_class_name":{"value":"sn_customerservice_unibe_case","display_value":"UniBe Case"},"number":{"value":"UniBe0001","display_value":"UniBe0001"},"short_description":{"value":"Case","display_value":"Case"},"priority":{"value":"2","display_value":"2 - High"}}]}"#;
+        let body = br#"{"result":[{"sys_class_name":{"value":"incident","display_value":"Vorfall"},"ref_incident.caller_id":{"value":"0123456789abcdef0123456789abcdef","display_value":"Ann","link":"https://x.invalid/u"},"number":{"value":"INC0001","display_value":"INC0001"},"short_description":{"value":"Printer","display_value":"Printer"},"state":{"value":"1","display_value":"New"},"assignment_group":{"value":"group-id","display_value":"Desk"}},{"sys_class_name":{"value":"sn_customerservice_unibe_case","display_value":"UniBe Case"},"number":{"value":"UniBe0001","display_value":"UniBe0001"},"short_description":{"value":"Case","display_value":"Case"},"priority":{"value":"2","display_value":"2 - High"}}]}"#;
         let rows = parse_task_rows(body).unwrap();
         assert_eq!(rows[0].kind, TicketKind::Incident);
         assert_eq!(rows[0].summary.state, "New");
@@ -360,8 +373,13 @@ mod tests {
                 .display_value,
             "Desk"
         );
+        assert_eq!(
+            rows[0].summary.tracking.customer_sys_id,
+            "0123456789abcdef0123456789abcdef"
+        );
         assert_eq!(rows[1].kind, TicketKind::UniBeCase);
         assert_eq!(rows[1].summary.priority, "2 - High");
+        assert!(rows[1].summary.tracking.customer_sys_id.is_empty());
         let bad = br#"{"result":[{"sys_class_name":{"value":"u_id_task"},"number":{"value":"OTHER1","display_value":"OTHER1"}}]}"#;
         assert!(parse_task_rows(bad).is_err());
         assert!(parse_task_rows(br#"{"result":[{"number":"INC1"}]}"#).is_err());
