@@ -837,7 +837,8 @@ mod tests {
 
     #[test]
     fn image_attachments_and_inline_journal_images_get_markers() {
-        use crate::images::{Attachment, collect_images, link_inline_images};
+        use crate::attachments::Attachment;
+        use crate::images::{collect_images, link_inline_images};
         let base = url::Url::parse("https://portal.invalid").unwrap();
         let attachment = Attachment {
             sys_id: "0123456789abcdef0123456789abcdef".into(),

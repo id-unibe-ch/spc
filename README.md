@@ -158,6 +158,8 @@ sort refine the view without changing the saved list in ServiceNow.
 
 Press `u` to jump to the next ticket needing attention. Opening a ticket marks
 it as seen; press `W` in its details to manage its watch lists.
+Attachments are listed in the detail pane; press `D` to choose one and either
+open it with the default application or download it.
 
 In the details, `]`/`[` jump to the next/previous comment or work note,
 `}`/`{` to the next/previous section, `v` switches between the conversation and
@@ -193,6 +195,19 @@ listed numbered after the details.
 
 `show` also displays linked records when available: for example, an incident's
 tasks, case, and changes, or a change's related incident and tasks.
+
+Every record type supports listing, opening, and downloading ServiceNow
+attachments:
+
+```sh
+spc incident attachments INC0012345
+spc incident attachments INC0012345 --open 1
+spc incident attachments INC0012345 --download 2
+spc incident attachments INC0012345 --download 2 --output ./report.pdf
+```
+
+Downloads go to the system Downloads directory unless `--output` is given.
+Existing files are never overwritten.
 
 ### See what needs you
 

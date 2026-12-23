@@ -19,6 +19,7 @@ use crate::assignment::{
     field_value, parse_assignment_form, parse_choices, parse_member_ids, parse_reference_ids,
     parse_update_response, split_user_qualifier,
 };
+use crate::attachments::Attachment;
 use crate::categorization::{
     CategorizationForm, CategorizationUpdate, OfferingRow, UpdatedCategorization,
     parse_categorization_form, parse_categorization_response, parse_offering_rows,
@@ -29,7 +30,7 @@ use crate::creation::{
 };
 use crate::credentials::LoginProfile;
 use crate::http_debug::{self, Channel, HttpDebug};
-use crate::images::{Attachment, is_valid_sys_id};
+use crate::images::is_valid_sys_id;
 use crate::instance::{self, Compatibility, parse_build_date};
 use crate::journal::JournalEntry;
 use crate::query::ListQuery;
@@ -1580,8 +1581,8 @@ impl ServiceNowClient {
         Ok(body.to_vec())
     }
 
-    /// Lists image attachments of a record.
-    pub async fn image_attachments(
+    /// Lists attachments of a record.
+    pub async fn attachments(
         &self,
         kind: TicketKind,
         sys_id: &str,
@@ -1593,10 +1594,7 @@ impl ServiceNowClient {
                 &[
                     (
                         "sysparm_query",
-                        format!(
-                            "table_name={}^table_sys_id={sys_id}^content_typeSTARTSWITHimage/",
-                            kind.table()
-                        ),
+                        format!("table_name={}^table_sys_id={sys_id}", kind.table()),
                     ),
                     ("sysparm_fields", "sys_id,file_name,content_type".to_owned()),
                 ],
@@ -1925,7 +1923,7 @@ async fn read_download(mut response: Response) -> anyhow::Result<Download> {
         .is_some_and(|length| length > MAX_DOWNLOAD_BYTES as u64)
     {
         bail!(
-            "image is larger than {} MB",
+            "file is larger than {} MB",
             MAX_DOWNLOAD_BYTES / 1024 / 1024
         );
     }
@@ -1935,10 +1933,10 @@ async fn read_download(mut response: Response) -> anyhow::Result<Download> {
         .and_then(|value| value.to_str().ok())
         .map(str::to_owned);
     let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await.context("failed to download image")? {
+    while let Some(chunk) = response.chunk().await.context("failed to download file")? {
         if bytes.len() + chunk.len() > MAX_DOWNLOAD_BYTES {
             bail!(
-                "image is larger than {} MB",
+                "file is larger than {} MB",
                 MAX_DOWNLOAD_BYTES / 1024 / 1024
             );
         }
@@ -2571,15 +2569,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn lists_image_attachments_and_downloads_files() {
+    async fn lists_attachments_and_downloads_files() {
         let mut server = Server::new_async().await;
         let list = server
             .mock("GET", "/api/now/v1/attachment")
             .match_query(Matcher::UrlEncoded(
                 "sysparm_query".into(),
-                "table_name=incident^table_sys_id=abc123^content_typeSTARTSWITHimage/".into(),
+                "table_name=incident^table_sys_id=abc123".into(),
             ))
-            .with_body(r#"{"result":[{"sys_id":"def456","file_name":"shot.png","content_type":"image/png"}]}"#)
+            .with_body(
+                r#"{"result":[
+                    {"sys_id":"def456","file_name":"shot.png","content_type":"image/png"},
+                    {"sys_id":"ghi789","file_name":"report.pdf","content_type":"application/pdf"}
+                ]}"#,
+            )
             .create_async()
             .await;
         let file = server
@@ -2592,7 +2595,7 @@ mod tests {
         let client = client(&server);
 
         let attachments = client
-            .image_attachments(TicketKind::Incident, "abc123")
+            .attachments(TicketKind::Incident, "abc123")
             .await
             .unwrap();
         let download = client
@@ -2601,11 +2604,12 @@ mod tests {
             .unwrap();
 
         assert_eq!(attachments[0].file_name, "shot.png");
+        assert_eq!(attachments[1].file_name, "report.pdf");
         assert_eq!(download.bytes, b"png-bytes");
         assert_eq!(download.content_type.as_deref(), Some("image/png"));
         assert!(
             client
-                .image_attachments(TicketKind::Incident, "a^ORx")
+                .attachments(TicketKind::Incident, "a^ORx")
                 .await
                 .is_err()
         );

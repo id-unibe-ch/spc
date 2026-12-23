@@ -1,4 +1,5 @@
 use std::io::IsTerminal;
+use std::path::PathBuf;
 
 use anyhow::{Context, bail};
 use clap::{Args, Subcommand, ValueEnum};
@@ -12,6 +13,7 @@ use crate::actions::{
     self, Interaction, WatchRequest, load_activity, load_images, load_related, load_watchers,
 };
 use crate::activity::{ActivityEntry, ActivityView, activity_document};
+use crate::attachments::{self, Attachment};
 use crate::attention::{self, Attention};
 use crate::change::{PlanField, WorkTime};
 use crate::client::ServiceNowClient;
@@ -41,6 +43,8 @@ pub enum TicketAction {
     Show(ShowArgs),
     /// List images of a ticket and open one in the browser
     Images(ImagesArgs),
+    /// List, download, or open attachments of a ticket
+    Attachments(AttachmentsArgs),
     /// Change the assignment group of a ticket
     AssignmentGroup(AssignmentGroupArgs),
     /// Change the person a ticket is assigned to
@@ -163,6 +167,8 @@ pub enum ChangeAction {
     Plan(PlanArgs),
     /// Set the planned start and end
     Schedule(ScheduleArgs),
+    /// List, download, or open attachments of a change
+    Attachments(AttachmentsArgs),
     /// Create a task of a change for another group (always shows a preview)
     CreateTask(CreateChangeTaskArgs),
 }
@@ -186,6 +192,7 @@ impl ChangeCommand {
             ChangeAction::Plan(args) => return args.run().await,
             ChangeAction::Schedule(args) => return args.run().await,
             ChangeAction::CreateTask(args) => return args.run().await,
+            ChangeAction::Attachments(args) => TicketAction::Attachments(args),
         };
         action.run(kind).await
     }
@@ -206,6 +213,8 @@ pub enum ProblemAction {
     Show(ShowArgs),
     /// List images of a problem and open one in the browser
     Images(ImagesArgs),
+    /// List, download, or open attachments of a problem
+    Attachments(AttachmentsArgs),
 }
 
 impl ProblemCommand {
@@ -214,6 +223,7 @@ impl ProblemCommand {
             ProblemAction::List(args) => TicketAction::List(args),
             ProblemAction::Show(args) => TicketAction::Show(args),
             ProblemAction::Images(args) => TicketAction::Images(args),
+            ProblemAction::Attachments(args) => TicketAction::Attachments(args),
         };
         action.run(TicketKind::Problem).await
     }
@@ -234,6 +244,8 @@ pub enum OutageAction {
     Show(ShowArgs),
     /// List images of an outage and open one in the browser
     Images(ImagesArgs),
+    /// List, download, or open attachments of an outage
+    Attachments(AttachmentsArgs),
 }
 
 impl OutageCommand {
@@ -242,6 +254,7 @@ impl OutageCommand {
             OutageAction::List(args) => TicketAction::List(args),
             OutageAction::Show(args) => TicketAction::Show(args),
             OutageAction::Images(args) => TicketAction::Images(args),
+            OutageAction::Attachments(args) => TicketAction::Attachments(args),
         };
         action.run(TicketKind::Outage).await
     }
@@ -274,6 +287,8 @@ pub enum TaskAction {
     RemindMe(RemindMeArgs),
     /// Close a task with a closing state or close code and notes
     Resolve(ResolveArgs),
+    /// List, download, or open attachments of a task
+    Attachments(AttachmentsArgs),
 }
 
 impl TaskCommand {
@@ -288,6 +303,7 @@ impl TaskCommand {
             TaskAction::WorkNote(args) => TicketAction::WorkNote(args),
             TaskAction::RemindMe(args) => TicketAction::RemindMe(args),
             TaskAction::Resolve(args) => TicketAction::Resolve(args),
+            TaskAction::Attachments(args) => TicketAction::Attachments(args),
         };
         action.run(kind).await
     }
@@ -299,6 +315,7 @@ impl TicketAction {
             TicketAction::List(args) => args.run(kind).await,
             TicketAction::Show(args) => args.run(kind).await,
             TicketAction::Images(args) => args.run(kind).await,
+            TicketAction::Attachments(args) => args.run(kind).await,
             TicketAction::AssignmentGroup(args) => args.run(kind).await,
             TicketAction::AssignedTo(args) => args.run(kind).await,
             TicketAction::Watch(args) => args.run(kind, WatchOp::Add).await,
@@ -807,6 +824,78 @@ impl ImagesArgs {
 
         let path = actions::open_image(&client, &ticket.number, &images, index).await?;
         println!("Opened {}", path.display());
+        Ok(())
+    }
+}
+
+#[derive(Debug, Args)]
+pub struct AttachmentsArgs {
+    /// Ticket number (e.g. INC0012345 or UniBe0003963)
+    pub number: String,
+    /// Download attachment N (1-based)
+    #[arg(
+        long,
+        value_name = "N",
+        conflicts_with = "open",
+        value_parser = clap::value_parser!(u32).range(1..)
+    )]
+    pub download: Option<u32>,
+    /// Open attachment N (1-based) with the default application
+    #[arg(
+        long,
+        value_name = "N",
+        conflicts_with = "download",
+        value_parser = clap::value_parser!(u32).range(1..)
+    )]
+    pub open: Option<u32>,
+    /// Download to PATH instead of the Downloads directory
+    #[arg(long, value_name = "PATH", requires = "download")]
+    pub output: Option<PathBuf>,
+}
+
+impl AttachmentsArgs {
+    pub async fn run(self, kind: TicketKind) -> anyhow::Result<()> {
+        let number = normalize_number(kind, &self.number)?;
+        let client = client().await?;
+        let ticket = client.ticket(kind, number).await?;
+        let attachments = client.attachments(kind, &ticket.sys_id).await?;
+        if attachments.is_empty() {
+            println!("No attachments found.");
+            return Ok(());
+        }
+
+        let Some((index, action)) = self
+            .download
+            .map(|index| (index, "download"))
+            .or_else(|| self.open.map(|index| (index, "open")))
+        else {
+            println!("{}", format_attachment_list(&attachments));
+            return Ok(());
+        };
+        let index = index as usize;
+        let attachment = attachments.get(index - 1).with_context(|| {
+            format!(
+                "attachment {index} does not exist; choose between 1 and {}",
+                attachments.len()
+            )
+        })?;
+
+        let path = match action {
+            "download" => {
+                attachments::download(&client, attachment, self.output.as_deref()).await?
+            }
+            "open" => attachments::open(&client, attachment).await?,
+            _ => unreachable!("known attachment action"),
+        };
+        println!(
+            "{} {}",
+            if action == "download" {
+                "Downloaded"
+            } else {
+                "Opened"
+            },
+            path.display()
+        );
         Ok(())
     }
 }
@@ -1404,6 +1493,27 @@ pub fn format_image_list(images: &[ImageRef]) -> String {
             image.name.clone(),
             image.source.label().to_owned(),
             image.content_type.clone().unwrap_or_else(|| "-".to_owned()),
+        ]);
+    }
+    table.to_string()
+}
+
+pub fn attachment_label(number: usize, attachment: &Attachment) -> String {
+    format!(
+        "[{number}] {} ({})",
+        attachment.display_name(),
+        attachment.display_type()
+    )
+}
+
+pub fn format_attachment_list(attachments: &[Attachment]) -> String {
+    let mut table = new_table();
+    table.set_header(["#", "Name", "Type"].map(header));
+    for (index, attachment) in attachments.iter().enumerate() {
+        table.add_row([
+            (index + 1).to_string(),
+            attachment.display_name().to_owned(),
+            attachment.display_type().to_owned(),
         ]);
     }
     table.to_string()
@@ -2214,6 +2324,28 @@ mod tests {
             list.contains("Error dialog") && list.contains("description"),
             "{list}"
         );
+    }
+
+    #[test]
+    fn attachment_list_uses_display_fallbacks() {
+        let attachments = vec![
+            Attachment {
+                sys_id: "abc123".into(),
+                file_name: "report.pdf".into(),
+                content_type: "application/pdf".into(),
+            },
+            Attachment {
+                sys_id: "def456".into(),
+                file_name: String::new(),
+                content_type: String::new(),
+            },
+        ];
+
+        let list = format_attachment_list(&attachments);
+
+        assert!(list.contains("report.pdf"), "{list}");
+        assert!(list.contains("application/pdf"), "{list}");
+        assert!(list.contains("attachment"), "{list}");
     }
 
     #[test]

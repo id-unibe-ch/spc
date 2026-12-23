@@ -16,6 +16,7 @@ use crate::assignment::{
     group_update, normalize_work_note, picker_items, required_picker_items, rerouted_work_note,
     selected_target, with_current,
 };
+use crate::attachments::Attachment;
 use crate::categorization::{
     self, CategorizationUpdate, ServiceOffering, find_service_offering, join_service_offerings,
     with_current_pair,
@@ -85,21 +86,39 @@ pub async fn load_images(
     ticket: &Ticket,
     warn: &mut impl FnMut(String),
 ) -> Vec<ImageRef> {
-    let attachments = if ticket.sys_id.is_empty() {
+    let attachments = load_attachments(client, kind, ticket, warn).await;
+    images_from_attachments(client, kind, ticket, &attachments)
+}
+
+pub async fn load_attachments(
+    client: &ServiceNowClient,
+    kind: TicketKind,
+    ticket: &Ticket,
+    warn: &mut impl FnMut(String),
+) -> Vec<Attachment> {
+    if ticket.sys_id.is_empty() {
         Vec::new()
     } else {
         client
-            .image_attachments(kind, &ticket.sys_id)
+            .attachments(kind, &ticket.sys_id)
             .await
             .unwrap_or_else(|error| {
                 warn(format!("could not load attachments: {error:#}"));
                 Vec::new()
             })
-    };
+    }
+}
+
+pub fn images_from_attachments(
+    client: &ServiceNowClient,
+    kind: TicketKind,
+    ticket: &Ticket,
+    attachments: &[Attachment],
+) -> Vec<ImageRef> {
     collect_images(
         ticket.description_html(kind),
         client.base_url(),
-        &attachments,
+        attachments,
     )
 }
 

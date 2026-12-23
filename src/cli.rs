@@ -163,6 +163,72 @@ mod tests {
     }
 
     #[test]
+    fn attachments_are_available_for_every_ticket_kind() {
+        for kind in [
+            "incident",
+            "case",
+            "task",
+            "change",
+            "change-task",
+            "problem",
+            "outage",
+        ] {
+            assert!(Cli::try_parse_from(["spc", kind, "attachments", "INC001"]).is_ok());
+            assert!(
+                Cli::try_parse_from([
+                    "spc",
+                    kind,
+                    "attachments",
+                    "INC001",
+                    "--download",
+                    "2",
+                    "--output",
+                    "report.pdf",
+                ])
+                .is_ok()
+            );
+            assert!(
+                Cli::try_parse_from(["spc", kind, "attachments", "INC001", "--open", "1",]).is_ok()
+            );
+        }
+        assert!(
+            Cli::try_parse_from([
+                "spc",
+                "incident",
+                "attachments",
+                "INC001",
+                "--download",
+                "0",
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "spc",
+                "incident",
+                "attachments",
+                "INC001",
+                "--download",
+                "1",
+                "--open",
+                "1",
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "spc",
+                "incident",
+                "attachments",
+                "INC001",
+                "--output",
+                "report.pdf",
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
     fn tasks_support_only_their_actions_and_links_are_per_kind() {
         for args in [
             &["spc", "task", "list", "--assigned-to-me"][..],
