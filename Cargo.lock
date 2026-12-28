@@ -5138,7 +5138,7 @@ dependencies = [
 
 [[package]]
 name = "spc"
-version = "0.5.0-dev"
+version = "0.6.0-dev"
 dependencies = [
  "anyhow",
  "clap",
@@ -5168,7 +5168,7 @@ dependencies = [
 
 [[package]]
 name = "spc-core"
-version = "0.5.0-dev"
+version = "0.6.0-dev"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -5197,7 +5197,7 @@ dependencies = [
 
 [[package]]
 name = "spc-gui"
-version = "0.5.0-dev"
+version = "0.6.0-dev"
 dependencies = [
  "anyhow",
  "clap",
@@ -5216,7 +5216,7 @@ dependencies = [
 
 [[package]]
 name = "spc-tui"
-version = "0.5.0-dev"
+version = "0.6.0-dev"
 dependencies = [
  "ansi-to-tui",
  "anyhow",
