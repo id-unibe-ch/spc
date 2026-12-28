@@ -1,0 +1,40 @@
+[package]
+name = "spc-core"
+description = "ServiceNow client and ticket logic shared by spc, spc-tui, and spc-gui"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[features]
+# Exposes test fixtures (e.g. portal form JSON) to the tests of dependent crates.
+test-support = []
+
+[dependencies]
+anyhow.workspace = true
+base64.workspace = true
+clap.workspace = true
+confy.workspace = true
+dirs.workspace = true
+htmd.workspace = true
+image.workspace = true
+jiff.workspace = true
+keyring.workspace = true
+notify-rust.workspace = true
+open.workspace = true
+pulldown-cmark.workspace = true
+reqwest.workspace = true
+scraper.workspace = true
+semver.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+time.workspace = true
+tokio.workspace = true
+unicode-width.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+mockito.workspace = true

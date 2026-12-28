@@ -1,0 +1,29 @@
+[package]
+name = "spc-gui"
+description = "Desktop GUI for the University of Bern ServiceNow portal"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+spc-core.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+open.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+# Production asset serving also for plain `cargo build` (Nix, release archives).
+tauri = { workspace = true, features = ["custom-protocol"] }
+tauri-plugin-dialog.workspace = true
+tauri-plugin-window-state.workspace = true
+tokio.workspace = true
+url.workspace = true
+
+[build-dependencies]
+tauri-build.workspace = true
+
+[dev-dependencies]
+spc-core = { workspace = true, features = ["test-support"] }
+mockito.workspace = true

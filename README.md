@@ -43,6 +43,12 @@ Or try it without installing:
 nix run github:id-unibe-ch/spc -- --help
 ```
 
+The desktop GUI is a separate package:
+
+```sh
+nix profile install github:id-unibe-ch/spc#spc-gui
+```
+
 ### Install with Homebrew
 
 If you are on macOS (on silicon) and you have [Homebrew](https://brew.sh) installed, you
@@ -64,9 +70,19 @@ Download the archive for your system from [GitHub Releases](https://github.com/i
 | Windows, Intel/AMD 64-bit | `spc-<version>-x86_64-pc-windows-msvc.zip` |
 
 Extract the archive, then put `spc` (or `spc.exe` on Windows) somewhere on
-your `PATH`, such as `/usr/local/bin` on Unix-like systems.
+your `PATH`, such as `/usr/local/bin` on Unix-like systems. The archive also
+contains the desktop GUI `spc-gui` (`spc-gui.exe`).
 
-On Windows, `spc.exe` is code-signed (see [Code signing policy](#code-signing-policy));
+The GUI is also released as an installer:
+
+| System | Installer |
+| --- | --- |
+| Linux (Debian, Ubuntu) | `spc-gui-<version>-<target>.deb` |
+| Linux (any distribution) | `spc-gui-<version>-<target>.AppImage` |
+| macOS, Apple silicon | `spc-gui-<version>-aarch64-apple-darwin.dmg` (not notarized: right-click → **Open** on first start) |
+| Windows | `spc-gui-<version>-x86_64-pc-windows-msvc.msi` or `…-setup.exe` |
+
+On Windows, `spc.exe` and `spc-gui.exe` are code-signed (see [Code signing policy](#code-signing-policy));
 check the signature under **Properties → Digital Signatures**. Releases from
 before signing may be flagged by Microsoft Defender as a false positive; report
 it at the [Microsoft Security Intelligence portal](https://www.microsoft.com/wdsi/filesubmission)
@@ -165,6 +181,34 @@ open it with the default application or download it.
 In the details, `]`/`[` jump to the next/previous comment or work note,
 `}`/`{` to the next/previous section, `v` switches between the conversation and
 the full timeline, and `L` opens one of the ticket's links in the browser.
+
+### Desktop GUI
+
+```sh
+spc-gui
+```
+
+`spc-gui` offers everything the TUI does in a desktop window: click ticket
+types, the attention queue, or your ServiceNow lists in the sidebar; sort by
+clicking column headers, resize columns and panes by dragging, and scroll the
+list to load more tickets. Type a filter (the same qualifiers as
+[Filter and sort lists](#filter-and-sort-lists)) or search text above the list.
+The detail pane shows the rendered ticket with an outline, related records,
+attachments (open or download), and image thumbnails that open in a viewer.
+Actions are available as buttons, in the row context menu (right click), and
+with the TUI's keys; press `?` for all shortcuts. Notes and replies are written
+in a built-in Markdown editor with a live preview and the ticket context next
+to it; `Ctrl+Enter` continues to the confirmation.
+
+Sign in from the GUI's start screen with your portal URL (press Enter or click
+the button); it uses the same keychain entry as `spc login`, so signing in once
+is enough for both. If the portal window cannot sign you in (for example with a
+passkey), use `spc login --manual` instead. Like `spc ui`, the GUI starts the
+notification daemon unless `[ui] start_daemon = false` is set.
+
+On Linux, the GUI needs the same WebKitGTK runtime as the sign-in window. If
+the window stays blank (some Wayland/NVIDIA setups), start it with
+`WEBKIT_DISABLE_DMABUF_RENDERER=1 spc-gui`.
 
 
 ### Use quick commands
@@ -519,7 +563,8 @@ spc outage --help
 
 ## Code signing policy
 
-Windows release binaries are signed. Free code signing is provided by
+Windows release binaries (`spc.exe`, `spc-gui.exe`) are signed; the GUI
+installers contain the signed `spc-gui.exe`. Free code signing is provided by
 [SignPath.io](https://about.signpath.io), certificate by
 [SignPath Foundation](https://signpath.org).
 

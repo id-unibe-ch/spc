@@ -1,5 +1,5 @@
 {
-  description = "spc - CLI and TUI for the University of Bern ServiceNow portal";
+  description = "spc - CLI, TUI, and desktop GUI for the University of Bern ServiceNow portal";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 
@@ -14,34 +14,49 @@
       ];
       forAllSystems = f: lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
       cargoToml = lib.importTOML ./Cargo.toml;
-
-      mkSpc =
+      linuxWebview =
         pkgs:
+        lib.optionals pkgs.stdenv.hostPlatform.isLinux [
+          pkgs.gtk3
+          pkgs.webkitgtk_4_1
+          # TLS backend for WebKitGTK; without it HTTPS pages stay blank.
+          pkgs.glib-networking
+        ];
+
+      # Builds one binary crate of the workspace.
+      mkPackage =
+        pkgs:
+        {
+          pname,
+          description,
+          # Library crates whose tests run with this package.
+          testPackages ? [ ],
+        }:
         pkgs.rustPlatform.buildRustPackage {
-          pname = cargoToml.package.name;
-          inherit (cargoToml.package) version;
+          inherit pname;
+          inherit (cargoToml.workspace.package) version;
 
           src = lib.fileset.toSource {
             root = ./.;
             fileset = lib.fileset.unions [
               ./Cargo.toml
               ./Cargo.lock
-              ./build.rs
-              ./src
+              ./LICENSE-MIT
+              (lib.fileset.difference ./crates (lib.fileset.maybeMissing ./crates/spc-gui/gen))
             ];
           };
 
           cargoLock.lockFile = ./Cargo.lock;
-
-          buildInputs = [
-            pkgs.aws-lc
-          ]
-          ++ lib.optionals pkgs.stdenv.hostPlatform.isLinux [
-            pkgs.gtk3
-            pkgs.webkitgtk_4_1
-            # TLS backend for WebKitGTK; without it HTTPS pages stay blank.
-            pkgs.glib-networking
+          cargoBuildFlags = [
+            "--package"
+            pname
           ];
+          cargoTestFlags = lib.concatMap (name: [
+            "--package"
+            name
+          ]) ([ pname ] ++ testPackages);
+
+          buildInputs = [ pkgs.aws-lc ] ++ linuxWebview pkgs;
           # Darwin's stdenv provides the Apple SDK frameworks for WKWebView.
           # wrapGAppsHook3 exposes glib-networking and GSettings schemas at runtime.
           nativeBuildInputs = [
@@ -57,33 +72,65 @@
           '';
 
           meta = {
-            description = "CLI and TUI for the University of Bern ServiceNow portal";
+            inherit description;
             license = with lib.licenses; [
               mit
               asl20
             ];
-            mainProgram = "spc";
+            mainProgram = pname;
             platforms = systems;
           };
+        };
+
+      mkSpc =
+        pkgs:
+        mkPackage pkgs {
+          pname = "spc";
+          description = "CLI and TUI for the University of Bern ServiceNow portal";
+          testPackages = [
+            "spc-core"
+            "spc-tui"
+          ];
+        };
+
+      mkSpcGui =
+        pkgs:
+        mkPackage pkgs {
+          pname = "spc-gui";
+          description = "Desktop GUI for the University of Bern ServiceNow portal";
         };
     in
     {
       packages = forAllSystems (pkgs: rec {
         spc = mkSpc pkgs;
+        spc-gui = mkSpcGui pkgs;
         default = spc;
       });
 
-      apps = forAllSystems (pkgs: {
-        default = {
-          type = "app";
-          program = lib.getExe self.packages.${pkgs.stdenv.hostPlatform.system}.default;
-        };
-      });
+      apps = forAllSystems (
+        pkgs:
+        let
+          packages = self.packages.${pkgs.stdenv.hostPlatform.system};
+        in
+        {
+          default = {
+            type = "app";
+            program = lib.getExe packages.default;
+          };
+          spc-gui = {
+            type = "app";
+            program = lib.getExe packages.spc-gui;
+          };
+        }
+      );
 
-      overlays.default = final: _prev: { spc = mkSpc final; };
+      overlays.default = final: _prev: {
+        spc = mkSpc final;
+        spc-gui = mkSpcGui final;
+      };
 
       checks = forAllSystems (pkgs: {
-        spc = self.packages.${pkgs.stdenv.hostPlatform.system}.default;
+        inherit (self.packages.${pkgs.stdenv.hostPlatform.system}) spc spc-gui;
       });
 
       formatter = forAllSystems (pkgs: pkgs.nixfmt);
