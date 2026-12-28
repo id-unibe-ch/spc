@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>spc</title>
+  <link rel="stylesheet" href="style.css">
+  <script src="js/freeze.js"></script>
+  <script type="module" src="js/main.js"></script>
+</head>
+<body>
+  <section id="login" class="login" hidden>
+    <form id="login-form" class="login-card" autocomplete="off">
+      <h1><span class="logo"></span> spc</h1>
+      <p class="muted">Sign in to the University of Bern ServiceNow portal.</p>
+      <label>Service portal URL
+        <input id="login-url" type="url" required placeholder="https://…">
+      </label>
+      <button id="login-portal" type="submit" class="primary">Sign in in portal window</button>
+      <p id="login-error" class="error" role="alert" hidden></p>
+    </form>
+  </section>
+
+  <div id="app" class="app" hidden>
+    <header class="topbar">
+      <div class="brand"><span class="logo"></span> spc</div>
+      <div id="banners" class="banners" aria-live="polite"></div>
+      <div class="topbar-right">
+        <span id="user" class="muted"></span>
+        <span id="build" class="pill"></span>
+        <button id="help-button" class="ghost" title="Keyboard shortcuts (?)">?</button>
+        <button id="logout" class="ghost" title="Sign out and delete the saved login">Sign out</button>
+      </div>
+    </header>
+
+    <main class="panes">
+      <nav id="sidebar" class="sidebar" aria-label="Lists"></nav>
+      <div class="splitter" data-target="sidebar"></div>
+
+      <section id="list-pane" class="list-pane">
+        <div class="list-toolbar">
+          <input id="search" type="search" placeholder="Search (/)" title="Full-text search">
+          <input id="filter" type="text" placeholder="Filter (f): assignee:me group:mine state:new,-closed …" title="Filter qualifiers: assignee: group: state: priority: number: short: attention: — ',' = OR, '-' negates">
+          <select id="ticket-type" title="Type (mixed lists)" hidden></select>
+          <label class="check" title="Include inactive tickets"><input id="inactive" type="checkbox"> Inactive</label>
+          <button id="refresh" class="ghost" title="Reload (r)">⟳</button>
+          <button id="next-attention" class="ghost" title="Next ticket needing attention (u)">● Next</button>
+          <button id="new-record" class="ghost" title="Create a record (n)">＋ New</button>
+        </div>
+        <div id="list-scroll" class="list-scroll" tabindex="0">
+          <table id="list" class="list">
+            <thead></thead>
+            <tbody></tbody>
+          </table>
+          <div id="list-status" class="list-status"></div>
+        </div>
+      </section>
+      <div class="splitter" data-target="list-pane"></div>
+
+      <section id="detail-pane" class="detail-pane">
+        <div id="detail-empty" class="empty">Select a ticket.</div>
+        <div id="detail" hidden>
+          <div class="detail-head">
+            <h2 id="detail-title"></h2>
+            <div id="detail-actions" class="actions"></div>
+          </div>
+          <div class="detail-body">
+            <aside id="outline" class="outline"></aside>
+            <div id="detail-scroll" class="detail-scroll" tabindex="0">
+              <div id="detail-warnings"></div>
+              <table id="metadata" class="metadata"></table>
+              <div id="related" class="block"></div>
+              <div id="attachments" class="block"></div>
+              <div id="gallery" class="gallery"></div>
+              <div class="view-toggle">
+                <button id="view-conversation" class="seg">Conversation</button><button id="view-full" class="seg">Full timeline</button>
+                <span class="muted">(v)</span>
+              </div>
+              <article id="document" class="document"></article>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer id="statusbar" class="statusbar"><span id="status"></span><span id="activity" class="muted"></span></footer>
+  </div>
+
+  <div id="toasts" class="toasts" aria-live="polite"></div>
+  <div id="modal-root"></div>
+  <div id="lightbox" class="lightbox" hidden>
+    <button class="lb-close ghost" title="Close (Esc)">✕</button>
+    <button class="lb-prev ghost" title="Previous (←)">‹</button>
+    <figure><img alt=""><figcaption></figcaption></figure>
+    <button class="lb-next ghost" title="Next (→)">›</button>
+    <button class="lb-open" title="Open in the default viewer (o)">Open externally</button>
+  </div>
+  <ul id="context-menu" class="context-menu" role="menu" hidden></ul>
+</body>
+</html>

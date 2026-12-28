@@ -21,12 +21,16 @@ jobs:
           # Older Ubuntu images keep the glibc requirement of the binary low.
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-22.04
+            bundles: deb,appimage
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-22.04-arm
+            bundles: deb,appimage
           - target: aarch64-apple-darwin
             os: macos-latest
+            bundles: app,dmg
           - target: x86_64-pc-windows-msvc
             os: windows-latest
+            bundles: msi,nsis
     runs-on: ${{ matrix.os }}
     env:
       TAG: ${{ github.event.release.tag_name }}
@@ -40,10 +44,15 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libgtk-3-dev libwebkit2gtk-4.1-dev pkg-config
+          sudo apt-get install -y --no-install-recommends libgtk-3-dev libwebkit2gtk-4.1-dev pkg-config \
+            librsvg2-dev patchelf xdg-utils file
       - name: Check macOS WKWebView SDK
         if: runner.os == 'macOS'
         run: test -d "$(xcrun --sdk macosx --show-sdk-path)/System/Library/Frameworks/WebKit.framework"
+
+      # Only bundles the already built spc-gui (deb, AppImage, app/dmg, msi/nsis).
+      - name: Install Tauri CLI
+        run: cargo install tauri-cli --version "^2" --locked
 
       - name: Set Cargo.toml version from release tag
         shell: bash
@@ -55,7 +64,9 @@ jobs:
       - name: Check binary version
         if: runner.os != 'Windows'
         shell: bash
-        run: ./target/release/spc --version | grep -F "${TAG#v}"
+        run: |
+          ./target/release/spc --version | grep -F "${TAG#v}"
+          ./target/release/spc-gui --version | grep -F "${TAG#v}"
 
       - name: Check binary version
         if: runner.os == 'Windows'
@@ -81,7 +92,7 @@ jobs:
             && [ -n "$SIGNPATH_PROJECT_SLUG" ] && [ -n "$SIGNPATH_SIGNING_POLICY_SLUG" ]; then
             echo "enabled=true" >> "$GITHUB_OUTPUT"
           else
-            echo "::warning::SignPath is not configured; publishing an unsigned spc.exe"
+            echo "::warning::SignPath is not configured; publishing unsigned spc.exe and spc-gui.exe"
             echo "enabled=false" >> "$GITHUB_OUTPUT"
           fi
 
@@ -91,7 +102,9 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: spc-unsigned-${{ matrix.target }}
-          path: target/release/spc.exe
+          path: |
+            target/release/spc.exe
+            target/release/spc-gui.exe
           if-no-files-found: error
           retention-days: 1
 
@@ -113,16 +126,65 @@ jobs:
         if: runner.os == 'Windows' && steps.signpath.outputs.enabled == 'true'
         shell: pwsh
         run: |
-          $signature = Get-AuthenticodeSignature -FilePath signed/spc.exe
-          if ($signature.Status -ne 'Valid') {
-            throw "Signed spc.exe has signature status $($signature.Status): $($signature.StatusMessage)"
+          foreach ($exe in 'spc.exe', 'spc-gui.exe') {
+            $signature = Get-AuthenticodeSignature -FilePath "signed/$exe"
+            if ($signature.Status -ne 'Valid') {
+              throw "Signed $exe has signature status $($signature.Status): $($signature.StatusMessage)"
+            }
+            Write-Host "$exe signed by $($signature.SignerCertificate.Subject)"
+            # spc-gui.exe is a GUI-subsystem binary without console output; check its resource.
+            $version = (Get-Item "signed/$exe").VersionInfo.ProductVersion
+            if ($version -notmatch [regex]::Escape($env:TAG.Substring(1).Split('-')[0])) {
+              throw "Unexpected signed $exe version: $version"
+            }
+            Copy-Item -Path "signed/$exe" -Destination "target/release/$exe" -Force
           }
-          Write-Host "Signed by $($signature.SignerCertificate.Subject)"
-          $version = & .\signed\spc.exe --version
+          $version = & .\target\release\spc.exe --version
           if ($version -notmatch [regex]::Escape($env:TAG.Substring(1))) {
             throw "Unexpected signed binary version: $version"
           }
-          Copy-Item -Path signed/spc.exe -Destination target/release/spc.exe -Force
+
+      - name: Strip binaries
+        if: runner.os != 'Windows'
+        run: strip target/release/spc target/release/spc-gui
+
+      # --no-binary-patching keeps the (signed) spc-gui executable byte-identical.
+      - name: Build spc-gui bundles
+        shell: bash
+        working-directory: crates/spc-gui
+        run: |
+          bundles="${{ matrix.bundles }}"
+          # MSI only accepts numeric versions; prereleases ship the NSIS installer only.
+          if [[ ! "${TAG#v}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            bundles="${bundles/msi,/}"
+          fi
+          cargo tauri bundle --ci --no-sign --no-binary-patching --bundles "$bundles" \
+            --config "{\"version\":\"${TAG#v}\"}"
+
+      - name: Upload spc-gui bundles
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p bundles
+          base="spc-gui-${TAG}-${{ matrix.target }}"
+          shopt -s nullglob
+          for file in target/release/bundle/deb/*.deb target/release/bundle/appimage/*.AppImage \
+            target/release/bundle/dmg/*.dmg target/release/bundle/msi/*.msi; do
+            cp "$file" "bundles/$base.${file##*.}"
+          done
+          for file in target/release/bundle/nsis/*-setup.exe; do
+            cp "$file" "bundles/$base-setup.exe"
+          done
+          cd bundles
+          if [ -z "$(ls)" ]; then
+            echo "::error::No spc-gui bundles were produced"
+            exit 1
+          fi
+          for file in *; do
+            if command -v sha256sum >/dev/null; then sha256sum "$file"; else shasum -a 256 "$file"; fi > "$file.sha256"
+          done
+          gh release upload "$TAG" ./* --clobber --repo "$GITHUB_REPOSITORY"
 
       - name: Package and upload
         if: runner.os != 'Windows'
@@ -132,8 +194,7 @@ jobs:
         run: |
           name="spc-${TAG}-${{ matrix.target }}"
           mkdir -p dist
-          strip target/release/spc
-          tar -C target/release -czf "dist/$name.tar.gz" spc
+          tar -C target/release -czf "dist/$name.tar.gz" spc spc-gui
           (cd dist && shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256")
           gh release upload "$TAG" dist/* --clobber --repo "$GITHUB_REPOSITORY"
 
@@ -146,7 +207,7 @@ jobs:
           $name = "spc-$env:TAG-${{ matrix.target }}"
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           $archive = "dist/$name.zip"
-          Compress-Archive -Path target/release/spc.exe -DestinationPath $archive -Force
+          Compress-Archive -Path target/release/spc.exe, target/release/spc-gui.exe -DestinationPath $archive -Force
           $hash = (Get-FileHash -Path $archive -Algorithm SHA256).Hash.ToLowerInvariant()
           "$hash  ${name}.zip" | Set-Content -Path "${archive}.sha256"
           gh release upload "$env:TAG" $archive "${archive}.sha256" --clobber --repo "$env:GITHUB_REPOSITORY"

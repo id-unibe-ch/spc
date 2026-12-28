@@ -1,0 +1,41 @@
+[package]
+name = "spc"
+description = "CLI and TUI for the University of Bern ServiceNow portal"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+spc-core.workspace = true
+spc-tui.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+comfy-table.workspace = true
+crossterm.workspace = true
+dialoguer.workspace = true
+image.workspace = true
+open.workspace = true
+ratatui.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tao.workspace = true
+tempfile.workspace = true
+thirtyfour.workspace = true
+time.workspace = true
+tokio.workspace = true
+url.workspace = true
+viuer.workspace = true
+wry.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+webkit2gtk.workspace = true
+
+[target.'cfg(windows)'.build-dependencies]
+winresource.workspace = true
+
+[dev-dependencies]
+spc-core = { workspace = true, features = ["test-support"] }
+mockito.workspace = true

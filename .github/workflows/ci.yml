@@ -32,6 +32,8 @@ jobs:
           sudo apt-get install -y --no-install-recommends libgtk-3-dev libwebkit2gtk-4.1-dev pkg-config
       - run: cargo fmt -- --check
       - run: cargo clippy --locked --all-targets --all-features -- -D warnings
+      - name: Check spc-gui frontend syntax
+        run: for file in crates/spc-gui/ui/js/*.js; do node --check "$file"; done
 
   test:
     name: Test and build (${{ matrix.target }})
@@ -41,16 +43,24 @@ jobs:
         include:
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-24.04
-            binary: target/release/spc
+            binaries: |
+              target/release/spc
+              target/release/spc-gui
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-24.04-arm
-            binary: target/release/spc
+            binaries: |
+              target/release/spc
+              target/release/spc-gui
           - target: aarch64-apple-darwin
             os: macos-latest
-            binary: target/release/spc
+            binaries: |
+              target/release/spc
+              target/release/spc-gui
           - target: x86_64-pc-windows-msvc
             os: windows-latest
-            binary: target/release/spc.exe
+            binaries: |
+              target/release/spc.exe
+              target/release/spc-gui.exe
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -66,16 +76,18 @@ jobs:
         run: test -d "$(xcrun --sdk macosx --show-sdk-path)/System/Library/Frameworks/WebKit.framework"
       - run: cargo test --locked
       - run: cargo build --locked --release
-      - name: Smoke-test CLI
+      - name: Smoke-test binaries
         if: runner.os != 'Windows'
-        run: ./target/release/spc --help
+        run: |
+          ./target/release/spc --help
+          ./target/release/spc-gui --version
       - name: Smoke-test CLI
         if: runner.os == 'Windows'
         run: .\target\release\spc.exe --help
       - uses: actions/upload-artifact@v4
         with:
           name: spc-${{ matrix.target }}
-          path: ${{ matrix.binary }}
+          path: ${{ matrix.binaries }}
           retention-days: 7
 
   nix:
@@ -90,5 +102,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: cachix/install-nix-action@v31
       - run: nix flake check -L
-      - run: nix build -L
-      - run: ./result/bin/spc --help
+      - run: nix build -L .#spc .#spc-gui
+      - run: |
+          ./result/bin/spc --help
+          ./result-1/bin/spc-gui --version

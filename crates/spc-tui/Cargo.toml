@@ -1,0 +1,31 @@
+[package]
+name = "spc-tui"
+description = "Terminal UI and terminal presentation for spc"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+spc-core.workspace = true
+ansi-to-tui.workspace = true
+anyhow.workspace = true
+comfy-table.workspace = true
+confy.workspace = true
+crossterm.workspace = true
+fuzzy-matcher.workspace = true
+image.workspace = true
+open.workspace = true
+ratatui.workspace = true
+ratatui-image.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+time.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+spc-core = { workspace = true, features = ["test-support"] }
+mockito.workspace = true
