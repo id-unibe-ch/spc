@@ -39,7 +39,9 @@ use crate::resolution::{
     FieldChoice, Resolution, ResolutionForm, ResolvedTicket, parse_resolution_form,
     parse_resolve_response, parse_state_choices,
 };
-use crate::saved_lists::{SavedList, SourceKind, parse as parse_saved_lists, parse_task_rows};
+use crate::saved_lists::{
+    SavedList, SourceKind, parse as parse_saved_lists, parse_task_rows, sort_by_title,
+};
 use crate::ticket::TicketKind;
 use crate::ticket::{
     ListRequest, ListedTicket, Ticket, TicketSummary, parse_list_response, parse_lookup_response,
@@ -691,6 +693,7 @@ impl ServiceNowClient {
                 .len();
             lists.extend(parse_saved_lists(&body)?);
             if count < MY_LISTS_PAGE_SIZE {
+                sort_by_title(&mut lists);
                 return Ok(lists);
             }
             offset += count;
@@ -2632,6 +2635,26 @@ mod tests {
         assert_eq!(rows[1].kind, TicketKind::UniBeCase);
         lists.assert_async().await;
         page.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn my_lists_are_sorted_by_title_after_loading() {
+        let mut server = Server::new_async().await;
+        let mock = server
+            .mock("GET", "/api/now/v2/table/sys_ux_my_list")
+            .match_query(Matcher::Any)
+            .with_body(r#"{"result":[{"sys_id":"00000000000000000000000000000001","title":"zebra","table":"incident","condition":""},{"sys_id":"00000000000000000000000000000002","title":"Alpha","table":"incident","condition":""}]}"#)
+            .create_async()
+            .await;
+        let lists = client(&server).my_lists("test.user").await.unwrap();
+        assert_eq!(
+            lists
+                .iter()
+                .map(|list| list.title.as_str())
+                .collect::<Vec<_>>(),
+            ["Alpha", "zebra"]
+        );
+        mock.assert_async().await;
     }
 
     #[tokio::test]
