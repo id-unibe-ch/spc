@@ -31,6 +31,7 @@
           description,
           # Library crates whose tests run with this package.
           testPackages ? [ ],
+          extraPostInstall ? "",
         }:
         pkgs.rustPlatform.buildRustPackage {
           inherit pname;
@@ -70,6 +71,7 @@
           preCheck = ''
             if [ -t 1 ]; then stty cols 200 rows 50 <&1 2>/dev/null || true; fi
           '';
+          postInstall = extraPostInstall;
 
           meta = {
             inherit description;
@@ -98,6 +100,21 @@
         mkPackage pkgs {
           pname = "spc-gui";
           description = "Desktop GUI for the University of Bern ServiceNow portal";
+          extraPostInstall = lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
+            install -Dm644 ${./crates/spc-gui/icons/128x128.png} \
+              "$out/share/icons/hicolor/128x128/apps/spc.png"
+            install -d "$out/share/applications"
+            cat > "$out/share/applications/spc.desktop" <<EOF
+            [Desktop Entry]
+            Type=Application
+            Name=spc
+            Comment=Desktop GUI for the University of Bern ServiceNow portal
+            Exec=$out/bin/spc-gui
+            Icon=spc
+            Terminal=false
+            Categories=Office;Network;
+            EOF
+          '';
         };
     in
     {
