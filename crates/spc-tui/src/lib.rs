@@ -2,6 +2,7 @@
 
 mod app;
 mod bridge;
+mod columns;
 mod create;
 mod detail;
 mod filter;

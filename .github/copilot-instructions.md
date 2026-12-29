@@ -32,9 +32,11 @@ The repository is a Cargo workspace (`version`, edition, and shared dependencies
 
 Action flows (assignment, categorize, journal, resolve, create, create task, create incident from case, create change from incident or case, change transition, work times, plans, schedule) live once in `actions.rs` behind the `Interaction` trait (pick, input, compose, confirm, info/warn). The CLI implements it with dialoguer/stdout; the TUI implements it with `spc_tui::bridge::Bridge`, which sends `Prompt`s with oneshot replies to the event loop, and the GUI with `GuiBridge` (prompt events + `answer_prompt`). In the TUI (`crates/spc-tui/src`), `app.rs` holds state and message handling (background loads send `Message`s; stale results are dropped by generation), `render.rs` draws, `filter.rs`/`picker.rs` implement the dialogs, `detail.rs` renders the `show` content to ratatui `Text`, and `lib.rs` owns the terminal lifecycle and suspends it for `$EDITOR`.
 
+List columns are shared by all frontends through `spc-core::columns::{Columns, ColumnSet, ListColumn}`; `[columns].tickets` and `.outages` hold ordered ids in `config.toml`. CLI `--columns a,b` overrides that invocation only (`list`, `status`, `queue`); JSON retains all fields. TUI `V` and the GUI Columns dialog toggle/reorder and save through `Columns::save`, preserving comments and unrelated settings, following symlinks, and applying only for the session with a warning if saving fails. `number` is mandatory; `type` is omitted from single-kind ticket lists. `query::Column` remains the separate filter/sort model. Requester uses caller/affected-user unless empty or trimmed `Extern`, then external email, affected user, external name; other kinds use `opened_by`. Mixed task lists request and fold the incident/case dot-walked customer fields. Attention is a movable/hideable column, not a fixed first cell.
+
 ## Build, test, and lint
 
-The project uses Cargo and provides a `devenv` environment (`devenv.nix`) with WebKitGTK on Linux, Rust, and git hooks.
+The project uses Cargo and provides a `devenv` environment (`devenv.nix`) with WebKitGTK on Linux, Rust, Node.js, and git hooks.
 
 ```sh
 # Enter the reproducible development environment
@@ -57,7 +59,7 @@ cargo fmt -- --check
 cargo clippy --all-targets --all-features -- -D warnings
 ```
 
-Tests are predominantly module-local unit tests. HTTP behavior is tested with `mockito`; do not require a live portal for normal test runs. A useful CLI smoke check is `cargo run -p spc -- --help`; start the GUI with `cargo run -p spc-gui`. The GUI frontend has no build step; check its syntax with `node --check crates/spc-gui/ui/js/*.js` (CI does).
+Tests are predominantly module-local unit tests. HTTP behavior is tested with `mockito`; do not require a live portal for normal test runs. A useful CLI smoke check is `cargo run -p spc -- --help`; start the GUI with `cargo run -p spc-gui`. The GUI frontend has no build step; check every script's syntax with `for f in crates/spc-gui/ui/js/*.js; do node --check "$f" || exit 1; done`.
 
 ### Probing the live portal
 

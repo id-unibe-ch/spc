@@ -15,6 +15,7 @@ use ratatui_image::protocol::Protocol;
 use tokio::sync::{mpsc::UnboundedSender, oneshot};
 
 use super::bridge::{Bridge, Note, Prompt};
+use super::columns::{ColumnDialog, ColumnOutcome};
 use super::create::{CreateDialog, CreateOutcome};
 use super::detail::RenderedDetail;
 use super::filter::{EMPTY_LABEL, EMPTY_VALUE, FilterDialog, FilterOutcome};
@@ -27,6 +28,7 @@ use spc_core::attention::{self, Attention};
 use spc_core::categorization::ServiceOffering;
 use spc_core::change::WorkTime;
 use spc_core::client::{CurrentUser, ServiceNowClient};
+use spc_core::columns::{ColumnSet, Columns, ListColumn};
 use spc_core::creation::{CreateField, CreateForm, CreatedTicket};
 use spc_core::detail::{Detail, fetch_detail};
 use spc_core::editor::Header;
@@ -242,6 +244,7 @@ pub enum Modal {
         reply: oneshot::Sender<Option<String>>,
     },
     Sort(Picker),
+    Columns(Box<ColumnDialog>),
     Filter(Box<FilterDialog>),
     Create(Box<CreateDialog>),
     Pick {
@@ -311,6 +314,8 @@ pub struct App {
     user_sys_id: Option<String>,
     /// Which ticket versions the user has opened, for the "updated" marker.
     seen: Seen,
+    /// The shown list columns, from `config.toml`.
+    pub columns: Columns,
     pub detail: Option<DetailView>,
     detail_generation: u64,
     pub modal: Option<Modal>,
@@ -354,6 +359,14 @@ impl App {
         } else {
             Seen::load_or_warn(&mut |warning| seen_warning = Some(warning))
         };
+        let columns = if cfg!(test) {
+            Columns::default()
+        } else {
+            Columns::load().unwrap_or_else(|error| {
+                seen_warning = Some(format!("{error:#}; showing the default columns"));
+                Columns::default()
+            })
+        };
         Self {
             client,
             tx,
@@ -374,6 +387,7 @@ impl App {
             user_name: user.user_name.clone(),
             user_sys_id: user.user_sys_id.clone(),
             seen,
+            columns,
             detail: None,
             detail_generation: 0,
             modal: None,
@@ -2055,6 +2069,7 @@ impl App {
                 self.modal = Some(Modal::Filter(Box::new(dialog)));
             }
             KeyCode::Char('s') => self.open_sort(),
+            KeyCode::Char('V') => self.open_columns(),
             KeyCode::Char('/') => {
                 if self.sources[self.kind].kind == SourceKind::Queue {
                     self.info("Queue membership is fixed; search is unavailable");
@@ -2163,6 +2178,26 @@ impl App {
             .position(|column| *column == sort.column)
             .unwrap_or(0);
         self.modal = Some(Modal::Sort(Picker::single("Sort by", labels, current)));
+    }
+
+    fn open_columns(&mut self) {
+        let set = ColumnSet::of(match self.sources[self.kind].kind {
+            SourceKind::Single(kind) => Some(kind),
+            SourceKind::Mixed | SourceKind::Queue | SourceKind::Unsupported => None,
+        });
+        let dialog = ColumnDialog::new(set, self.columns.get(set));
+        self.modal = Some(Modal::Columns(Box::new(dialog)));
+    }
+
+    /// Shows the chosen columns and keeps them in `config.toml`.
+    fn apply_columns(&mut self, set: ColumnSet, columns: Vec<ListColumn>) {
+        self.columns.set(set, columns);
+        // Tests must not write the user's configuration.
+        if !cfg!(test)
+            && let Err(error) = self.columns.save(set)
+        {
+            self.warn(format!("{error:#}; the columns apply until you quit"));
+        }
     }
 
     fn sort_columns(&self) -> Vec<Column> {
@@ -2275,6 +2310,14 @@ impl App {
                 }
                 PickerOutcome::Accept(None) | PickerOutcome::Cancel => None,
                 _ => Some(Modal::Sort(picker)),
+            },
+            Modal::Columns(mut dialog) => match dialog.handle(key) {
+                ColumnOutcome::Apply(columns) => {
+                    self.apply_columns(dialog.set, columns);
+                    None
+                }
+                ColumnOutcome::Cancel => None,
+                ColumnOutcome::None => Some(Modal::Columns(dialog)),
             },
             Modal::Filter(mut dialog) => match dialog.handle(key) {
                 FilterOutcome::Cancel => None,
@@ -2469,6 +2512,34 @@ mod tests {
             serde_json::from_str(r#"{"user_sys_id":"0123456789abcdef0123456789abcdef"}"#).unwrap();
         let (tx, rx) = mpsc::unbounded_channel();
         (App::new(client, tx, &user, None), rx)
+    }
+
+    #[tokio::test]
+    async fn column_dialog_applies_on_enter_and_cancels_on_escape() {
+        let server = Server::new_async().await;
+        let (mut app, _rx) = app(&server);
+        let initial = app.columns.clone();
+        app.handle(key(KeyCode::Char('V')));
+        assert!(matches!(app.modal, Some(Modal::Columns(_))));
+        app.handle(key(KeyCode::Down));
+        app.handle(key(KeyCode::Char(' ')));
+        app.handle(key(KeyCode::Esc));
+        assert_eq!(app.columns, initial);
+
+        app.handle(key(KeyCode::Char('V')));
+        app.handle(key(KeyCode::Down));
+        app.handle(key(KeyCode::Char(' ')));
+        app.handle(key(KeyCode::Enter));
+        assert!(!app.columns.tickets.contains(&ListColumn::Type));
+        assert_eq!(app.columns.outages, initial.outages);
+        assert!(app.modal.is_none());
+
+        app.kind = kind_index(TicketKind::Outage);
+        app.handle(key(KeyCode::Char('V')));
+        let Some(Modal::Columns(dialog)) = &app.modal else {
+            panic!("missing column dialog");
+        };
+        assert_eq!(dialog.set, ColumnSet::Outages);
     }
 
     #[tokio::test]
@@ -2987,14 +3058,7 @@ mod tests {
                 TicketKind::Incident,
                 TicketSummary {
                     number: "INC-stale".into(),
-                    short_description: String::new(),
-                    state: String::new(),
-                    priority: String::new(),
-                    assignment_group: None,
-                    assigned_to: None,
-                    cmdb_ci: None,
-                    outage: Default::default(),
-                    tracking: Default::default(),
+                    ..TicketSummary::default()
                 },
             )]),
         );
@@ -3029,14 +3093,7 @@ mod tests {
                 TicketKind::UniBeCase,
                 TicketSummary {
                     number: "UniBe0001".into(),
-                    short_description: String::new(),
-                    state: String::new(),
-                    priority: String::new(),
-                    assignment_group: None,
-                    assigned_to: None,
-                    cmdb_ci: None,
-                    outage: Default::default(),
-                    tracking: Default::default(),
+                    ..TicketSummary::default()
                 },
             ));
         app.lists[BUILTIN_SOURCE_COUNT].table.select(Some(0));

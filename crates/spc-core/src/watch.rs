@@ -225,6 +225,7 @@ mod tests {
                 updated_on: updated_on.into(),
                 updated_by: updated_by.into(),
             },
+            ..TicketSummary::default()
         }
     }
 

@@ -369,7 +369,7 @@ mod tests {
 
     #[test]
     fn task_rows_keep_raw_class_and_displayed_fields() {
-        let body = br#"{"result":[{"sys_class_name":{"value":"incident","display_value":"Vorfall"},"ref_incident.caller_id":{"value":"0123456789abcdef0123456789abcdef","display_value":"Ann","link":"https://x.invalid/u"},"number":{"value":"INC0001","display_value":"INC0001"},"short_description":{"value":"Printer","display_value":"Printer"},"state":{"value":"1","display_value":"New"},"assignment_group":{"value":"group-id","display_value":"Desk"}},{"sys_class_name":{"value":"sn_customerservice_unibe_case","display_value":"UniBe Case"},"number":{"value":"UniBe0001","display_value":"UniBe0001"},"short_description":{"value":"Case","display_value":"Case"},"priority":{"value":"2","display_value":"2 - High"}}]}"#;
+        let body = br#"{"result":[{"sys_class_name":{"value":"incident","display_value":"Vorfall"},"ref_incident.caller_id":{"value":"0123456789abcdef0123456789abcdef","display_value":"Ann","link":"https://x.invalid/u"},"number":{"value":"INC0001","display_value":"INC0001"},"short_description":{"value":"Printer","display_value":"Printer"},"state":{"value":"1","display_value":"New"},"assignment_group":{"value":"group-id","display_value":"Desk"}},{"sys_class_name":{"value":"sn_customerservice_unibe_case","display_value":"UniBe Case"},"ref_sn_customerservice_unibe_case.u_affected_user_email":{"value":"bo@example.org","display_value":"bo@example.org"},"number":{"value":"UniBe0001","display_value":"UniBe0001"},"short_description":{"value":"Case","display_value":"Case"},"priority":{"value":"2","display_value":"2 - High"}}]}"#;
         let rows = parse_task_rows(body).unwrap();
         assert_eq!(rows[0].kind, TicketKind::Incident);
         assert_eq!(rows[0].summary.state, "New");
@@ -389,6 +389,11 @@ mod tests {
         assert_eq!(rows[1].kind, TicketKind::UniBeCase);
         assert_eq!(rows[1].summary.priority, "2 - High");
         assert!(rows[1].summary.tracking.customer_sys_id.is_empty());
+        assert_eq!(
+            rows[0].summary.caller_id.as_ref().unwrap().display_value,
+            "Ann"
+        );
+        assert_eq!(rows[1].summary.u_affected_user_email, "bo@example.org");
         let bad = br#"{"result":[{"sys_class_name":{"value":"u_id_task"},"number":{"value":"OTHER1","display_value":"OTHER1"}}]}"#;
         assert!(parse_task_rows(bad).is_err());
         assert!(parse_task_rows(br#"{"result":[{"number":"INC1"}]}"#).is_err());

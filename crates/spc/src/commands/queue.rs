@@ -8,18 +8,22 @@ use dialoguer::{FuzzySelect, Select};
 
 use spc_core::actions;
 use spc_core::client::{CurrentUser, ServiceNowClient};
+use spc_core::columns::{ColumnSet, ListColumn};
 use spc_core::credentials::KeyringCredentialStore;
 use spc_core::journal::JournalKind;
 use spc_core::queue::{self, QueueEntry};
 use spc_core::seen::Seen;
 use spc_core::ticket::TicketKind;
 
+use super::row::{ColumnArgs, clean, compact, shorten};
 use super::ticket::{OutputFormat, ShowArgs, Terminal};
 
 #[derive(Debug, Args)]
 pub struct QueueCommand {
     #[command(subcommand)]
     action: Option<QueueAction>,
+    #[command(flatten)]
+    columns: ColumnArgs,
 }
 
 #[derive(Debug, Subcommand)]
@@ -35,13 +39,14 @@ impl QueueCommand {
         {
             bail!("`spc queue work` needs an interactive terminal");
         }
+        let columns = self.columns.resolve(ColumnSet::Tickets)?;
         let client = super::connect(&KeyringCredentialStore::load()?).await?;
         let user = client.current_user().await?;
         match self.action {
-            Some(QueueAction::Work) => work(&client, &user).await,
+            Some(QueueAction::Work) => work(&client, &user, &columns).await,
             None => {
                 let entries = load(&client, &user).await?;
-                println!("{}", format_entries(&entries));
+                println!("{}", format_entries(&entries, &columns));
                 Ok(())
             }
         }
@@ -63,31 +68,36 @@ async fn load(client: &ServiceNowClient, user: &CurrentUser) -> anyhow::Result<V
     .await
 }
 
-fn clean(text: &str) -> String {
-    text.chars()
-        .map(|character| {
-            if character.is_control() {
-                ' '
-            } else {
-                character
-            }
-        })
-        .collect()
-}
-
-fn label(entry: &QueueEntry) -> String {
+/// One line per ticket: number, type and reason, last update, then the other columns.
+fn label(entry: &QueueEntry, columns: &[ListColumn]) -> String {
     let summary = &entry.ticket.summary;
-    format!(
-        "{} [{}] {} · {} · {}",
-        clean(&summary.number),
-        entry.ticket.kind.noun(),
-        entry.attention.column(),
-        clean(&summary.tracking.updated_on),
-        clean(&summary.short_description)
-    )
+    let kind = entry.ticket.kind;
+    let mut label = clean(&summary.number);
+    if columns.contains(&ListColumn::Type) {
+        label.push_str(&format!(" [{}]", kind.noun()));
+    }
+    if columns.contains(&ListColumn::Attention) {
+        label.push_str(&format!(" {}", entry.attention.column()));
+    }
+    let values = columns
+        .iter()
+        .filter(|column| {
+            !matches!(
+                column,
+                ListColumn::Number | ListColumn::Type | ListColumn::Attention
+            )
+        })
+        .map(|column| compact(*column, kind, summary));
+    for value in std::iter::once(clean(&summary.tracking.updated_on)).chain(values) {
+        if !value.is_empty() {
+            label.push_str(" · ");
+            label.push_str(&value);
+        }
+    }
+    label
 }
 
-fn format_entries(entries: &[QueueEntry]) -> String {
+fn format_entries(entries: &[QueueEntry], columns: &[ListColumn]) -> String {
     if entries.is_empty() {
         return "Queue is empty.".to_owned();
     }
@@ -95,7 +105,7 @@ fn format_entries(entries: &[QueueEntry]) -> String {
         "Queue (oldest update first; {} tickets):",
         entries.len()
     )];
-    lines.extend(entries.iter().map(label));
+    lines.extend(entries.iter().map(|entry| label(entry, columns)));
     lines.join("\n")
 }
 
@@ -160,7 +170,11 @@ impl WorkAction {
     }
 }
 
-async fn work(client: &ServiceNowClient, user: &CurrentUser) -> anyhow::Result<()> {
+async fn work(
+    client: &ServiceNowClient,
+    user: &CurrentUser,
+    columns: &[ListColumn],
+) -> anyhow::Result<()> {
     loop {
         let entries = load(client, user).await?;
         if entries.is_empty() {
@@ -175,7 +189,12 @@ async fn work(client: &ServiceNowClient, user: &CurrentUser) -> anyhow::Result<(
                 _ => return Ok(()),
             }
         }
-        let mut labels: Vec<_> = entries.iter().map(label).collect();
+        // Longer labels would wrap and break the redrawing of the picker.
+        let max_width = crossterm::terminal::size().map_or(100, |(width, _)| usize::from(width));
+        let mut labels: Vec<_> = entries
+            .iter()
+            .map(|entry| shorten(&label(entry, columns), max_width.saturating_sub(4)))
+            .collect();
         labels.push("Refresh".to_owned());
         labels.push("Exit".to_owned());
         let choice = FuzzySelect::new()
@@ -246,11 +265,11 @@ mod tests {
             ),
             attention: Attention::New,
         }];
-        let output = format_entries(&entries);
-        assert!(output.contains("\nINC001 [incident] New"));
+        let output = format_entries(&entries, &ColumnSet::Tickets.default_columns());
+        assert!(output.contains("\nINC001 [incident] New · Printer broken"));
         assert!(!output.contains("\n  1."));
         assert!(!output.contains("pick a number"));
-        assert_eq!(format_entries(&[]), "Queue is empty.");
+        assert_eq!(format_entries(&[], &[]), "Queue is empty.");
     }
 
     #[test]

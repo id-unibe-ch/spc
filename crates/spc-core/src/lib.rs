@@ -9,6 +9,7 @@ pub mod attention;
 pub mod categorization;
 pub mod change;
 pub mod client;
+pub mod columns;
 pub mod config;
 pub mod creation;
 pub mod credentials;

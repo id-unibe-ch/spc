@@ -73,6 +73,8 @@ fn run_gui() {
             commands::login_portal,
             commands::logout,
             commands::sources,
+            commands::columns,
+            commands::save_columns,
             commands::list_page,
             commands::load_detail,
             commands::render_detail,

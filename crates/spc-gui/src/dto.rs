@@ -1,11 +1,14 @@
 //! Serializable shapes exchanged with the frontend.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use spc_core::attachments::Attachment;
 use spc_core::attention::Attention;
+use spc_core::columns::{ColumnSet, Columns, ListColumn};
 use spc_core::images::ImageRef;
-use spc_core::presentation::{attachment_label, image_label, reference};
+use spc_core::presentation::{attachment_label, image_label};
 use spc_core::query::{Column, Sort};
 use spc_core::saved_lists::{Source, SourceKind};
 use spc_core::ticket::{ListedTicket, TicketKind, TicketSummary};
@@ -175,20 +178,53 @@ pub struct ListParams {
 }
 
 #[derive(Debug, Serialize)]
+pub struct ColumnInfo {
+    pub id: &'static str,
+    pub label: &'static str,
+}
+
+/// The columns a list kind offers, and which of them are shown, in display order.
+#[derive(Debug, Serialize)]
+pub struct ColumnSetInfo {
+    pub available: Vec<ColumnInfo>,
+    pub shown: Vec<&'static str>,
+    pub defaults: Vec<&'static str>,
+}
+
+impl ColumnSetInfo {
+    pub fn new(set: ColumnSet, columns: &Columns) -> Self {
+        let ids = |columns: &[ListColumn]| columns.iter().map(|column| column.id()).collect();
+        Self {
+            available: set
+                .available()
+                .iter()
+                .map(|column| ColumnInfo {
+                    id: column.id(),
+                    label: column.label(),
+                })
+                .collect(),
+            shown: ids(columns.get(set)),
+            defaults: ids(&set.default_columns()),
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct ColumnSettings {
+    pub tickets: ColumnSetInfo,
+    pub outages: ColumnSetInfo,
+    pub warning: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Row {
     pub kind: &'static str,
     pub number: String,
     pub short_description: String,
     pub state: String,
-    pub priority: String,
-    pub assignment_group: String,
-    pub assigned_to: String,
-    /// Outage columns.
-    pub outage_type: String,
-    pub begin: String,
-    pub end: String,
-    pub configuration_item: String,
+    /// List cell texts by column id.
+    pub cells: BTreeMap<&'static str, String>,
     pub attention: Option<AttentionInfo>,
 }
 
@@ -207,13 +243,12 @@ impl Row {
             number: summary.number.clone(),
             short_description: summary.short_description.clone(),
             state: summary.state.clone(),
-            priority: summary.priority.clone(),
-            assignment_group: reference(&summary.assignment_group, ""),
-            assigned_to: reference(&summary.assigned_to, ""),
-            outage_type: summary.outage.outage_type.clone(),
-            begin: summary.outage.begin.clone(),
-            end: summary.outage.end.clone(),
-            configuration_item: reference(&summary.cmdb_ci, ""),
+            cells: ColumnSet::of(Some(kind))
+                .available()
+                .iter()
+                .chain(ColumnSet::Tickets.available())
+                .map(|column| (column.id(), column.text(kind, summary)))
+                .collect(),
             attention: attention.map(AttentionInfo::from),
         }
     }
@@ -350,5 +385,31 @@ mod tests {
         assert!(!task.create, "tasks are created from their parent");
         let outage = KindInfo::new(TicketKind::Outage);
         assert_eq!(outage.sort_columns, ["number", "short_description"]);
+    }
+
+    #[test]
+    fn rows_expose_external_requester_and_raw_creators_by_column_id() {
+        let summary = serde_json::from_value(serde_json::json!({
+            "number": "INC0001",
+            "caller_id": { "display_value": "Extern " },
+            "u_affected_user_email": "sender@example.org",
+            "opened_by": { "display_value": "Agent" },
+            "sys_created_by": "guest"
+        }))
+        .unwrap();
+        let row = Row::from_summary(TicketKind::Incident, &summary, None);
+        assert_eq!(row.cells["requester"], "sender@example.org");
+        assert_eq!(row.cells["caller"], "Extern ");
+        assert_eq!(row.cells["opened-by"], "Agent");
+        assert_eq!(row.cells["created-by"], "guest");
+        let summary = serde_json::from_value(serde_json::json!({
+            "number": "OUT0001",
+            "outage_type": "Degradation",
+            "begin": "2026-01-01 10:00:00"
+        }))
+        .unwrap();
+        let row = Row::from_summary(TicketKind::Outage, &summary, None);
+        assert_eq!(row.cells["type"], "Degradation");
+        assert_eq!(row.cells["begin"], "2026-01-01 10:00:00");
     }
 }

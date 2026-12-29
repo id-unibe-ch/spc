@@ -1,11 +1,13 @@
 //! Settings read from `spc/config.toml` in the XDG config directory (shared with the TUI theme).
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 
+use crate::columns::{ColumnSet, Columns};
 use crate::ticket::TicketKind;
 
 const DEFAULT_POLL_INTERVAL: u64 = 60;
@@ -83,6 +85,87 @@ struct File {
     update: UpdateConfig,
     ui: UiConfig,
     debug: DebugSection,
+    columns: ColumnsSection,
+}
+
+/// `[columns]`: the list columns of every front end, in display order.
+#[derive(Debug, Default, Deserialize, Serialize)]
+#[serde(default)]
+struct ColumnsSection {
+    tickets: Option<Vec<String>>,
+    outages: Option<Vec<String>>,
+}
+
+impl Columns {
+    pub fn load() -> anyhow::Result<Self> {
+        Self::load_from(&path()?)
+    }
+
+    fn load_from(path: &Path) -> anyhow::Result<Self> {
+        let section = load_file(path)?.columns;
+        let mut columns = Self::default();
+        for (set, names) in [
+            (ColumnSet::Tickets, section.tickets),
+            (ColumnSet::Outages, section.outages),
+        ] {
+            if let Some(names) = names {
+                columns.set(
+                    set,
+                    set.parse(&names)
+                        .with_context(|| format!("invalid columns.{}", set.key()))?,
+                );
+            }
+        }
+        Ok(columns)
+    }
+
+    /// Writes the columns of `set` to `config.toml`, keeping every other setting and comment.
+    pub fn save(&self, set: ColumnSet) -> anyhow::Result<()> {
+        self.save_to(&path()?, set)
+    }
+
+    fn save_to(&self, path: &Path, set: ColumnSet) -> anyhow::Result<()> {
+        let context = || format!("could not save the columns to {}", path.display());
+        // Write through a symlinked configuration instead of replacing the link.
+        let target = match std::fs::canonicalize(path) {
+            Ok(target) => target,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => path.to_owned(),
+            Err(error) => return Err(error).with_context(context),
+        };
+        let permissions = match std::fs::metadata(&target) {
+            Ok(metadata) => Some(metadata.permissions()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error).with_context(context),
+        };
+        if permissions.as_ref().is_some_and(|p| p.readonly()) {
+            bail!("{}: the file is read-only", context());
+        }
+        let text = match permissions {
+            Some(_) => std::fs::read_to_string(&target).with_context(context)?,
+            None => String::new(),
+        };
+        let mut document: toml_edit::DocumentMut = text.parse().with_context(context)?;
+        let names: toml_edit::Array = self.get(set).iter().map(|column| column.id()).collect();
+        document
+            .entry("columns")
+            .or_insert_with(toml_edit::table)
+            .as_table_like_mut()
+            .with_context(|| format!("{}: `columns` is not a table", context()))?
+            .insert(set.key(), toml_edit::value(names));
+
+        let directory = target.parent().with_context(context)?;
+        std::fs::create_dir_all(directory).with_context(context)?;
+        let mut file = tempfile::NamedTempFile::new_in(directory).with_context(context)?;
+        file.write_all(document.to_string().as_bytes())
+            .with_context(context)?;
+        if let Some(permissions) = permissions {
+            file.as_file()
+                .set_permissions(permissions)
+                .with_context(context)?;
+        }
+        file.persist(&target).with_context(context)?;
+        Ok(())
+    }
 }
 
 /// `[ui]`: behavior of `spc ui`.
@@ -266,6 +349,60 @@ mod tests {
         assert!(load_file(&path).unwrap().ui.start_daemon);
         std::fs::write(&path, "[ui]\nstart_daemon = false\n").unwrap();
         assert!(!load_file(&path).unwrap().ui.start_daemon);
+    }
+
+    #[test]
+    fn columns_are_saved_without_losing_other_settings() {
+        use crate::columns::ListColumn;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        assert_eq!(Columns::load_from(&path).unwrap(), Columns::default());
+        std::fs::write(&path, "# mine\n[theme]\naccent = \"red\" # keep\n").unwrap();
+        let columns = Columns {
+            tickets: vec![ListColumn::Number, ListColumn::Requester],
+            ..Columns::default()
+        };
+        columns.save_to(&path, ColumnSet::Tickets).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.starts_with("# mine\n[theme]\naccent = \"red\" # keep\n"));
+        assert!(!text.contains("outages"));
+        assert_eq!(Columns::load_from(&path).unwrap(), columns);
+
+        let columns = Columns {
+            outages: vec![ListColumn::Number, ListColumn::Begin],
+            ..columns
+        };
+        columns.save_to(&path, ColumnSet::Outages).unwrap();
+        assert_eq!(Columns::load_from(&path).unwrap(), columns);
+
+        std::fs::write(&path, "[columns]\ntickets = [\"nope\"]\n").unwrap();
+        assert!(Columns::load_from(&path).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn column_saves_follow_symlinks_and_refuse_read_only_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("managed.toml");
+        let path = dir.path().join("config.toml");
+        std::fs::write(&target, "# managed\n").unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        let columns = Columns::default();
+        columns.save_to(&path, ColumnSet::Tickets).unwrap();
+        assert!(path.is_symlink());
+        assert!(
+            std::fs::read_to_string(&target)
+                .unwrap()
+                .contains("[columns]")
+        );
+
+        let original = std::fs::read_to_string(&target).unwrap();
+        let mut permissions = std::fs::metadata(&target).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&target, permissions).unwrap();
+        assert!(columns.save_to(&path, ColumnSet::Outages).is_err());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), original);
     }
 
     #[test]

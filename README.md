@@ -132,6 +132,10 @@ error = "red"
 selection_foreground = "white"
 selection_background = "#303030"
 
+[columns]
+tickets = ["number", "type", "attention", "priority", "state", "requester", "assignment-group", "assigned-to", "short-description"]
+outages = ["number", "attention", "type", "begin", "end", "configuration-item", "short-description"]
+
 [debug]
 http_log_file = "/path/to/spc-http.log"
 
@@ -159,6 +163,38 @@ Theme colors accept terminal color names or `#RRGGBB`. `http_log_file` is
 optional and intended for troubleshooting. The daemon watches the listed ticket
 types and sends the selected notifications; `poll_interval` controls its
 periodic checks. Remove an option to use its default.
+
+### List columns
+
+The `[columns]` settings above choose the visible columns and their order across
+CLI, TUI, GUI, `status`, and `queue`. `number` is always kept. `type` is shown
+only in mixed lists and for outages.
+
+**Requester** shows the incident's caller or the case's affected user, using the
+external sender's email or name instead of **Extern** when available. Other
+ticket types show who opened them. Optional raw columns are `caller`,
+`opened-by` (display name), and `created-by` (ServiceNow username).
+
+Override the configured columns for one CLI invocation:
+
+```sh
+spc incident list --columns number,requester,short-description
+spc case list --columns number,opened-by,created-by,short-description
+spc status --columns number,requester,short-description
+spc queue --columns number,type,attention,requester,short-description
+spc outage list --columns number,begin,end,short-description
+```
+
+`--format json` keeps all fields regardless of visible columns. Compact
+`status` rows keep the number and description first, omit redundant assignments,
+and show only extra columns that fit; `queue` keeps its number, type, attention,
+and update time before the other selected columns.
+
+In the TUI, press `V`: Space toggles a column, `J`/`K` moves it, `r` restores
+defaults, Enter saves, and Esc cancels. In the GUI, click **Columns…**, press
+`V`, or right-click a column header; use checkboxes and up/down buttons.
+Both dialogs save to `config.toml` without replacing other settings or comments.
+If the file is read-only, changes apply for the session and a warning is shown.
 
 ### TUI
 
@@ -555,6 +591,16 @@ spc change --help
 spc change-task --help
 spc problem --help
 spc outage --help
+```
+
+## Development Environment
+
+Run `devenv shell` for Rust, Node.js (GUI syntax checks), git hooks, and
+WebKitGTK on Linux. The GUI has no frontend build step.
+
+```sh
+devenv shell -- cargo test --locked
+devenv shell -- sh -c 'for f in crates/spc-gui/ui/js/*.js; do node --check "$f" || exit 1; done'
 ```
 
 ## Made with AI

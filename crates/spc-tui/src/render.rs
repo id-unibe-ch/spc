@@ -12,18 +12,20 @@ use ratatui_image::Image;
 
 use super::app::{App, BUILTIN_SOURCE_COUNT, Focus, ImageViewer, Modal, kind_label};
 use super::bridge::Note;
+use super::columns::ColumnDialog;
 use super::create::{CreateDialog, Row as CreateRow};
 use super::detail;
 use super::filter::{self, EMPTY_LABEL, FilterDialog, Row as FilterRow};
 use super::picker::Picker;
 use super::theme::Theme;
 use spc_core::attention::Attention;
+use spc_core::columns::ListColumn;
 use spc_core::creation::CreateField;
 use spc_core::images::ImageRef;
 use spc_core::presentation::image_label;
 use spc_core::query::{Column, Filter, FilterKind};
 use spc_core::saved_lists::SourceKind;
-use spc_core::ticket::{Reference, TicketKind};
+use spc_core::ticket::TicketKind;
 
 pub fn image_title(index: usize, image: &ImageRef) -> String {
     image_label(index + 1, image)
@@ -36,6 +38,7 @@ const KEY_HELP: &[(&str, &str)] = &[
     ("r", "reload the list"),
     ("f", "filter (ticket type on mixed lists)"),
     ("s", "sort the list"),
+    ("V", "choose and order the list columns"),
     ("/", "full-text search"),
     ("u", "next ticket needing attention"),
     (
@@ -136,13 +139,6 @@ fn draw_kinds(frame: &mut Frame, app: &App, area: Rect, theme: &Theme) {
     frame.render_stateful_widget(list, area, &mut state);
 }
 
-fn reference(reference: &Option<Reference>) -> String {
-    reference
-        .as_ref()
-        .map(|reference| reference.display_value.clone())
-        .unwrap_or_default()
-}
-
 fn draw_list(frame: &mut Frame, app: &mut App, area: Rect, theme: &Theme) {
     let focused = app.focus == Focus::List;
     let markers: Vec<Option<Attention>> = app.lists[app.kind]
@@ -207,42 +203,18 @@ fn draw_list(frame: &mut Frame, app: &mut App, area: Rect, theme: &Theme) {
         return;
     }
 
-    let mixed = matches!(source.kind, SourceKind::Mixed | SourceKind::Queue);
-    let outage = source.kind == SourceKind::Single(TicketKind::Outage);
-    let mut headers: Vec<Cell> = if outage {
-        [
-            "Number",
-            "Type",
-            "Begin",
-            "End",
-            "Configuration item",
-            "Short description",
-        ]
-        .into_iter()
-        .map(|label| Cell::from(label).bold())
-        .collect()
-    } else {
-        Column::ALL
-            .iter()
-            .map(|column| Cell::from(column.label()).bold())
-            .collect()
-    };
-    if mixed {
-        headers.insert(1, Cell::from("Type").bold());
-    }
-    // The attention marker follows State, or Number for outages without a state.
-    let marker_index = if outage {
-        1
-    } else {
-        Column::ALL
-            .iter()
-            .position(|column| *column == Column::State)
-            .map_or(0, |index| index + 1 + usize::from(mixed))
-    };
-    headers.insert(marker_index, Cell::from(""));
-    let header = Row::new(headers);
+    let columns = app.columns.visible(match source.kind {
+        SourceKind::Single(kind) => Some(kind),
+        SourceKind::Mixed | SourceKind::Queue | SourceKind::Unsupported => None,
+    });
+    let header = Row::new(columns.iter().map(|column| {
+        // The attention marker is one cell wide.
+        match column {
+            ListColumn::Attention => Cell::from(""),
+            column => Cell::from(column.label()).bold(),
+        }
+    }));
     let rows = list.rows.iter().zip(markers).map(|(row, attention)| {
-        let summary = &row.summary;
         let marker = match attention {
             Some(attention @ Attention::Reply) => Span::styled(
                 attention.marker(),
@@ -257,54 +229,22 @@ fn draw_list(frame: &mut Frame, app: &mut App, area: Rect, theme: &Theme) {
             Some(attention) => Span::raw(attention.marker()),
             None => Span::raw(""),
         };
-        let mut cells = if outage {
-            vec![
-                Cell::from(summary.number.clone()),
-                Cell::from(summary.outage.outage_type.clone()),
-                Cell::from(summary.outage.begin.clone()),
-                Cell::from(summary.outage.end.clone()),
-                Cell::from(reference(&summary.cmdb_ci)),
-                Cell::from(summary.short_description.clone()),
-            ]
-        } else {
-            vec![
-                Cell::from(summary.number.clone()),
-                Cell::from(summary.short_description.clone()),
-                Cell::from(summary.state.clone()),
-                Cell::from(summary.priority.clone()),
-                Cell::from(reference(&summary.assignment_group)),
-                Cell::from(reference(&summary.assigned_to)),
-            ]
-        };
-        if mixed {
-            cells.insert(1, Cell::from(row.kind.noun()));
-        }
-        cells.insert(marker_index, Cell::from(marker));
-        Row::new(cells)
+        Row::new(columns.iter().map(|column| match column {
+            ListColumn::Attention => Cell::from(marker.clone()),
+            column => Cell::from(column.text(row.kind, &row.summary)),
+        }))
     });
-    let mut widths = if outage {
-        vec![
-            Constraint::Length(12),
-            Constraint::Length(12),
-            Constraint::Length(19),
-            Constraint::Length(19),
-            Constraint::Fill(2),
-            Constraint::Fill(3),
-        ]
-    } else {
-        vec![
-            Constraint::Length(12),
-            Constraint::Fill(3),
-            Constraint::Length(11),
-            Constraint::Length(12),
-            Constraint::Fill(2),
-            Constraint::Fill(2),
-        ]
-    };
-    if mixed {
-        widths.insert(1, Constraint::Length(11));
-    }
-    widths.insert(marker_index, Constraint::Length(1));
+    let widths = columns.iter().map(|column| match column {
+        ListColumn::Number | ListColumn::Priority => Constraint::Length(12),
+        ListColumn::Type if source.kind == SourceKind::Single(TicketKind::Outage) => {
+            Constraint::Length(12)
+        }
+        ListColumn::Type | ListColumn::State => Constraint::Length(11),
+        ListColumn::Attention => Constraint::Length(1),
+        ListColumn::Begin | ListColumn::End => Constraint::Length(19),
+        ListColumn::ShortDescription => Constraint::Fill(3),
+        _ => Constraint::Fill(2),
+    });
     let highlight = if focused {
         theme.selected_style(true)
     } else {
@@ -467,6 +407,7 @@ fn draw_modal(frame: &mut Frame, app: &mut App, theme: &Theme) {
         | Modal::Pick { picker, .. } => {
             draw_picker(frame, picker, area, theme);
         }
+        Modal::Columns(dialog) => draw_columns(frame, dialog, area, theme),
         Modal::Filter(dialog) => draw_filter(frame, dialog, area, theme),
         Modal::Create(dialog) => draw_create(frame, dialog, area, theme),
         Modal::Confirm {
@@ -548,6 +489,28 @@ fn draw_viewer(frame: &mut Frame, viewer: &mut ImageViewer, area: Rect, theme: &
         }
         _ => frame.render_widget(Paragraph::new("Loading image…".dim()), inner),
     }
+}
+
+fn draw_columns(frame: &mut Frame, dialog: &ColumnDialog, area: Rect, theme: &Theme) {
+    let rect = popup(area, 60, dialog.rows.len() as u16 + 2);
+    frame.render_widget(Clear, rect);
+    let items: Vec<ListItem> = dialog
+        .rows
+        .iter()
+        .map(|(column, shown)| {
+            let mark = if *shown { "[x]" } else { "[ ]" };
+            ListItem::new(format!("{mark} {}", column.label()))
+        })
+        .collect();
+    let mut state = ListState::default().with_selected(Some(dialog.cursor));
+    let list = List::new(items)
+        .block(
+            Block::bordered()
+                .title(" Columns ")
+                .title_bottom(" Space toggle · J/K move · r reset · Enter save "),
+        )
+        .highlight_style(theme.selected_style(true));
+    frame.render_stateful_widget(list, rect, &mut state);
 }
 
 fn draw_picker(frame: &mut Frame, picker: &Picker, area: Rect, theme: &Theme) {
@@ -835,6 +798,17 @@ mod tests {
         ] {
             assert!(text.contains(expected), "{expected} missing in\n{text}");
         }
+
+        let defaults = app.columns.clone();
+        app.columns.tickets = vec![ListColumn::Number, ListColumn::ShortDescription];
+        terminal
+            .draw(|frame| draw(frame, &mut app, &theme))
+            .unwrap();
+        let text = screen(&terminal);
+        assert!(text.contains("Printer jam"));
+        assert!(!text.contains("Desk"), "{text}");
+        assert!(!text.contains("Priority"), "{text}");
+        app.columns = defaults;
 
         app.handle(crate::Message::MyListsLoaded(Ok(vec![
             SavedList {
