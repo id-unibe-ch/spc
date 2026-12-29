@@ -310,7 +310,7 @@ pub struct ListQuery {
     pub filters: BTreeMap<Column, Filter>,
     /// Additional AND-combined conditions, e.g. from the CLI filter language.
     pub conditions: Vec<Condition>,
-    /// Only available for a saved list on the shared task table; None means both supported types.
+    /// Only available for a saved list on the shared task table; None includes all classes.
     pub ticket_type: Option<TicketKind>,
     /// Full-text search over the table's text index.
     pub search: Option<String>,

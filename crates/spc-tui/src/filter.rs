@@ -39,6 +39,7 @@ pub struct FilterDialog {
     query: ListQuery,
     mixed: bool,
     kind: Option<TicketKind>,
+    generic: bool,
     pub cursor: usize,
     /// Inline editor for the text filter under the cursor.
     pub editing: Option<TextInput>,
@@ -56,10 +57,17 @@ impl FilterDialog {
             query: query.clone(),
             mixed,
             kind,
+            generic: false,
             cursor: 0,
             editing: None,
             multi: None,
         }
+    }
+
+    pub fn for_generic(query: &ListQuery) -> Self {
+        let mut dialog = Self::for_kind(query, false, None);
+        dialog.generic = true;
+        dialog
     }
 
     pub fn rows(&self) -> Vec<Row> {
@@ -67,7 +75,7 @@ impl FilterDialog {
         if self.mixed {
             rows.push(Row::TicketType);
         }
-        if self.kind != Some(TicketKind::Outage) {
+        if self.kind != Some(TicketKind::Outage) && !self.generic {
             rows.push(Row::Attention);
         }
         let columns = if self.kind == Some(TicketKind::Outage) {
@@ -229,7 +237,6 @@ impl FilterDialog {
                     FilterOutcome::None
                 }
                 Row::Attention => {
-                    // Only one value: saved lists cannot combine local alternatives with OR.
                     self.query.attention = match self.query.attention {
                         None => Some(Attention::Reply),
                         Some(Attention::Reply) => Some(Attention::ResolvedReply),

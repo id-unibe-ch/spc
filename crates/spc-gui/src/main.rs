@@ -77,6 +77,7 @@ fn run_gui() {
             commands::save_columns,
             commands::list_page,
             commands::load_detail,
+            commands::load_generic_detail,
             commands::render_detail,
             commands::open_image,
             commands::open_attachment,

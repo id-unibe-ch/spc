@@ -255,6 +255,7 @@ table.list td {
 table.list tbody tr { cursor: pointer; }
 table.list tbody tr:hover { background: var(--hover); }
 table.list tbody tr.selected { background: var(--selected); }
+table.list tbody tr.group-heading { cursor: default; color: var(--accent); font-weight: bold; }
 table.list td.marker { width: 26px; text-align: center; padding: 0; }
 table.list th.marker { width: 26px; }
 .list-status { padding: 10px; text-align: center; color: var(--muted); }

@@ -10,8 +10,8 @@ use spc_core::columns::{ColumnSet, Columns, ListColumn};
 use spc_core::images::ImageRef;
 use spc_core::presentation::{attachment_label, image_label};
 use spc_core::query::{Column, Sort};
-use spc_core::saved_lists::{Source, SourceKind};
-use spc_core::ticket::{ListedTicket, TicketKind, TicketSummary};
+use spc_core::saved_lists::{GenericRecord, Source, SourceKind};
+use spc_core::ticket::{GroupValue, ListedTicket, TicketKind, TicketSummary};
 
 /// Ticket kinds by their CLI command name (`incident`, `case`, `task`, …).
 pub fn kind_id(kind: TicketKind) -> &'static str {
@@ -101,7 +101,7 @@ pub struct SourceInfo {
     pub index: usize,
     pub key: String,
     pub label: String,
-    /// `single`, `mixed`, `queue`, or `unsupported`.
+    /// `single`, `mixed`, `queue`, `generic`, or `unsupported`.
     pub source: &'static str,
     pub kind: Option<&'static str>,
     pub saved: bool,
@@ -116,6 +116,7 @@ impl SourceInfo {
             SourceKind::Single(kind) => ("single", Some(kind_id(kind))),
             SourceKind::Mixed => ("mixed", None),
             SourceKind::Queue => ("queue", None),
+            SourceKind::Generic => ("generic", None),
             SourceKind::Unsupported => ("unsupported", None),
         };
         let sort = source
@@ -235,11 +236,16 @@ pub struct Row {
     /// List cell texts by column id.
     pub cells: BTreeMap<&'static str, String>,
     pub attention: Option<AttentionInfo>,
+    pub groups: Vec<GroupValue>,
+    pub table: Option<String>,
+    pub sys_id: Option<String>,
 }
 
 impl Row {
     pub fn new(ticket: &ListedTicket, attention: Option<Attention>) -> Self {
-        Self::from_summary(ticket.kind, &ticket.summary, attention)
+        let mut row = Self::from_summary(ticket.kind, &ticket.summary, attention);
+        row.groups.clone_from(&ticket.groups);
+        row
     }
 
     pub fn from_summary(
@@ -259,6 +265,37 @@ impl Row {
                 .map(|column| (column.id(), column.text(kind, summary)))
                 .collect(),
             attention: attention.map(AttentionInfo::from),
+            groups: Vec::new(),
+            table: None,
+            sys_id: None,
+        }
+    }
+
+    pub fn generic(record: &GenericRecord) -> Self {
+        let mut cells = BTreeMap::new();
+        for column in ColumnSet::Tickets.available() {
+            let value = match column.id() {
+                "number" => record.label().to_owned(),
+                "short-description" => record.description().to_owned(),
+                "type" => record.table.clone(),
+                id => record
+                    .values
+                    .get(&id.replace('-', "_"))
+                    .cloned()
+                    .unwrap_or_default(),
+            };
+            cells.insert(column.id(), value);
+        }
+        Self {
+            kind: "generic",
+            number: record.label().to_owned(),
+            short_description: record.description().to_owned(),
+            state: record.values.get("state").cloned().unwrap_or_default(),
+            cells,
+            attention: None,
+            groups: record.groups.clone(),
+            table: Some(record.table.clone()),
+            sys_id: Some(record.sys_id.clone()),
         }
     }
 }
@@ -404,6 +441,29 @@ mod tests {
             SourceInfo::new(1, &first).key,
             SourceInfo::new(4, &renamed).key
         );
+    }
+
+    #[test]
+    fn generic_row_exposes_read_only_identity_and_grouping() {
+        let record = GenericRecord {
+            table: "sysapproval_approver".into(),
+            sys_id: "0123456789abcdef0123456789abcdef".into(),
+            values: BTreeMap::from([
+                ("sysapproval".into(), "CHG001".into()),
+                ("state".into(), "Requested".into()),
+            ]),
+            groups: vec![GroupValue {
+                field: "state".into(),
+                value: "requested".into(),
+                display: "Requested".into(),
+            }],
+        };
+        let row = Row::generic(&record);
+        assert_eq!(row.kind, "generic");
+        assert_eq!(row.table.as_deref(), Some("sysapproval_approver"));
+        assert_eq!(row.sys_id.as_deref(), Some(record.sys_id.as_str()));
+        assert_eq!(row.cells["short-description"], "CHG001");
+        assert_eq!(row.groups[0].value, "requested");
     }
 
     #[test]

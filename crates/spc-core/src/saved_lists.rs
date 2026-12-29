@@ -1,8 +1,12 @@
+use std::collections::BTreeMap;
+
 use anyhow::{Context, bail};
 use serde_json::Value;
 
 use crate::query::{Column, ListQuery, Sort};
-use crate::ticket::{ListedTicket, TicketKind, TicketSummary, normalize_record_for_kind};
+use crate::ticket::{
+    GroupValue, ListedTicket, TicketKind, TicketSummary, normalize_record_for_kind,
+};
 
 #[derive(Clone, Debug)]
 pub struct SavedList {
@@ -25,7 +29,69 @@ pub enum SourceKind {
     Single(TicketKind),
     Mixed,
     Queue,
+    Generic,
     Unsupported,
+}
+
+pub fn valid_identifier(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+}
+
+#[derive(Clone, Debug)]
+pub struct GenericRecord {
+    pub table: String,
+    pub sys_id: String,
+    pub values: BTreeMap<String, String>,
+    pub groups: Vec<GroupValue>,
+}
+
+impl GenericRecord {
+    pub fn label(&self) -> &str {
+        self.values
+            .get("number")
+            .filter(|value| !value.is_empty())
+            .map_or(&self.sys_id, String::as_str)
+    }
+
+    pub fn description(&self) -> &str {
+        ["short_description", "name", "title", "sysapproval"]
+            .into_iter()
+            .filter_map(|field| self.values.get(field))
+            .find(|value| !value.is_empty())
+            .map_or("", String::as_str)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum ListEntry {
+    Ticket(Box<ListedTicket>),
+    Generic(GenericRecord),
+}
+
+impl ListEntry {
+    pub fn ticket(&self) -> Option<&ListedTicket> {
+        match self {
+            Self::Ticket(ticket) => Some(ticket.as_ref()),
+            Self::Generic(_) => None,
+        }
+    }
+
+    pub fn groups(&self) -> &[GroupValue] {
+        match self {
+            Self::Ticket(ticket) => &ticket.groups,
+            Self::Generic(record) => &record.groups,
+        }
+    }
+}
+
+impl From<ListedTicket> for ListEntry {
+    fn from(ticket: ListedTicket) -> Self {
+        Self::Ticket(Box::new(ticket))
+    }
 }
 
 impl Source {
@@ -48,9 +114,16 @@ impl Source {
     pub fn from_saved(saved: SavedList) -> Self {
         let kind = match saved.table.as_str() {
             "task" => SourceKind::Mixed,
-            table => {
-                TicketKind::from_table(table).map_or(SourceKind::Unsupported, SourceKind::Single)
-            }
+            table => TicketKind::from_table(table).map_or_else(
+                || {
+                    if valid_identifier(table) {
+                        SourceKind::Generic
+                    } else {
+                        SourceKind::Unsupported
+                    }
+                },
+                SourceKind::Single,
+            ),
         };
         let label = if kind == SourceKind::Unsupported {
             format!("{} ({})", saved.title.trim(), saved.table)
@@ -114,13 +187,20 @@ pub fn sort_by_title(lists: &mut [SavedList]) {
     });
 }
 
+fn terms(expression: &str) -> Vec<&str> {
+    expression
+        .split('^')
+        .filter(|term| !term.is_empty())
+        .collect()
+}
+
 fn split_branches(expression: &str, ordering: &mut Vec<String>) -> anyhow::Result<Vec<String>> {
     if expression.contains("^^") {
-        bail!("saved list contains escaped carets that cannot be safely refined");
+        bail!("saved list contains ambiguous consecutive carets");
     }
     let mut branches = vec![String::new()];
     let mut ended = false;
-    for term in expression.split('^').filter(|term| !term.is_empty()) {
+    for term in terms(expression) {
         if term == "EQ" {
             ended = true;
         } else if term.starts_with("ORDERBY") {
@@ -161,14 +241,38 @@ impl SavedList {
     pub fn grouped(&self) -> bool {
         [&self.fixed_query, &self.condition]
             .into_iter()
-            .flat_map(|expression| expression.split('^'))
+            .flat_map(|expression| terms(expression))
             .any(|term| term.starts_with("GROUPBY"))
     }
 
+    pub fn group_fields(&self) -> anyhow::Result<Vec<String>> {
+        let mut fields = Vec::new();
+        for expression in [&self.fixed_query, &self.condition] {
+            if expression.contains("^^") {
+                bail!("saved list contains ambiguous consecutive carets");
+            }
+            for term in terms(expression) {
+                if let Some(field) = term.strip_prefix("GROUPBY") {
+                    if field.is_empty()
+                        || !field.split('.').all(|part| {
+                            !part.is_empty()
+                                && part.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                        })
+                    {
+                        bail!("saved list has an invalid grouping field");
+                    }
+                    if !fields.iter().any(|existing| existing == field) {
+                        fields.push(field.to_owned());
+                    }
+                }
+            }
+        }
+        Ok(fields)
+    }
+
     pub fn initial_sort(&self) -> Option<Sort> {
-        let term = self
-            .condition
-            .split('^')
+        let term = terms(&self.condition)
+            .into_iter()
             .find(|term| term.starts_with("ORDERBY"))?;
         let (descending, field) = if let Some(field) = term.strip_prefix("ORDERBYDESC") {
             (true, field)
@@ -184,9 +288,34 @@ impl SavedList {
     pub fn has_custom_sort(&self) -> bool {
         [&self.fixed_query, &self.condition]
             .into_iter()
-            .flat_map(|expression| expression.split('^'))
+            .flat_map(|expression| terms(expression))
             .any(|term| term.starts_with("ORDERBY"))
             && self.initial_sort().is_none()
+    }
+
+    pub fn has_any_sort(&self) -> bool {
+        [&self.fixed_query, &self.condition]
+            .into_iter()
+            .flat_map(|expression| terms(expression))
+            .any(|term| term.starts_with("ORDERBY"))
+    }
+
+    pub fn sort_fields(&self) -> anyhow::Result<Vec<String>> {
+        let mut fields = Vec::new();
+        for expression in [&self.fixed_query, &self.condition] {
+            for term in terms(expression) {
+                let field = term
+                    .strip_prefix("ORDERBYDESC")
+                    .or_else(|| term.strip_prefix("ORDERBY"));
+                if let Some(field) = field {
+                    if !field.split('.').all(valid_identifier) {
+                        bail!("saved list has an invalid sort field");
+                    }
+                    fields.push(field.to_owned());
+                }
+            }
+        }
+        Ok(fields)
     }
 
     pub fn encode(
@@ -195,7 +324,7 @@ impl SavedList {
         local: &ListQuery,
         override_sort: bool,
     ) -> anyhow::Result<String> {
-        if self.table != "task" && kind.is_none_or(|kind| self.table != kind.table()) {
+        if self.table != "task" && kind.is_some_and(|kind| self.table != kind.table()) {
             bail!("saved list does not match selected ticket type");
         }
         if self.table == "task" && kind.is_some_and(|kind| !TicketKind::TASK_KINDS.contains(&kind))
@@ -225,13 +354,14 @@ impl SavedList {
         }
         let mut refinements = Vec::new();
         if self.table == "task" {
-            refinements.push(match kind {
-                Some(kind) => format!("sys_class_name={}", kind.table()),
-                None => format!(
+            if let Some(kind) = kind {
+                refinements.push(format!("sys_class_name={}", kind.table()));
+            } else if local.attention.is_some() {
+                refinements.push(format!(
                     "sys_class_nameIN{}",
                     TicketKind::TASK_KINDS.map(TicketKind::table).join(",")
-                ),
-            });
+                ));
+            }
         }
 
         let encoded = match kind {
@@ -264,11 +394,16 @@ impl SavedList {
                 branch.push_str(&refinements);
             }
         }
+        let groups = self.group_fields()?;
         let mut terms = vec![branches.join("^NQ")];
+        terms.extend(groups.iter().map(|field| format!("ORDERBY{field}")));
         if !override_sort && !ordering.is_empty() {
             terms.extend(ordering);
         } else {
             terms.push(format!("ORDERBY{local_sort}"));
+        }
+        if !groups.is_empty() {
+            terms.push("ORDERBYsys_id".to_owned());
         }
         Ok(terms
             .into_iter()
@@ -276,6 +411,89 @@ impl SavedList {
             .collect::<Vec<_>>()
             .join("^"))
     }
+}
+
+pub fn generic_record(
+    table: &str,
+    record: &Value,
+    fields: &[String],
+) -> anyhow::Result<GenericRecord> {
+    if !valid_identifier(table) {
+        bail!("invalid saved list table");
+    }
+    let id = field(record, "sys_id")?;
+    if !crate::images::is_valid_sys_id(id) {
+        bail!("record has invalid sys_id");
+    }
+    let mut values = BTreeMap::new();
+    for (name, value) in record.as_object().context("invalid record")? {
+        let value = value
+            .get("display_value")
+            .or_else(|| value.get("value"))
+            .unwrap_or(value);
+        let text = match value {
+            Value::Null => String::new(),
+            Value::String(value) => value.clone(),
+            Value::Bool(value) => value.to_string(),
+            Value::Number(value) => value.to_string(),
+            _ => continue,
+        };
+        values.insert(name.to_owned(), text);
+    }
+    Ok(GenericRecord {
+        table: table.to_owned(),
+        sys_id: id.to_owned(),
+        values,
+        groups: record_groups(record, fields)?,
+    })
+}
+
+pub fn record_groups(record: &Value, fields: &[String]) -> anyhow::Result<Vec<GroupValue>> {
+    fields
+        .iter()
+        .map(|name| {
+            let value = record
+                .get(name)
+                .with_context(|| format!("grouping field {name} is not accessible"))?;
+            let raw = value.get("value").unwrap_or(value);
+            let display = value.get("display_value").unwrap_or(raw);
+            let text = |value: &Value| -> anyhow::Result<String> {
+                match value {
+                    Value::Null => Ok(String::new()),
+                    Value::String(value) => Ok(value.clone()),
+                    Value::Bool(value) => Ok(value.to_string()),
+                    Value::Number(value) => Ok(value.to_string()),
+                    _ => bail!("invalid grouping value for {name}"),
+                }
+            };
+            Ok(GroupValue {
+                field: name.clone(),
+                value: text(raw)?,
+                display: text(display)?,
+            })
+        })
+        .collect()
+}
+
+pub fn apply_groups(
+    body: &[u8],
+    rows: &mut [ListedTicket],
+    fields: &[String],
+) -> anyhow::Result<()> {
+    if fields.is_empty() {
+        return Ok(());
+    }
+    let response: Value = serde_json::from_slice(body).context("invalid grouped list response")?;
+    let records = response["result"]
+        .as_array()
+        .context("grouped list has no result array")?;
+    if records.len() != rows.len() {
+        bail!("grouped list row count changed while parsing");
+    }
+    for (record, row) in records.iter().zip(rows) {
+        row.groups = record_groups(record, fields)?;
+    }
+    Ok(())
 }
 
 pub fn parse_task_rows(body: &[u8]) -> anyhow::Result<Vec<ListedTicket>> {
@@ -320,8 +538,47 @@ mod tests {
         let query = saved.encode(None, &ListQuery::default(), false).unwrap();
         assert_eq!(
             query,
-            "active=true^assigned_toDYNAMICabc^sys_class_nameINincident,sn_customerservice_unibe_case,incident_task,change_request,change_task,problem^ORDERBYDESCnumber"
+            "active=true^assigned_toDYNAMICabc^ORDERBYsys_class_name^ORDERBYDESCnumber^ORDERBYsys_id"
         );
+    }
+
+    #[test]
+    fn groups_keep_raw_values_and_page_boundaries() {
+        let body = br#"{"result":[{"assignment_group":{"value":"a","display_value":"Desk"},"state":{"value":"1","display_value":"New"}},{"assignment_group":{"value":"a","display_value":"Desk"},"state":{"value":"1","display_value":"New"}},{"assignment_group":{"value":"b","display_value":"Desk"},"state":{"value":"","display_value":""}}]}"#;
+        let mut rows =
+            vec![ListedTicket::from_summary(TicketKind::Incident, TicketSummary::default()); 3];
+        apply_groups(
+            body,
+            &mut rows,
+            &["assignment_group".into(), "state".into()],
+        )
+        .unwrap();
+        assert!(crate::ticket::group_heading(&rows[0].groups, None).is_some());
+        assert!(crate::ticket::group_heading(&rows[1].groups, Some(&rows[0].groups)).is_none());
+        assert_eq!(
+            crate::ticket::group_heading(&rows[2].groups, Some(&rows[1].groups)).unwrap(),
+            "assignment group: Desk / state: (empty)"
+        );
+        assert!(apply_groups(body, &mut rows, &["hidden".into()]).is_err());
+    }
+
+    #[test]
+    fn group_sort_precedes_user_sort_and_rejects_bad_fields() {
+        let mut saved = SavedList {
+            sys_id: String::new(),
+            title: "Grouped".into(),
+            table: "incident".into(),
+            condition: "active=true^GROUPBYassignment_group^GROUPBYstate^ORDERBYpriority".into(),
+            fixed_query: String::new(),
+        };
+        assert_eq!(
+            saved
+                .encode(Some(TicketKind::Incident), &ListQuery::default(), true)
+                .unwrap(),
+            "active=true^ORDERBYassignment_group^ORDERBYstate^ORDERBYDESCnumber^ORDERBYsys_id"
+        );
+        saved.condition = "GROUPBYstate,sys_id".into();
+        assert!(saved.group_fields().is_err());
     }
 
     #[test]
@@ -348,7 +605,7 @@ mod tests {
              ^NQassignment_group=group^priority=1^sys_class_name=incident^123TEXTQUERY321=printer^ORDERBYDESCnumber"
         );
         let mut unsafe_saved = saved;
-        unsafe_saved.condition = "short_descriptionLIKEa^^b".into();
+        unsafe_saved.condition = "short_descriptionLIKEa^^NQb^NQshort_descriptionLIKEc".into();
         assert!(unsafe_saved.encode(None, &query, false).is_err());
         unsafe_saved.condition = "RLQUERYtask_ci.task,>=1^ci_item=abc^ENDRLQUERY".into();
         assert!(unsafe_saved.encode(None, &query, false).is_err());
@@ -375,7 +632,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_my_lists_and_disables_other_tables() {
+    fn parses_my_lists_and_enables_other_tables() {
         let body = br#"{"result":[{"sys_id":{"value":"0123456789abcdef0123456789abcdef"},"title":{"value":"  Cases  "},"table":{"value":"sn_customerservice_unibe_case"},"condition":{"value":"state=2"},"fixed_query":{"value":"active=true"},"active":{"value":"true"}},{"sys_id":{"value":"0123456789abcdef0123456789abcdef"},"title":{"value":"Requests"},"table":{"value":"sc_req_item"},"condition":{"value":""},"active":{"value":"true"}},{"sys_id":{"value":"0123456789abcdef0123456789abcdef"},"title":{"value":"Old"},"table":{"value":"incident"},"condition":{"value":""},"active":{"value":"false"}}]}"#;
         let saved = parse(body).unwrap();
         assert_eq!(saved.len(), 2);
@@ -386,7 +643,7 @@ mod tests {
         assert_eq!(saved[0].title, "Cases");
         assert_eq!(
             Source::from_saved(saved[1].clone()).kind,
-            SourceKind::Unsupported
+            SourceKind::Generic
         );
         assert_eq!(
             saved[0]
@@ -440,7 +697,7 @@ mod tests {
         );
         assert_eq!(
             saved.encode(None, &query, false).unwrap(),
-            "active=true^sys_class_nameINincident,u_id_task^assigned_toDYNAMICabc^sys_class_nameINincident,sn_customerservice_unibe_case,incident_task,change_request,change_task,problem^short_descriptionLIKEprinter^ORDERBYpriority"
+            "active=true^sys_class_nameINincident,u_id_task^assigned_toDYNAMICabc^short_descriptionLIKEprinter^ORDERBYpriority"
         );
         query.ticket_type = Some(TicketKind::Incident);
         assert!(
