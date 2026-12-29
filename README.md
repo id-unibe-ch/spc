@@ -208,9 +208,10 @@ The source pane separates **Built-in** views from ServiceNow **My lists**. A
 saved task list can show incidents, UniBe cases, incident tasks, changes, and
 change tasks together. Press `f` to filter by ticket type; filters, search, and
 sort refine the view without changing the saved list in ServiceNow.
-My lists are sorted alphabetically. Lists on unsupported tables are disabled;
-saved groups are displayed as flat results. Some advanced query directives
-cannot be safely refined and are reported as errors.
+My lists are sorted alphabetically and retain saved grouping. Records on other
+tables are shown read-only, with filtering and sorting limited by table
+permissions and available fields. Queries that cannot be safely refined are
+reported as errors.
 
 Press `u` to jump to the next ticket needing attention. Opening a ticket marks
 it as seen; press `W` in its details to manage its watch lists.

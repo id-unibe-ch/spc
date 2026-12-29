@@ -93,11 +93,55 @@ impl ResolutionStyle {
 pub struct ListedTicket {
     pub kind: TicketKind,
     pub summary: TicketSummary,
+    pub groups: Vec<GroupValue>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct GroupValue {
+    pub field: String,
+    pub value: String,
+    pub display: String,
+}
+
+pub fn group_heading(current: &[GroupValue], previous: Option<&[GroupValue]>) -> Option<String> {
+    if current.is_empty()
+        || previous.is_some_and(|previous| {
+            current.len() == previous.len()
+                && current
+                    .iter()
+                    .zip(previous)
+                    .all(|(left, right)| left.field == right.field && left.value == right.value)
+        })
+    {
+        return None;
+    }
+    Some(
+        current
+            .iter()
+            .map(|group| {
+                let display = if group.display.is_empty() {
+                    if group.value.is_empty() {
+                        "(empty)"
+                    } else {
+                        &group.value
+                    }
+                } else {
+                    &group.display
+                };
+                format!("{}: {display}", group.field.replace('_', " "))
+            })
+            .collect::<Vec<_>>()
+            .join(" / "),
+    )
 }
 
 impl ListedTicket {
     pub fn from_summary(kind: TicketKind, summary: TicketSummary) -> Self {
-        Self { kind, summary }
+        Self {
+            kind,
+            summary,
+            groups: Vec::new(),
+        }
     }
 }
 

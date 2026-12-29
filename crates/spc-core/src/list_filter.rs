@@ -418,7 +418,9 @@ fn state_code(value: &Value, states: Option<&[FieldChoice]>) -> anyhow::Result<S
     let wanted = normalize_label(&value.text);
     states
         .iter()
-        .find(|choice| normalize_label(choice.label()) == wanted)
+        .find(|choice| {
+            normalize_label(choice.label()) == wanted || normalize_label(&choice.value) == wanted
+        })
         .map(|choice| choice.value.clone())
         .with_context(|| {
             let labels: Vec<&str> = states.iter().map(FieldChoice::label).collect();
@@ -488,8 +490,33 @@ impl ListOptions {
         client: &ServiceNowClient,
         kind: TicketKind,
     ) -> anyhow::Result<ListQuery> {
+        self.query_impl(client, Some(kind), None).await
+    }
+
+    pub async fn query_for_table(
+        &self,
+        client: &ServiceNowClient,
+        table: &str,
+    ) -> anyhow::Result<ListQuery> {
+        self.query_impl(client, None, Some(table)).await
+    }
+
+    async fn query_impl(
+        &self,
+        client: &ServiceNowClient,
+        kind: Option<TicketKind>,
+        table: Option<&str>,
+    ) -> anyhow::Result<ListQuery> {
         let parsed = self.parse()?;
-        if kind == TicketKind::Outage
+        if table.is_some()
+            && parsed
+                .terms
+                .iter()
+                .any(|term| term.qualifier == Qualifier::Attention)
+        {
+            bail!("this table does not support attention filtering");
+        }
+        if kind == Some(TicketKind::Outage)
             && (parsed.terms.iter().any(|term| {
                 matches!(
                     term.qualifier,
@@ -520,12 +547,17 @@ impl ListOptions {
             context.user_sys_id = Some(id);
         }
         if needs.states {
-            context.states = Some(
+            context.states = Some(if let Some(table) = table {
                 client
-                    .state_choices(kind)
+                    .table_state_choices(table)
                     .await
-                    .context("could not load the ticket states")?,
-            );
+                    .context("could not load table states")?
+            } else {
+                client
+                    .state_choices(kind.expect("ticket query has a kind"))
+                    .await
+                    .context("could not load the ticket states")?
+            });
         }
         Ok(ListQuery {
             active_only: !self.include_inactive,
@@ -760,5 +792,33 @@ mod tests {
         assert_eq!(plain.encode().unwrap(), "active=true^ORDERBYDESCnumber");
         user.assert_async().await;
         groups.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn generic_state_filter_uses_its_own_table_choices() {
+        let mut server = Server::new_async().await;
+        let metadata = server.mock("GET", "/api/now/ui/meta/sysapproval_approver")
+            .with_body(r#"{"result":{"columns":{"state":{"filterable":true,"choices":[{"value":"not_requested","label":"Not Yet Requested"},{"value":"requested","label":"Requested"}]}}}}"#)
+            .expect(2)
+            .create_async().await;
+        let profile = LoginProfile::new(server.url(), "token".into(), "activity".into());
+        let client = ServiceNowClient::new(&profile).unwrap();
+        for value in ["\"Not Yet Requested\"", "not_requested"] {
+            let options = ListOptions {
+                filters: vec![format!("state:{value}")],
+                include_inactive: true,
+                ..ListOptions::default()
+            };
+            assert_eq!(
+                options
+                    .query_for_table(&client, "sysapproval_approver")
+                    .await
+                    .unwrap()
+                    .encode()
+                    .unwrap(),
+                "stateINnot_requested^ORDERBYDESCnumber"
+            );
+        }
+        metadata.assert_async().await;
     }
 }

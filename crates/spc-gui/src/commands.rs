@@ -18,7 +18,7 @@ use spc_core::detail::fetch_detail;
 use spc_core::journal::JournalKind;
 use spc_core::list_filter::ListOptions;
 use spc_core::presentation::{detail_document, metadata_rows};
-use spc_core::saved_lists::{Source, SourceKind};
+use spc_core::saved_lists::{ListEntry, Source, SourceKind};
 use spc_core::session::build_label;
 use spc_core::ticket::{ListRequest, ListedTicket, TicketKind, TicketSummary};
 
@@ -230,7 +230,7 @@ pub async fn list_page(
         .transpose()?;
     let query_kind = match source.kind {
         SourceKind::Single(kind) => kind,
-        SourceKind::Mixed => ticket_type.unwrap_or(TicketKind::Incident),
+        SourceKind::Mixed | SourceKind::Generic => ticket_type.unwrap_or(TicketKind::Incident),
         SourceKind::Unsupported => return Err("this list's table is not supported".into()),
         SourceKind::Queue => unreachable!("handled above"),
     };
@@ -246,14 +246,28 @@ pub async fn list_page(
             .unwrap_or_default(),
         ..ListOptions::default()
     };
-    let mut query = options.query(client, query_kind).await.map_err(error)?;
+    let mut query = if source.kind == SourceKind::Generic {
+        options
+            .query_for_table(
+                client,
+                &source
+                    .saved
+                    .as_ref()
+                    .expect("generic source is saved")
+                    .table,
+            )
+            .await
+    } else {
+        options.query(client, query_kind).await
+    }
+    .map_err(error)?;
     if source.kind == SourceKind::Mixed {
         query.ticket_type = ticket_type;
     }
     let request = ListRequest::new(PAGE_SIZE, offset).map_err(error)?;
-    let rows: Vec<ListedTicket> = match &source.saved {
+    let rows: Vec<ListEntry> = match &source.saved {
         Some(saved) => client
-            .saved_list(saved, source.kind, &query, params.sort_overridden, request)
+            .saved_entries(saved, source.kind, &query, params.sort_overridden, request)
             .await
             .map_err(error)?,
         None => client
@@ -261,18 +275,36 @@ pub async fn list_page(
             .await
             .map_err(error)?
             .into_iter()
-            .map(|summary| ListedTicket::from_summary(query_kind, summary))
+            .map(|summary| ListEntry::from(ListedTicket::from_summary(query_kind, summary)))
             .collect(),
     };
     let exhausted = rows.len() < PAGE_SIZE as usize;
     let rows = rows
         .iter()
-        .map(|row| {
-            let attention = state.attention(&session, row.kind, &row.summary.tracking);
-            Row::new(row, attention)
+        .map(|row| match row {
+            ListEntry::Ticket(row) => {
+                let attention = state.attention(&session, row.kind, &row.summary.tracking);
+                Row::new(row, attention)
+            }
+            ListEntry::Generic(row) => Row::generic(row),
         })
         .collect();
     Ok(Page { rows, exhausted })
+}
+
+#[tauri::command]
+pub async fn load_generic_detail(
+    state: State<'_, AppState>,
+    table: String,
+    sys_id: String,
+) -> Result<Vec<(String, String)>> {
+    let session = state.session()?;
+    let record = session
+        .client
+        .generic_detail(&table, &sys_id)
+        .await
+        .map_err(error)?;
+    Ok(record.values.into_iter().collect())
 }
 
 async fn queue_page(state: &AppState, session: &Session) -> Result<Page> {

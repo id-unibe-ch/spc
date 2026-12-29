@@ -40,7 +40,8 @@ use crate::resolution::{
     parse_resolve_response, parse_state_choices,
 };
 use crate::saved_lists::{
-    SavedList, SourceKind, parse as parse_saved_lists, parse_task_rows, sort_by_title,
+    GenericRecord, ListEntry, SavedList, SourceKind, apply_groups, generic_record,
+    parse as parse_saved_lists, parse_task_rows, record_groups, sort_by_title, valid_identifier,
 };
 use crate::ticket::TicketKind;
 use crate::ticket::{
@@ -712,9 +713,22 @@ impl ServiceNowClient {
             SourceKind::Mixed => (TASK_PATH.to_owned(), query.ticket_type),
             SourceKind::Single(kind) => (table_path(kind), Some(kind)),
             SourceKind::Queue => bail!("Queue is not a saved list"),
+            SourceKind::Generic => bail!("generic lists require generic record handling"),
             SourceKind::Unsupported => bail!("unsupported saved list table"),
         };
         let mixed = source_kind == SourceKind::Mixed;
+        let group_fields = saved.group_fields()?;
+        let mut fields = if mixed {
+            format!("{TICKET_LIST_FIELDS},{TASK_CUSTOMER_FIELDS},sys_class_name")
+        } else {
+            list_fields(kind.expect("single-table source has a kind")).to_owned()
+        };
+        for field in &group_fields {
+            if !fields.split(',').any(|existing| existing == field) {
+                fields.push(',');
+                fields.push_str(field);
+            }
+        }
         let body = self
             .get(
                 &path,
@@ -725,33 +739,257 @@ impl ServiceNowClient {
                     // Long queries (e.g. many group ids) otherwise fail with 400 because
                     // ServiceNow cannot fit them into its unused pagination `Link` header.
                     ("sysparm_suppress_pagination_header", "true".to_owned()),
-                    (
-                        "sysparm_fields",
-                        if mixed {
-                            format!("{TICKET_LIST_FIELDS},{TASK_CUSTOMER_FIELDS},sys_class_name")
-                        } else {
-                            list_fields(kind.expect("single-table source has a kind")).into()
-                        },
-                    ),
+                    ("sysparm_fields", fields),
                     ("sysparm_display_value", "all".into()),
                 ],
             )
             .await?;
-        if mixed {
+        let mut rows = if mixed {
             let rows = parse_task_rows(&body)?;
             if let Some(kind) = query.ticket_type
                 && rows.iter().any(|row| row.kind != kind)
             {
                 bail!("saved list returned tickets outside the selected type");
             }
-            Ok(rows)
+            rows
         } else {
             let kind = kind.expect("single-table source has a kind");
-            Ok(parse_list_response(&body, kind)?
+            parse_list_response(&body, kind)?
                 .into_iter()
                 .map(|summary| ListedTicket::from_summary(kind, summary))
-                .collect())
+                .collect()
+        };
+        apply_groups(&body, &mut rows, &group_fields)?;
+        Ok(rows)
+    }
+
+    pub async fn saved_entries(
+        &self,
+        saved: &SavedList,
+        source_kind: SourceKind,
+        query: &ListQuery,
+        override_sort: bool,
+        request: ListRequest,
+    ) -> anyhow::Result<Vec<ListEntry>> {
+        if matches!(source_kind, SourceKind::Single(_)) {
+            return Ok(self
+                .saved_list(saved, source_kind, query, override_sort, request)
+                .await?
+                .into_iter()
+                .map(ListEntry::from)
+                .collect());
         }
+        if !matches!(source_kind, SourceKind::Mixed | SourceKind::Generic)
+            || !valid_identifier(&saved.table)
+        {
+            bail!("invalid saved list table");
+        }
+        let groups = saved.group_fields()?;
+        let mut encoded = saved.encode(query.ticket_type, query, override_sort)?;
+        let fields = if source_kind == SourceKind::Mixed {
+            let mut fields = format!("{TICKET_LIST_FIELDS},{TASK_CUSTOMER_FIELDS},sys_class_name");
+            for group in &groups {
+                if !fields.split(',').any(|field| field == group) {
+                    fields.push(',');
+                    fields.push_str(group);
+                }
+            }
+            fields
+        } else {
+            let metadata = self
+                .get(&format!("/api/now/ui/meta/{}", saved.table), &[])
+                .await?;
+            let metadata: serde_json::Value =
+                serde_json::from_slice(&metadata).context("invalid table metadata")?;
+            let columns = metadata["result"]["columns"]
+                .as_object()
+                .context("table metadata has no columns")?;
+            let usable = |field: &str, capability: &str| {
+                columns
+                    .get(field.split('.').next().unwrap_or(field))
+                    .and_then(|column| column.get(capability))
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false)
+            };
+            if !usable("sys_id", "cansort") {
+                bail!("this table cannot be paged safely by record identifier");
+            }
+            if query.active_only && !usable("active", "filterable") {
+                bail!("this table does not support filtering by active status");
+            }
+            if query.attention.is_some() {
+                bail!("this table does not support attention filtering");
+            }
+            for column in query.filters.keys() {
+                if !usable(column.field(), "filterable") {
+                    bail!(
+                        "this table does not support filtering by {}",
+                        column.label()
+                    );
+                }
+            }
+            for condition in &query.conditions {
+                for atom in &condition.any_of {
+                    if !usable(atom.field, "filterable") {
+                        bail!("this table does not support filtering by {}", atom.field);
+                    }
+                }
+            }
+            if override_sort && !usable(query.sort.column.field(), "cansort") {
+                bail!(
+                    "this table does not support sorting by {}",
+                    query.sort.column.label()
+                );
+            }
+            if !override_sort {
+                for field in saved.sort_fields()? {
+                    if !usable(&field, "cansort") {
+                        bail!("this table does not support sorting by {field}");
+                    }
+                }
+            }
+            if !override_sort && !saved.has_any_sort() && !usable("number", "cansort") {
+                let grouped_suffix = "^ORDERBYDESCnumber^ORDERBYsys_id";
+                if let Some(prefix) = encoded.strip_suffix(grouped_suffix) {
+                    encoded = format!("{prefix}^ORDERBYsys_id");
+                } else if let Some(prefix) = encoded.strip_suffix("ORDERBYDESCnumber") {
+                    encoded = format!("{prefix}ORDERBYsys_id");
+                }
+            }
+            let mut selected: Vec<String> = [
+                "sys_id",
+                "number",
+                "short_description",
+                "name",
+                "title",
+                "state",
+                "priority",
+                "assignment_group",
+                "assigned_to",
+                "sysapproval",
+                "approver",
+                "sys_created_on",
+            ]
+            .into_iter()
+            .filter(|field| columns.contains_key(*field))
+            .map(str::to_owned)
+            .collect();
+            if !selected.iter().any(|field| field == "sys_id") {
+                bail!("this table does not expose record identifiers");
+            }
+            for group in &groups {
+                if !usable(group, "cangroup") {
+                    bail!("this table does not support grouping by {group}");
+                }
+                if !selected.contains(group) {
+                    selected.push(group.clone());
+                }
+            }
+            selected.join(",")
+        };
+        if groups.is_empty()
+            && !encoded
+                .split('^')
+                .any(|term| term == "ORDERBYsys_id" || term == "ORDERBYDESCsys_id")
+        {
+            encoded.push_str("^ORDERBYsys_id");
+        }
+        let body = self
+            .get(
+                &format!("{TABLE_PATH}/{}", saved.table),
+                &[
+                    ("sysparm_query", encoded),
+                    ("sysparm_limit", request.limit.to_string()),
+                    ("sysparm_offset", request.offset.to_string()),
+                    ("sysparm_suppress_pagination_header", "true".to_owned()),
+                    ("sysparm_fields", fields),
+                    ("sysparm_display_value", "all".into()),
+                ],
+            )
+            .await?;
+        let response: serde_json::Value =
+            serde_json::from_slice(&body).context("invalid saved list response")?;
+        let records = response["result"]
+            .as_array()
+            .context("saved list has no result array")?;
+        let mut entries = Vec::with_capacity(records.len());
+        for record in records {
+            let table = if source_kind == SourceKind::Mixed {
+                record
+                    .get("sys_class_name")
+                    .and_then(|value| value.get("value").unwrap_or(value).as_str())
+                    .context("task row has no class")?
+            } else {
+                saved.table.as_str()
+            };
+            if source_kind == SourceKind::Mixed
+                && query.ticket_type.is_some_and(|kind| table != kind.table())
+            {
+                bail!("saved list returned tickets outside the selected type");
+            }
+            if let Some(kind) =
+                TicketKind::from_table(table).filter(|kind| TicketKind::TASK_KINDS.contains(kind))
+            {
+                let mut normalized = record.clone();
+                crate::ticket::normalize_record_for_kind(&mut normalized, kind);
+                let summary =
+                    serde_json::from_value(normalized).context("invalid task list row")?;
+                let mut ticket = ListedTicket::from_summary(kind, summary);
+                ticket.groups = record_groups(record, &groups)?;
+                entries.push(ListEntry::from(ticket));
+            } else {
+                entries.push(ListEntry::Generic(generic_record(table, record, &groups)?));
+            }
+        }
+        Ok(entries)
+    }
+
+    pub async fn generic_detail(&self, table: &str, sys_id: &str) -> anyhow::Result<GenericRecord> {
+        if !valid_identifier(table) || !crate::images::is_valid_sys_id(sys_id) {
+            bail!("invalid record identifier");
+        }
+        let body = self
+            .get(
+                &format!("{TABLE_PATH}/{table}/{sys_id}"),
+                &[("sysparm_display_value", "all".into())],
+            )
+            .await?;
+        let response: serde_json::Value =
+            serde_json::from_slice(&body).context("invalid record response")?;
+        let record = generic_record(table, &response["result"], &[])?;
+        if record.sys_id != sys_id {
+            bail!("returned record identifier did not match");
+        }
+        Ok(record)
+    }
+
+    pub async fn table_state_choices(&self, table: &str) -> anyhow::Result<Vec<FieldChoice>> {
+        if !valid_identifier(table) {
+            bail!("invalid saved list table");
+        }
+        let body = self.get(&format!("/api/now/ui/meta/{table}"), &[]).await?;
+        let metadata: serde_json::Value =
+            serde_json::from_slice(&body).context("invalid table metadata")?;
+        let column = &metadata["result"]["columns"]["state"];
+        if column["filterable"].as_bool() != Some(true) {
+            bail!("this table does not support filtering by state");
+        }
+        let choices = column["choices"]
+            .as_array()
+            .context("this table has no selectable state choices")?;
+        Ok(choices
+            .iter()
+            .filter_map(|choice| {
+                let value = choice["value"].as_str()?.to_owned();
+                if value.is_empty() {
+                    return None;
+                }
+                Some(FieldChoice {
+                    value,
+                    label: choice["label"].as_str().unwrap_or("").to_owned(),
+                })
+            })
+            .collect())
     }
 
     pub async fn ticket(&self, kind: TicketKind, number: &str) -> anyhow::Result<Ticket> {
@@ -2027,6 +2265,7 @@ mod tests {
     use crate::journal::{JournalEntry, JournalKind};
     use crate::query::ListQuery;
     use crate::resolution::{FieldChoice, Resolution};
+    use crate::saved_lists::{ListEntry, SavedList};
     use crate::ticket::{ListRequest, TicketKind};
 
     fn client(server: &Server) -> ServiceNowClient {
@@ -2607,7 +2846,7 @@ mod tests {
             .match_query(Matcher::AllOf(vec![
                 Matcher::UrlEncoded(
                     "sysparm_query".into(),
-                    "active=true^assigned_toDYNAMICabc^sys_class_nameINincident,sn_customerservice_unibe_case,incident_task,change_request,change_task,problem^ORDERBYDESCnumber"
+                    "active=true^assigned_toDYNAMICabc^ORDERBYsys_class_name^ORDERBYDESCnumber^ORDERBYsys_id"
                         .into(),
                 ),
                 Matcher::UrlEncoded("sysparm_offset".into(), "50".into()),
@@ -2655,6 +2894,195 @@ mod tests {
             ["Alpha", "zebra"]
         );
         mock.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn generic_saved_list_uses_metadata_and_reads_details() {
+        let mut server = Server::new_async().await;
+        let metadata = server.mock("GET", "/api/now/ui/meta/sysapproval_approver")
+            .with_body(r#"{"result":{"columns":{"sys_id":{"cansort":true,"filterable":true},"state":{"cansort":true,"filterable":true,"cangroup":true},"sysapproval":{"cansort":true,"filterable":true}}}}"#)
+            .expect(2)
+            .create_async().await;
+        let page = server.mock("GET", "/api/now/v2/table/sysapproval_approver")
+            .match_query(Matcher::AllOf(vec![
+                Matcher::UrlEncoded("sysparm_query".into(), "state=requested^ORDERBYstate^ORDERBYsys_id".into()),
+                Matcher::UrlEncoded("sysparm_fields".into(), "sys_id,state,sysapproval".into()),
+            ]))
+            .with_body(r#"{"result":[{"sys_id":{"value":"0123456789abcdef0123456789abcdef"},"state":{"value":"requested","display_value":"Requested"},"sysapproval":{"value":"12345678901234567890123456789012","display_value":"CHG001"}}]}"#)
+            .create_async().await;
+        let detail = server.mock("GET", "/api/now/v2/table/sysapproval_approver/0123456789abcdef0123456789abcdef")
+            .match_query(Matcher::Any)
+            .with_body(r#"{"result":{"sys_id":{"value":"0123456789abcdef0123456789abcdef"},"state":{"value":"requested","display_value":"Requested"},"comments":{"value":"Details","display_value":"Details"}}}"#)
+            .create_async().await;
+        let client = client(&server);
+        let saved = SavedList {
+            sys_id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+            title: "Approvals".into(),
+            table: "sysapproval_approver".into(),
+            condition: "state=requested^GROUPBYstate".into(),
+            fixed_query: String::new(),
+        };
+        let entries = client
+            .saved_entries(
+                &saved,
+                SourceKind::Generic,
+                &ListQuery::default(),
+                false,
+                ListRequest::new(50, 0).unwrap(),
+            )
+            .await
+            .unwrap();
+        let ListEntry::Generic(record) = &entries[0] else {
+            panic!("expected generic record")
+        };
+        assert_eq!(record.description(), "CHG001");
+        assert_eq!(record.groups[0].display, "Requested");
+        assert_eq!(
+            client
+                .generic_detail(&record.table, &record.sys_id)
+                .await
+                .unwrap()
+                .values["comments"],
+            "Details"
+        );
+        assert!(
+            client
+                .generic_detail("../incident", &record.sys_id)
+                .await
+                .is_err()
+        );
+        assert!(
+            client
+                .saved_entries(
+                    &saved,
+                    SourceKind::Generic,
+                    &ListQuery::active(),
+                    false,
+                    ListRequest::new(50, 0).unwrap()
+                )
+                .await
+                .is_err()
+        );
+        metadata.assert_async().await;
+        page.assert_async().await;
+        detail.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn mixed_saved_list_includes_unknown_task_classes() {
+        let mut server = Server::new_async().await;
+        let page = server.mock("GET", "/api/now/v2/table/task")
+            .match_query(Matcher::UrlEncoded("sysparm_query".into(), "active=true^ORDERBYDESCnumber^ORDERBYsys_id".into()))
+            .with_body(r#"{"result":[{"sys_class_name":"incident","sys_id":"0123456789abcdef0123456789abcdef","number":"INC001"},{"sys_class_name":"u_id_task","sys_id":"1234567890abcdef1234567890abcdef","number":"IDTASK001"}]}"#)
+            .create_async().await;
+        let saved = SavedList {
+            sys_id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+            title: "All tasks".into(),
+            table: "task".into(),
+            condition: "active=true".into(),
+            fixed_query: String::new(),
+        };
+        let rows = client(&server)
+            .saved_entries(
+                &saved,
+                SourceKind::Mixed,
+                &ListQuery::default(),
+                false,
+                ListRequest::new(50, 0).unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(&rows[0], ListEntry::Ticket(row) if row.kind == TicketKind::Incident));
+        assert!(
+            matches!(&rows[1], ListEntry::Generic(row) if row.table == "u_id_task" && row.label() == "IDTASK001")
+        );
+        page.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn grouped_generic_lists_keep_group_identity_across_pages() {
+        let mut server = Server::new_async().await;
+        let metadata = server.mock("GET", "/api/now/ui/meta/sysapproval_approver")
+            .with_body(r#"{"result":{"columns":{"sys_id":{"cansort":true},"state":{"cansort":true,"cangroup":true}}}}"#)
+            .expect(2).create_async().await;
+        let first = server.mock("GET", "/api/now/v2/table/sysapproval_approver")
+            .match_query(Matcher::UrlEncoded("sysparm_offset".into(), "0".into()))
+            .with_body(r#"{"result":[{"sys_id":"0123456789abcdef0123456789abcdef","state":{"value":"requested","display_value":"Requested"}}]}"#)
+            .create_async().await;
+        let second = server.mock("GET", "/api/now/v2/table/sysapproval_approver")
+            .match_query(Matcher::UrlEncoded("sysparm_offset".into(), "1".into()))
+            .with_body(r#"{"result":[{"sys_id":"1234567890abcdef1234567890abcdef","state":{"value":"requested","display_value":"Requested"}}]}"#)
+            .create_async().await;
+        let saved = SavedList {
+            sys_id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+            title: "Grouped".into(),
+            table: "sysapproval_approver".into(),
+            condition: "GROUPBYstate".into(),
+            fixed_query: String::new(),
+        };
+        let client = client(&server);
+        let first_page = client
+            .saved_entries(
+                &saved,
+                SourceKind::Generic,
+                &ListQuery::default(),
+                false,
+                ListRequest::new(1, 0).unwrap(),
+            )
+            .await
+            .unwrap();
+        let second_page = client
+            .saved_entries(
+                &saved,
+                SourceKind::Generic,
+                &ListQuery::default(),
+                false,
+                ListRequest::new(1, 1).unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            crate::ticket::group_heading(second_page[0].groups(), Some(first_page[0].groups()))
+                .is_none()
+        );
+        metadata.assert_async().await;
+        first.assert_async().await;
+        second.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn generic_saved_list_refuses_unstable_paging() {
+        let mut server = Server::new_async().await;
+        let metadata = server
+            .mock("GET", "/api/now/ui/meta/sysapproval_approver")
+            .with_body(r#"{"result":{"columns":{"sys_id":{"cansort":false}}}}"#)
+            .create_async()
+            .await;
+        let page = server
+            .mock("GET", "/api/now/v2/table/sysapproval_approver")
+            .expect(0)
+            .create_async()
+            .await;
+        let saved = SavedList {
+            sys_id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+            title: "Approvals".into(),
+            table: "sysapproval_approver".into(),
+            condition: String::new(),
+            fixed_query: String::new(),
+        };
+        let error = client(&server)
+            .saved_entries(
+                &saved,
+                SourceKind::Generic,
+                &ListQuery::default(),
+                false,
+                ListRequest::new(50, 0).unwrap(),
+            )
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("cannot be paged safely"));
+        metadata.assert_async().await;
+        page.assert_async().await;
     }
 
     #[tokio::test]

@@ -24,8 +24,8 @@ use spc_core::creation::CreateField;
 use spc_core::images::ImageRef;
 use spc_core::presentation::image_label;
 use spc_core::query::{Column, Filter, FilterKind};
-use spc_core::saved_lists::SourceKind;
-use spc_core::ticket::TicketKind;
+use spc_core::saved_lists::{ListEntry, SourceKind};
+use spc_core::ticket::{TicketKind, group_heading};
 
 pub fn image_title(index: usize, image: &ImageRef) -> String {
     image_label(index + 1, image)
@@ -164,10 +164,11 @@ fn draw_list(frame: &mut Frame, app: &mut App, area: Rect, theme: &Theme) {
     let order_label = if source.kind == SourceKind::Queue {
         "Oldest first".to_owned()
     } else if !list.sort_overridden
-        && source
-            .saved
-            .as_ref()
-            .is_some_and(|saved| saved.has_custom_sort())
+        && (source.kind == SourceKind::Generic
+            || source
+                .saved
+                .as_ref()
+                .is_some_and(|saved| saved.has_custom_sort()))
     {
         "Saved order".to_owned()
     } else {
@@ -215,7 +216,9 @@ fn draw_list(frame: &mut Frame, app: &mut App, area: Rect, theme: &Theme) {
 
     let columns = app.columns.visible(match source.kind {
         SourceKind::Single(kind) => Some(kind),
-        SourceKind::Mixed | SourceKind::Queue | SourceKind::Unsupported => None,
+        SourceKind::Mixed | SourceKind::Queue | SourceKind::Generic | SourceKind::Unsupported => {
+            None
+        }
     });
     let header = Row::new(columns.iter().map(|column| {
         // The attention marker is one cell wide.
@@ -224,26 +227,69 @@ fn draw_list(frame: &mut Frame, app: &mut App, area: Rect, theme: &Theme) {
             column => Cell::from(column.label()).bold(),
         }
     }));
-    let rows = list.rows.iter().zip(markers).map(|(row, attention)| {
-        let marker = match attention {
-            Some(attention @ Attention::Reply) => Span::styled(
-                attention.marker(),
-                Style::default().fg(theme.warning).bold(),
-            ),
-            Some(attention @ Attention::New) => {
-                Span::styled(attention.marker(), Style::default().fg(theme.accent))
-            }
-            Some(attention @ Attention::ResolvedReply) => {
-                Span::styled(attention.marker(), Style::default().fg(theme.warning))
-            }
-            Some(attention) => Span::raw(attention.marker()),
-            None => Span::raw(""),
-        };
-        Row::new(columns.iter().map(|column| match column {
-            ListColumn::Attention => Cell::from(marker.clone()),
-            column => Cell::from(column.text(row.kind, &row.summary)),
-        }))
-    });
+    let rows = list
+        .rows
+        .iter()
+        .zip(markers)
+        .enumerate()
+        .map(|(index, (row, attention))| {
+            let previous = index
+                .checked_sub(1)
+                .map(|previous| list.rows[previous].groups());
+            let heading = group_heading(row.groups(), previous);
+            let marker = match attention {
+                Some(attention @ Attention::Reply) => Span::styled(
+                    attention.marker(),
+                    Style::default().fg(theme.warning).bold(),
+                ),
+                Some(attention @ Attention::New) => {
+                    Span::styled(attention.marker(), Style::default().fg(theme.accent))
+                }
+                Some(attention @ Attention::ResolvedReply) => {
+                    Span::styled(attention.marker(), Style::default().fg(theme.warning))
+                }
+                Some(attention) => Span::raw(attention.marker()),
+                None => Span::raw(""),
+            };
+            let heading_column = if columns.contains(&ListColumn::ShortDescription) {
+                ListColumn::ShortDescription
+            } else {
+                columns
+                    .iter()
+                    .copied()
+                    .find(|column| *column != ListColumn::Attention)
+                    .unwrap_or(ListColumn::Attention)
+            };
+            let cells = columns.iter().map(|column| {
+                let value = match column {
+                    ListColumn::Attention => Line::from(marker.clone()),
+                    column => Line::from(match row {
+                        ListEntry::Ticket(row) => column.text(row.kind, &row.summary),
+                        ListEntry::Generic(record) => match column.id() {
+                            "number" => record.label().to_owned(),
+                            "short-description" => record.description().to_owned(),
+                            "type" => record.table.clone(),
+                            id => record
+                                .values
+                                .get(&id.replace('-', "_"))
+                                .cloned()
+                                .unwrap_or_default(),
+                        },
+                    }),
+                };
+                if let Some(heading) = &heading {
+                    let label = if *column == heading_column {
+                        Line::from(heading.clone()).style(Style::default().fg(theme.accent).bold())
+                    } else {
+                        Line::default()
+                    };
+                    Cell::from(Text::from(vec![label, value]))
+                } else {
+                    Cell::from(value)
+                }
+            });
+            Row::new(cells).height(if heading.is_some() { 2 } else { 1 })
+        });
     let widths = columns.iter().map(|column| match column {
         ListColumn::Number | ListColumn::Priority => Constraint::Length(12),
         ListColumn::Type if source.kind == SourceKind::Single(TicketKind::Outage) => {
@@ -271,6 +317,30 @@ fn draw_list(frame: &mut Frame, app: &mut App, area: Rect, theme: &Theme) {
 fn draw_detail(frame: &mut Frame, app: &mut App, area: Rect, theme: &Theme) {
     let focused = app.focus == Focus::Detail;
     let graphics = app.graphics();
+    if let Some(view) = &app.generic_detail {
+        let block = pane(format!(" {} ", view.label), focused, theme);
+        app.detail_height = usize::from(block.inner(area).height);
+        let content = if let Some(error) = &view.error {
+            format!("Could not load record: {error}")
+        } else if let Some(record) = &view.record {
+            record
+                .values
+                .iter()
+                .map(|(field, value)| format!("{}: {value}\n", field.replace('_', " ")))
+                .collect::<Vec<_>>()
+                .join("\n")
+        } else {
+            "Loading…".to_owned()
+        };
+        frame.render_widget(
+            Paragraph::new(content)
+                .block(block)
+                .wrap(Wrap { trim: false })
+                .scroll((view.scroll as u16, 0)),
+            area,
+        );
+        return;
+    }
     let Some(view) = &mut app.detail else {
         let block = pane(" Detail ", focused, theme);
         frame.render_widget(Paragraph::new("No ticket selected.").block(block), area);
@@ -805,6 +875,45 @@ mod tests {
     }
 
     #[test]
+    fn grouped_rows_render_once_per_group_without_changing_selection() {
+        let profile = LoginProfile::new(
+            "https://portal.invalid".into(),
+            "token".into(),
+            "activity".into(),
+        );
+        let client = Arc::new(ServiceNowClient::new(&profile).unwrap());
+        let user: CurrentUser = serde_json::from_str("{}").unwrap();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut app = App::new(client, tx, &user, None);
+        app.columns.tickets = vec![ListColumn::Number, ListColumn::ShortDescription];
+        for (number, state) in [("INC1", "New"), ("INC2", "New"), ("INC3", "Closed")] {
+            let mut row = ListedTicket::from_summary(
+                TicketKind::Incident,
+                TicketSummary {
+                    number: number.into(),
+                    short_description: "Example".into(),
+                    ..TicketSummary::default()
+                },
+            );
+            row.groups.push(spc_core::ticket::GroupValue {
+                field: "state".into(),
+                value: state.into(),
+                display: state.into(),
+            });
+            app.lists[0].rows.push(row.into());
+        }
+        app.lists[0].table.select(Some(1));
+        let mut terminal = Terminal::new(TestBackend::new(160, 30)).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &mut app, &Theme::default()))
+            .unwrap();
+        let text = screen(&terminal);
+        assert_eq!(text.matches("state: New").count(), 1);
+        assert_eq!(text.matches("state: Closed").count(), 1);
+        assert_eq!(app.lists[0].table.selected(), Some(1));
+    }
+
+    #[test]
     fn draws_three_panes_and_the_filter_dialog() {
         let profile = LoginProfile::new(
             "https://portal.invalid".into(),
@@ -826,7 +935,7 @@ mod tests {
         .unwrap();
         app.lists[0]
             .rows
-            .push(ListedTicket::from_summary(TicketKind::Incident, row));
+            .push(ListedTicket::from_summary(TicketKind::Incident, row).into());
         app.lists[0].table.select(Some(0));
 
         let mut terminal = Terminal::new(TestBackend::new(160, 30)).unwrap();
@@ -882,15 +991,16 @@ mod tests {
         assert!(text.contains("Built-in"));
         assert!(text.contains("My lists"));
         assert!(text.contains("Assigned"));
-        assert!(text.contains("Requests (sc_req_item)"));
+        assert!(text.contains("Requests"));
         app.kind = BUILTIN_SOURCE_COUNT;
-        app.lists[BUILTIN_SOURCE_COUNT]
-            .rows
-            .push(ListedTicket::from_summary(
+        app.lists[BUILTIN_SOURCE_COUNT].rows.push(
+            ListedTicket::from_summary(
                 TicketKind::UniBeCase,
                 serde_json::from_str(r#"{"number":"UniBe0001","short_description":"Case row"}"#)
                     .unwrap(),
-            ));
+            )
+            .into(),
+        );
         app.lists[BUILTIN_SOURCE_COUNT].table.select(Some(0));
         terminal
             .draw(|frame| draw(frame, &mut app, &theme))

@@ -3,6 +3,7 @@
 
 import { imageUrl, invoke, listen, message } from './api.js';
 import { $, h, replace, typing } from './dom.js';
+import { groupHeading } from './grouping.js';
 import * as dialogs from './prompts.js';
 
 /** @typedef {{ keyword: string, label: string, marker: string }} Attention */
@@ -283,7 +284,7 @@ function paramsFor(source) {
       filter: '',
       search: '',
       includeInactive: source.includeInactive,
-      sort: source.sort,
+      sort: source.source === 'generic' ? null : source.sort,
       sortOverridden: false,
       ticketType: null,
     };
@@ -499,13 +500,26 @@ function rowElement(row, index) {
 
 function renderRows() {
   const body = /** @type {HTMLElement} */ ($('list').querySelector('tbody'));
-  replace(body, state.rows.map(rowElement));
+  replace(body, state.rows.flatMap((row, index) => rowElements(row, index)));
   updateListStatus();
+}
+
+function rowElements(row, index) {
+  const previous = state.rows[index - 1]?.groups ?? [];
+  const groups = row.groups ?? [];
+  const label = groupHeading(groups, previous);
+  const heading = label
+    ? h('tr', { class: 'group-heading' }, h('td', { colspan: columns().length },
+      label))
+    : null;
+  return [heading, rowElement(row, index)];
 }
 
 function appendRows(rows, offset) {
   const body = /** @type {HTMLElement} */ ($('list').querySelector('tbody'));
-  rows.forEach((row, i) => body.append(rowElement(row, offset + i)));
+  rows.forEach((row, i) => rowElements(row, offset + i).forEach((element) => {
+    if (element) body.append(element);
+  }));
   updateListStatus();
 }
 
@@ -666,7 +680,7 @@ function select(index, delay = 0) {
   if (index >= state.rows.length - 10) loadPage();
   clearTimeout(selectTimer);
   const row = state.rows[index];
-  selectTimer = setTimeout(() => openTicket(row.kind, row.number), delay);
+  selectTimer = setTimeout(() => openRow(row), delay);
 }
 
 function navigate(step) {
@@ -689,6 +703,27 @@ function nextAttention() {
 
 // ---------------------------------------------------------------------------------------
 // Detail
+
+async function openRow(row) {
+  if (row.kind !== 'generic') return openTicket(row.kind, row.number);
+  clearTimeout(selectTimer);
+  state.detailCurrent = false;
+  const request = ++state.detailRequest;
+  setActivity(`Loading ${row.number}…`);
+  try {
+    const metadata = await invoke('load_generic_detail', { table: row.table, sysId: row.sysId });
+    if (request !== state.detailRequest) return;
+    showDetail({
+      generation: 0, kind: 'generic', number: row.number, title: `${row.number} · ${row.shortDescription}`,
+      metadata, related: [], relatedLabels: [], html: '', sections: [], entries: 0,
+      attachments: [], images: [], warnings: ['This record is read-only in spc.'], attention: null, row,
+    });
+  } catch (error) {
+    if (request === state.detailRequest) toast(message(error), 'error');
+  } finally {
+    if (request === state.detailRequest) setActivity('');
+  }
+}
 
 /** Loads and shows a ticket; later requests win. */
 async function openTicket(kind, number, { keepScroll = false } = {}) {
@@ -751,6 +786,10 @@ function showDetail(detail, keepScroll = false) {
 function renderActions() {
   const detail = state.detail;
   const kind = state.kinds.get(detail.kind);
+  if (!kind) {
+    replace($('detail-actions'));
+    return;
+  }
   const buttons = ACTIONS.filter((action) => !action.needs || (kind && action.needs(kind))).map(
     (action) =>
       h(
@@ -983,7 +1022,7 @@ async function setView(view) {
   if (state.view === view) return;
   state.view = view;
   localStorage.setItem('view', view);
-  if (!state.detail) return;
+  if (!state.detail || state.detail.kind === 'generic') return;
   try {
     showDetail(await invoke('render_detail', { generation: state.detail.generation, view }), true);
   } catch {
@@ -1137,6 +1176,10 @@ async function runAction(actionId, ticket = target()) {
   }
   const action = ACTIONS.find((candidate) => candidate.id === actionId);
   const kind = state.kinds.get(ticket.kind);
+  if (!kind) {
+    toast('This record is read-only in spc.', 'warning');
+    return;
+  }
   if (kind?.readOnly) {
     toast(`${kind.plural} are read-only in spc`, 'warning');
     return;
@@ -1247,10 +1290,10 @@ function showContextMenu(event, row) {
       h('span', null, label),
       key ? h('kbd', null, key) : null,
     );
-  const actions = ACTIONS.filter((action) => !action.needs || (kind && action.needs(kind)));
+  const actions = kind ? ACTIONS.filter((action) => !action.needs || action.needs(kind)) : [];
   replace(
     menu,
-    item('Open', 'Enter', () => openTicket(row.kind, row.number)),
+    item('Open', 'Enter', () => openRow(row)),
     item('Copy number', null, () => copy(row.number)),
     h('li', { class: 'separator' }),
     actions.map((action) =>
