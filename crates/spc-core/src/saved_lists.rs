@@ -6,6 +6,7 @@ use crate::ticket::{ListedTicket, TicketKind, TicketSummary, normalize_record_fo
 
 #[derive(Clone, Debug)]
 pub struct SavedList {
+    pub sys_id: String,
     pub title: String,
     pub table: String,
     pub condition: String,
@@ -89,6 +90,7 @@ pub fn parse(body: &[u8]) -> anyhow::Result<Vec<SavedList>> {
                 bail!("My lists entry has invalid sys_id");
             }
             Ok(Some(SavedList {
+                sys_id: id.to_owned(),
                 title: field(row, "title")?.trim().to_owned(),
                 table: field(row, "table")?.to_owned(),
                 condition: field(row, "condition")?.to_owned(),
@@ -97,6 +99,62 @@ pub fn parse(body: &[u8]) -> anyhow::Result<Vec<SavedList>> {
         })
         .collect::<anyhow::Result<Vec<_>>>()
         .map(|entries| entries.into_iter().flatten().collect())
+}
+
+pub fn sort_by_title(lists: &mut [SavedList]) {
+    lists.sort_by_cached_key(|list| {
+        (
+            list.title.trim().to_lowercase(),
+            list.title.trim().to_owned(),
+            list.table.clone(),
+            list.condition.clone(),
+            list.fixed_query.clone(),
+            list.sys_id.clone(),
+        )
+    });
+}
+
+fn split_branches(expression: &str, ordering: &mut Vec<String>) -> anyhow::Result<Vec<String>> {
+    if expression.contains("^^") {
+        bail!("saved list contains escaped carets that cannot be safely refined");
+    }
+    let mut branches = vec![String::new()];
+    let mut ended = false;
+    for term in expression.split('^').filter(|term| !term.is_empty()) {
+        if term == "EQ" {
+            ended = true;
+        } else if term.starts_with("ORDERBY") {
+            ordering.push(term.to_owned());
+        } else if term.starts_with("GROUPBY") {
+            continue;
+        } else {
+            if ended {
+                bail!("saved list contains conditions after its query terminator");
+            }
+            if term.starts_with("RLQUERY")
+                || term.starts_with("ENDRLQUERY")
+                || term.starts_with("JOIN")
+            {
+                bail!("saved list contains a query directive that cannot be safely refined");
+            }
+            if let Some(term) = term.strip_prefix("NQ") {
+                if term.is_empty() || branches.last().is_some_and(String::is_empty) {
+                    bail!("saved list contains an invalid NQ condition");
+                }
+                branches.push(term.to_owned());
+            } else {
+                let branch = branches.last_mut().expect("at least one branch");
+                if term.starts_with("OR") && branch.is_empty() {
+                    bail!("saved list starts with an OR condition");
+                }
+                if !branch.is_empty() {
+                    branch.push('^');
+                }
+                branch.push_str(term);
+            }
+        }
+    }
+    Ok(branches)
 }
 
 impl SavedList {
@@ -147,28 +205,27 @@ impl SavedList {
         if self.table == "task" && kind.is_none() && local.filters.contains_key(&Column::State) {
             bail!("choose a ticket type before filtering by State");
         }
-        let mut terms = Vec::new();
         let mut ordering = Vec::new();
-        for expression in [&self.fixed_query, &self.condition] {
-            for term in expression.split('^').filter(|term| !term.is_empty()) {
-                if term == "EQ" {
-                    continue;
-                }
-                if term.starts_with("ORDERBY") {
-                    ordering.push(term.to_owned());
-                    continue;
-                }
-                if term.starts_with("NQ") || term.starts_with("OR") {
-                    bail!("saved list contains OR/NQ conditions that cannot be safely refined");
-                }
-                if term.starts_with("GROUPBY") {
-                    continue;
-                }
-                terms.push(term.to_owned());
+        let fixed = split_branches(&self.fixed_query, &mut ordering)?;
+        let conditions = split_branches(&self.condition, &mut ordering)?;
+        if fixed.len().saturating_mul(conditions.len()) > 256 {
+            bail!("saved list has too many query branches to safely refine");
+        }
+        let mut branches = Vec::new();
+        for fixed_branch in &fixed {
+            for condition in &conditions {
+                branches.push(
+                    [fixed_branch.as_str(), condition.as_str()]
+                        .into_iter()
+                        .filter(|term| !term.is_empty())
+                        .collect::<Vec<_>>()
+                        .join("^"),
+                );
             }
         }
+        let mut refinements = Vec::new();
         if self.table == "task" {
-            terms.push(match kind {
+            refinements.push(match kind {
                 Some(kind) => format!("sys_class_name={}", kind.table()),
                 None => format!(
                     "sys_class_nameIN{}",
@@ -196,14 +253,28 @@ impl SavedList {
             if local_terms.split('^').any(|term| term.starts_with("NQ")) {
                 bail!("this filter cannot safely refine the saved list");
             }
-            terms.push(local_terms.to_owned());
+            refinements.push(local_terms.to_owned());
         }
+        let refinements = refinements.join("^");
+        for branch in &mut branches {
+            if !refinements.is_empty() {
+                if !branch.is_empty() {
+                    branch.push('^');
+                }
+                branch.push_str(&refinements);
+            }
+        }
+        let mut terms = vec![branches.join("^NQ")];
         if !override_sort && !ordering.is_empty() {
             terms.extend(ordering);
         } else {
             terms.push(format!("ORDERBY{local_sort}"));
         }
-        Ok(terms.join("^"))
+        Ok(terms
+            .into_iter()
+            .filter(|term| !term.is_empty())
+            .collect::<Vec<_>>()
+            .join("^"))
     }
 }
 
@@ -237,6 +308,7 @@ mod tests {
     #[test]
     fn unifies_task_list_and_preserves_dynamic_criteria() {
         let saved = SavedList {
+            sys_id: String::new(),
             title: "Assigned".into(),
             table: "task".into(),
             condition: "active=true^assigned_toDYNAMICabc^GROUPBYsys_class_name".into(),
@@ -253,14 +325,53 @@ mod tests {
     }
 
     #[test]
-    fn refuses_unsafe_or_query() {
+    fn preserves_or_and_refines_each_nq_branch() {
         let saved = SavedList {
+            sys_id: String::new(),
             title: "Mixed".into(),
             table: "task".into(),
-            condition: "active=true^ORstate=2".into(),
+            condition: "active=true^ORstate=2^NQpriority=1^EQ".into(),
+            fixed_query: "assigned_to=me^NQassignment_group=group".into(),
+        };
+        let query = ListQuery {
+            search: Some("printer".into()),
+            ..ListQuery::default()
+        };
+        let encoded = saved
+            .encode(Some(TicketKind::Incident), &query, false)
+            .unwrap();
+        assert_eq!(
+            encoded,
+            "assigned_to=me^active=true^ORstate=2^sys_class_name=incident^123TEXTQUERY321=printer\
+             ^NQassigned_to=me^priority=1^sys_class_name=incident^123TEXTQUERY321=printer\
+             ^NQassignment_group=group^active=true^ORstate=2^sys_class_name=incident^123TEXTQUERY321=printer\
+             ^NQassignment_group=group^priority=1^sys_class_name=incident^123TEXTQUERY321=printer^ORDERBYDESCnumber"
+        );
+        let mut unsafe_saved = saved;
+        unsafe_saved.condition = "short_descriptionLIKEa^^b".into();
+        assert!(unsafe_saved.encode(None, &query, false).is_err());
+        unsafe_saved.condition = "RLQUERYtask_ci.task,>=1^ci_item=abc^ENDRLQUERY".into();
+        assert!(unsafe_saved.encode(None, &query, false).is_err());
+    }
+
+    #[test]
+    fn sorts_saved_lists_case_insensitively() {
+        let list = |title: &str| SavedList {
+            sys_id: String::new(),
+            title: title.into(),
+            table: "incident".into(),
+            condition: String::new(),
             fixed_query: String::new(),
         };
-        assert!(saved.encode(None, &ListQuery::default(), false).is_err());
+        let mut lists = vec![list("zebra"), list("beta"), list(" Alpha "), list("Beta")];
+        sort_by_title(&mut lists);
+        assert_eq!(
+            lists
+                .iter()
+                .map(|list| list.title.as_str())
+                .collect::<Vec<_>>(),
+            [" Alpha ", "Beta", "beta", "zebra"]
+        );
     }
 
     #[test]
@@ -289,6 +400,7 @@ mod tests {
     #[test]
     fn outage_saved_lists_are_single_table_sources_not_task_subtypes() {
         let saved = SavedList {
+            sys_id: String::new(),
             title: "Outages".into(),
             table: TicketKind::Outage.table().into(),
             condition: String::new(),
@@ -310,6 +422,7 @@ mod tests {
     #[test]
     fn restricts_task_sources_and_refines_without_replacing_saved_sort() {
         let saved = SavedList {
+            sys_id: String::new(),
             title: "Incidents".into(),
             table: "task".into(),
             condition: "sys_class_nameINincident,u_id_task^assigned_toDYNAMICabc^ORDERBYpriority"

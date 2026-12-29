@@ -99,6 +99,7 @@ impl KindInfo {
 #[serde(rename_all = "camelCase")]
 pub struct SourceInfo {
     pub index: usize,
+    pub key: String,
     pub label: String,
     /// `single`, `mixed`, `queue`, or `unsupported`.
     pub source: &'static str,
@@ -124,6 +125,14 @@ impl SourceInfo {
             .unwrap_or_default();
         Self {
             index,
+            key: source.saved.as_ref().map_or_else(
+                || match source.kind {
+                    SourceKind::Single(kind) => format!("kind:{}", kind_id(kind)),
+                    SourceKind::Queue => "queue".to_owned(),
+                    _ => unreachable!("built-in source has a kind"),
+                },
+                |saved| format!("saved:{}", saved.sys_id),
+            ),
             label: source.label.clone(),
             source: kind_name,
             kind,
@@ -375,6 +384,26 @@ mod tests {
             assert_eq!(parse_column(column_id(column)).unwrap(), column);
         }
         assert!(parse_kind("nope").is_err());
+    }
+
+    #[test]
+    fn saved_source_key_is_independent_of_position_and_title() {
+        let saved = spc_core::saved_lists::SavedList {
+            sys_id: "0123456789abcdef0123456789abcdef".into(),
+            title: "Assigned".into(),
+            table: "incident".into(),
+            condition: String::new(),
+            fixed_query: String::new(),
+        };
+        let first = Source::from_saved(saved.clone());
+        let renamed = Source::from_saved(spc_core::saved_lists::SavedList {
+            title: "Renamed".into(),
+            ..saved
+        });
+        assert_eq!(
+            SourceInfo::new(1, &first).key,
+            SourceInfo::new(4, &renamed).key
+        );
     }
 
     #[test]

@@ -861,12 +861,14 @@ mod tests {
 
         app.handle(crate::Message::MyListsLoaded(Ok(vec![
             SavedList {
+                sys_id: String::new(),
                 title: "Assigned".into(),
                 table: "task".into(),
                 condition: String::new(),
                 fixed_query: String::new(),
             },
             SavedList {
+                sys_id: String::new(),
                 title: "Requests".into(),
                 table: "sc_req_item".into(),
                 condition: String::new(),

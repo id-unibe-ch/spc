@@ -241,8 +241,8 @@ async function loadSources() {
     state.sources = sources;
     if (warning) banner(warning);
     renderSidebar();
-    const remembered = Number(sessionStorage.getItem('source') ?? 0);
-    selectSource(sources[remembered] ?? sources[0]);
+    const remembered = sessionStorage.getItem('source');
+    selectSource(sources.find((source) => source.key === remembered) ?? sources[0]);
   } catch (error) {
     toast(message(error), 'error');
   }
@@ -277,7 +277,7 @@ function renderSidebar() {
 }
 
 function paramsFor(source) {
-  let params = state.params.get(source.index);
+  let params = state.params.get(source.key);
   if (!params) {
     params = {
       filter: '',
@@ -287,7 +287,7 @@ function paramsFor(source) {
       sortOverridden: false,
       ticketType: null,
     };
-    state.params.set(source.index, params);
+    state.params.set(source.key, params);
   }
   return params;
 }
@@ -295,7 +295,7 @@ function paramsFor(source) {
 function selectSource(source) {
   if (!source || source.source === 'unsupported') return;
   state.source = source;
-  sessionStorage.setItem('source', String(source.index));
+  sessionStorage.setItem('source', source.key);
   const params = paramsFor(source);
   /** @type {HTMLInputElement} */ ($('filter')).value = params.filter;
   /** @type {HTMLInputElement} */ ($('search')).value = params.search;
