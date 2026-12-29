@@ -236,7 +236,7 @@ pub struct ImageViewer {
 }
 
 pub enum Modal {
-    Help,
+    Help(usize),
     Search(TextInput),
     Input {
         title: String,
@@ -244,6 +244,7 @@ pub enum Modal {
         reply: oneshot::Sender<Option<String>>,
     },
     Sort(Picker),
+    CreateKind(Picker),
     Columns(Box<ColumnDialog>),
     Filter(Box<FilterDialog>),
     Create(Box<CreateDialog>),
@@ -1372,24 +1373,14 @@ impl App {
     // ----- actions -----
 
     fn start_action(&mut self, action: Action) {
-        if let Some(running) = &self.action {
-            self.warn(format!("wait until “{running}” has finished"));
-            return;
-        }
         let Some((kind, number)) = self
             .list()
             .selected()
             .map(|row| (row.kind, row.summary.number.clone()))
         else {
-            self.warn("select a ticket first");
             return;
         };
         if kind.read_only() {
-            self.warn(format!("{} are read-only in spc", kind.plural()));
-            return;
-        }
-        if action == Action::AssignToMe && self.me.is_none() {
-            self.warn("could not determine your user id");
             return;
         }
         let unsupported = match action {
@@ -1410,8 +1401,15 @@ impl App {
             }
             _ => None,
         };
-        if let Some(what) = unsupported {
-            self.warn(format!("{} do not support {what}", kind.plural()));
+        if unsupported.is_some() {
+            return;
+        }
+        if let Some(running) = &self.action {
+            self.warn(format!("wait until “{running}” has finished"));
+            return;
+        }
+        if action == Action::AssignToMe && self.me.is_none() {
+            self.warn("could not determine your user id");
             return;
         }
         let label = match action {
@@ -1567,27 +1565,23 @@ impl App {
             self.warn(format!("wait until “{running}” has finished"));
             return;
         }
-        let kind = match self.sources[self.kind].kind {
-            SourceKind::Single(kind) => kind,
-            SourceKind::Mixed | SourceKind::Queue | SourceKind::Unsupported => {
-                self.list().selected().map_or(KINDS[0], |row| row.kind)
-            }
+        let kinds: Vec<_> = KINDS
+            .into_iter()
+            .filter(|kind| kind.supports_create())
+            .collect();
+        let current = match self.sources[self.kind].kind {
+            SourceKind::Single(kind) => Some(kind),
+            _ => self.list().selected().map(|row| row.kind),
         };
-        if kind.read_only() {
-            self.warn(format!("{} cannot be created in spc", kind.plural()));
-            return;
-        }
-        if let Some((parent, _)) = kind.parent() {
-            self.warn(format!(
-                "{} are created from their {}: select it and press T",
-                kind.plural(),
-                parent.noun()
-            ));
-            return;
-        }
-        let mut dialog = Box::new(CreateDialog::new(kind));
-        self.load_create_form(&mut dialog);
-        self.modal = Some(Modal::Create(dialog));
+        let default = kinds
+            .iter()
+            .position(|kind| Some(*kind) == current)
+            .unwrap_or(0);
+        let labels = kinds
+            .iter()
+            .map(|kind| format!("New {}", kind.noun()))
+            .collect();
+        self.modal = Some(Modal::CreateKind(Picker::single("Create", labels, default)));
     }
 
     fn create_dialog(&mut self) -> Option<&mut CreateDialog> {
@@ -2029,7 +2023,7 @@ impl App {
         }
         match key.code {
             KeyCode::Char('q') => self.quit = true,
-            KeyCode::Char('?') => self.modal = Some(Modal::Help),
+            KeyCode::Char('?') => self.modal = Some(Modal::Help(0)),
             KeyCode::Tab | KeyCode::Char('l') | KeyCode::Right => self.focus_next(),
             KeyCode::BackTab | KeyCode::Char('h') | KeyCode::Left => self.focus_previous(),
             KeyCode::Enter => match self.focus {
@@ -2222,9 +2216,26 @@ impl App {
     /// Handles a key for the open modal; the modal is put back unless it was closed.
     fn modal_key(&mut self, modal: Modal, key: KeyEvent) {
         self.modal = match modal {
-            Modal::Help => match key.code {
+            Modal::Help(scroll) => match key.code {
                 KeyCode::Esc | KeyCode::Char('q' | '?') | KeyCode::Enter => None,
-                _ => Some(Modal::Help),
+                code => Some(Modal::Help(scroll_by(scroll, code))),
+            },
+            Modal::CreateKind(mut picker) => match picker.handle(key) {
+                PickerOutcome::Accept(Some(index)) => {
+                    if let Some(kind) = KINDS
+                        .into_iter()
+                        .filter(|kind| kind.supports_create())
+                        .nth(index)
+                    {
+                        let mut dialog = Box::new(CreateDialog::new(kind));
+                        self.load_create_form(&mut dialog);
+                        Some(Modal::Create(dialog))
+                    } else {
+                        None
+                    }
+                }
+                PickerOutcome::Accept(None) | PickerOutcome::Cancel => None,
+                _ => Some(Modal::CreateKind(picker)),
             },
             Modal::Message {
                 title,
@@ -3166,12 +3177,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn task_rows_refuse_unsupported_actions() {
+    async fn task_rows_ignore_unsupported_actions() {
         let server = Server::new_async().await;
         let (mut app, _rx) = app(&server);
-        for (kind, number, parent) in [
-            (TicketKind::IncidentTask, "TASK001", "incident"),
-            (TicketKind::ChangeTask, "CTASK001", "change"),
+        for (kind, number) in [
+            (TicketKind::IncidentTask, "TASK001"),
+            (TicketKind::ChangeTask, "CTASK001"),
         ] {
             app.kind = kind_index(kind);
             app.lists[app.kind].rows.push(ListedTicket::from_summary(
@@ -3182,28 +3193,66 @@ mod tests {
                 },
             ));
             app.lists[app.kind].table.select(Some(0));
-            let plural = kind.plural();
-            for (code, warning) in [
-                ('R', format!("{plural} do not support replies")),
-                ('c', format!("{plural} do not support categorization")),
-                ('I', format!("{plural} do not support creating an incident")),
-                ('T', format!("{plural} do not support creating tasks")),
-                ('C', format!("{plural} do not support creating a change")),
-                ('t', format!("{plural} do not support state transitions")),
-                (
-                    'n',
-                    format!("{plural} are created from their {parent}: select it and press T"),
-                ),
-            ] {
+            app.status = Some(Note::Info("unchanged".into()));
+            for code in ['R', 'c', 'I', 'T', 'C', 't'] {
                 app.handle(key(KeyCode::Char(code)));
-                assert_eq!(app.status, Some(Note::Warning(warning)));
+                assert_eq!(app.status, Some(Note::Info("unchanged".into())));
                 assert!(app.action.is_none() && app.modal.is_none());
             }
         }
     }
 
     #[tokio::test]
-    async fn problem_rows_refuse_every_action_and_creation() {
+    async fn missing_and_unsupported_targets_are_noops_even_while_busy() {
+        let server = Server::new_async().await;
+        let (mut app, _rx) = app(&server);
+        app.status = Some(Note::Info("unchanged".into()));
+        app.action = Some("another action".into());
+        app.handle(key(KeyCode::Char('w')));
+        assert_eq!(app.status, Some(Note::Info("unchanged".into())));
+        app.lists[app.kind].rows.push(ListedTicket::from_summary(
+            TicketKind::Incident,
+            TicketSummary {
+                number: "INC001".into(),
+                ..TicketSummary::default()
+            },
+        ));
+        app.lists[app.kind].table.select(Some(0));
+        app.handle(key(KeyCode::Char('t')));
+        assert_eq!(app.status, Some(Note::Info("unchanged".into())));
+        app.handle(key(KeyCode::Char('w')));
+        assert_eq!(
+            app.status,
+            Some(Note::Warning(
+                "wait until “another action” has finished".into()
+            ))
+        );
+    }
+
+    #[tokio::test]
+    async fn create_picker_is_available_without_selection_and_can_be_cancelled() {
+        let server = Server::new_async().await;
+        let (mut app, mut rx) = app(&server);
+        for index in 0..app.sources.len() {
+            app.kind = index;
+            app.handle(key(KeyCode::Char('n')));
+            let Some(Modal::CreateKind(picker)) = &app.modal else {
+                panic!("expected create picker");
+            };
+            let labels: Vec<_> = picker
+                .rows()
+                .iter()
+                .map(|(item, _)| item.label.as_str())
+                .collect();
+            assert_eq!(labels, ["New incident", "New UniBe case", "New change"]);
+            app.handle(key(KeyCode::Esc));
+            assert!(app.modal.is_none());
+        }
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn problem_rows_ignore_every_action() {
         let server = Server::new_async().await;
         let (mut app, _rx) = app(&server);
         app.kind = kind_index(TicketKind::Problem);
@@ -3215,22 +3264,17 @@ mod tests {
             },
         ));
         app.lists[app.kind].table.select(Some(0));
+        app.status = Some(Note::Info("unchanged".into()));
         for code in [
             'w', 'M', 'R', 'x', 'c', 'g', 'a', 'A', 'W', 'T', 'I', 'C', 't', 'S', 'p', 'd',
         ] {
             app.handle(key(KeyCode::Char(code)));
-            assert_eq!(
-                app.status,
-                Some(Note::Warning("problems are read-only in spc".into())),
-                "{code}"
-            );
+            assert_eq!(app.status, Some(Note::Info("unchanged".into())), "{code}");
             assert!(app.action.is_none() && app.modal.is_none(), "{code}");
         }
         app.handle(key(KeyCode::Char('n')));
-        assert_eq!(
-            app.status,
-            Some(Note::Warning("problems cannot be created in spc".into()))
-        );
+        assert!(matches!(app.modal, Some(Modal::CreateKind(_))));
+        app.handle(key(KeyCode::Esc));
         assert!(app.modal.is_none());
     }
 
@@ -3272,7 +3316,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn outage_rows_refuse_every_action_and_creation() {
+    async fn outage_rows_ignore_every_action() {
         let server = Server::new_async().await;
         let (mut app, _rx) = app(&server);
         app.kind = kind_index(TicketKind::Outage);
@@ -3284,27 +3328,22 @@ mod tests {
             },
         ));
         app.lists[app.kind].table.select(Some(0));
+        app.status = Some(Note::Info("unchanged".into()));
         for code in [
             'w', 'M', 'R', 'x', 'c', 'g', 'a', 'A', 'W', 'T', 'I', 'C', 't', 'S', 'p', 'd',
         ] {
             app.handle(key(KeyCode::Char(code)));
-            assert_eq!(
-                app.status,
-                Some(Note::Warning("outages are read-only in spc".into())),
-                "{code}"
-            );
+            assert_eq!(app.status, Some(Note::Info("unchanged".into())), "{code}");
             assert!(app.action.is_none() && app.modal.is_none(), "{code}");
         }
         app.handle(key(KeyCode::Char('n')));
-        assert_eq!(
-            app.status,
-            Some(Note::Warning("outages cannot be created in spc".into()))
-        );
+        assert!(matches!(app.modal, Some(Modal::CreateKind(_))));
+        app.handle(key(KeyCode::Esc));
         assert!(app.modal.is_none());
     }
 
     #[tokio::test]
-    async fn change_rows_refuse_unsupported_actions_and_others_refuse_change_actions() {
+    async fn change_rows_ignore_unsupported_actions_and_others_ignore_change_actions() {
         let server = Server::new_async().await;
         let (mut app, _rx) = app(&server);
         app.kind = kind_index(TicketKind::Change);
@@ -3316,14 +3355,10 @@ mod tests {
             },
         ));
         app.lists[app.kind].table.select(Some(0));
-        for (code, warning) in [
-            ('R', "changes do not support replies"),
-            ('c', "changes do not support categorization"),
-            ('x', "changes do not support resolving (press t)"),
-            ('C', "changes do not support creating a change"),
-        ] {
+        app.status = Some(Note::Info("unchanged".into()));
+        for code in ['R', 'c', 'x', 'C'] {
             app.handle(key(KeyCode::Char(code)));
-            assert_eq!(app.status, Some(Note::Warning(warning.into())));
+            assert_eq!(app.status, Some(Note::Info("unchanged".into())));
             assert!(app.action.is_none() && app.modal.is_none());
         }
 
@@ -3336,15 +3371,9 @@ mod tests {
             },
         ));
         app.lists[app.kind].table.select(Some(0));
-        for (code, warning) in [
-            ('t', "incidents do not support state transitions"),
-            ('p', "incidents do not support plans"),
-            ('d', "incidents do not support schedules"),
-            ('S', "incidents do not support actual start and end times"),
-            ('F', "incidents do not support actual start and end times"),
-        ] {
+        for code in ['t', 'p', 'd', 'S', 'F'] {
             app.handle(key(KeyCode::Char(code)));
-            assert_eq!(app.status, Some(Note::Warning(warning.into())));
+            assert_eq!(app.status, Some(Note::Info("unchanged".into())));
             assert!(app.action.is_none() && app.modal.is_none());
         }
     }
@@ -3412,8 +3441,8 @@ mod tests {
         pump(&mut app, &mut rx, |app| app.list().rows.len() == 1).await;
 
         app.handle(key(KeyCode::Char('n')));
-        app.handle(key(KeyCode::Up));
-        app.handle(key(KeyCode::Right));
+        app.handle(key(KeyCode::Down));
+        app.handle(key(KeyCode::Enter));
         pump(&mut app, &mut rx, |app| match &app.modal {
             Some(Modal::Create(dialog)) => {
                 dialog.form.as_ref().map(|form| form.kind) == Some(TicketKind::UniBeCase)
@@ -3431,6 +3460,7 @@ mod tests {
             row_of(CreateField::ShortDescription),
             row_of(CreateField::AssignmentGroup),
         );
+        app.handle(key(KeyCode::Up));
         for _ in 0..short {
             app.handle(key(KeyCode::Down));
         }
