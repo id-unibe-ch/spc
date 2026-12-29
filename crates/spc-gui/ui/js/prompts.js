@@ -308,6 +308,71 @@ export function compose({ initial = '', context = [], title = 'Compose' }) {
 }
 
 /**
+ * Shows, hides, and reorders list columns; resolves the shown ids in order.
+ * @param {{ available: { id: string, label: string }[], shown: string[], defaults: string[] }} set
+ * @returns {Promise<string[] | null>}
+ */
+export function columns({ available, shown, defaults }) {
+  return modal({ title: 'Columns' }, ({ body, footer, done }) => {
+    const labels = new Map(available.map((column) => [column.id, column.label]));
+    const list = h('ul', { class: 'column-list' });
+    let rows = [];
+    const arrange = (ids) => {
+      rows = [
+        ...ids.map((id) => ({ id, shown: true })),
+        ...available.filter((column) => !ids.includes(column.id)).map(({ id }) => ({ id, shown: false })),
+      ];
+    };
+    const move = (from, step) => {
+      const to = from + step;
+      if (to < 0 || to >= rows.length) return;
+      [rows[from], rows[to]] = [rows[to], rows[from]];
+      render();
+      const buttons = list.children[to].querySelectorAll('button');
+      const button = buttons[step < 0 ? 0 : 1];
+      (button.disabled ? buttons[step < 0 ? 1 : 0] : button).focus();
+    };
+    const render = () => {
+      replace(
+        list,
+        rows.map((row, index) => {
+          const box = h('input', {
+            type: 'checkbox',
+            checked: row.shown,
+            disabled: row.id === 'number',
+            onchange: () => (row.shown = box.checked),
+          });
+          return h(
+            'li',
+            null,
+            h('label', { class: 'grow' }, box, ` ${labels.get(row.id)}`),
+            h('button', { title: 'Move up', disabled: index === 0, onclick: () => move(index, -1) }, '↑'),
+            h('button', { title: 'Move down', disabled: index === rows.length - 1, onclick: () => move(index, 1) }, '↓'),
+          );
+        }),
+      );
+    };
+    arrange(shown);
+    render();
+    body.append(list);
+    footer.append(
+      h(
+        'button',
+        {
+          onclick: () => {
+            arrange(defaults);
+            render();
+          },
+        },
+        'Defaults',
+      ),
+      h('button', { onclick: () => done(null) }, 'Cancel'),
+      h('button', { class: 'primary', onclick: () => done(rows.filter((row) => row.shown).map((row) => row.id)) }, 'Save'),
+    );
+  });
+}
+
+/**
  * Read-only information.
  * @param {string} title
  * @param {Node} content

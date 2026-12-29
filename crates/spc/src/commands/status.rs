@@ -8,10 +8,11 @@ use crossterm::{
     execute,
     terminal::{Clear, ClearType},
 };
-use ratatui::text::Line;
 
+use super::row::{ColumnArgs, compact, shorten, width};
 use spc_core::attention::{self, Attention};
 use spc_core::client::{CurrentUser, ServiceNowClient};
+use spc_core::columns::{self, ColumnSet, ListColumn};
 use spc_core::credentials::KeyringCredentialStore;
 use spc_core::images::is_valid_sys_id;
 use spc_core::query::{Column, Filter, ListQuery, MultiFilter, Selection};
@@ -40,7 +41,7 @@ struct Assignments {
     /// separately so replies beyond the list limits are not missed.
     replies: Vec<(TicketKind, TicketSummary)>,
     /// Filled by [`Assignments::mark_attention`]; the state column shows the reason instead.
-    attention: Vec<TicketSummary>,
+    attention: Vec<(TicketKind, TicketSummary)>,
 }
 
 impl Assignments {
@@ -68,19 +69,25 @@ impl Assignments {
         let others = lists
             .into_iter()
             .flat_map(|(kind, tickets)| tickets.iter().map(move |ticket| (kind, ticket)));
-        let mut found: Vec<(Attention, TicketSummary)> = Vec::new();
+        let mut found: Vec<(Attention, TicketKind, TicketSummary)> = Vec::new();
         for (kind, ticket) in replies.chain(others) {
-            if found.iter().any(|(_, known)| known.number == ticket.number) {
+            if found
+                .iter()
+                .any(|(_, _, known)| known.number == ticket.number)
+            {
                 continue;
             }
             if let Some(attention) = context.attention(kind, &ticket.tracking) {
                 let mut ticket = ticket.clone();
                 ticket.state = attention.column().to_owned();
-                found.push((attention, ticket));
+                found.push((attention, kind, ticket));
             }
         }
-        found.sort_by_key(|(attention, _)| *attention);
-        self.attention = found.into_iter().map(|(_, ticket)| ticket).collect();
+        found.sort_by_key(|(attention, _, _)| *attention);
+        self.attention = found
+            .into_iter()
+            .map(|(_, kind, ticket)| (kind, ticket))
+            .collect();
     }
 }
 
@@ -90,11 +97,14 @@ pub struct StatusCommand {
     #[arg(long, value_name = "SECONDS", num_args = 0..=1, default_missing_value = "30",
         value_parser = clap::value_parser!(u32).range(1..))]
     pub watch: Option<u32>,
+    #[command(flatten)]
+    pub columns: ColumnArgs,
 }
 
 impl StatusCommand {
     pub async fn run(self) -> anyhow::Result<()> {
         check_watch(self.watch, stdout().is_terminal())?;
+        let columns = self.columns.resolve(ColumnSet::Tickets)?;
         let profile = KeyringCredentialStore::load()
             .context("cannot show assignments without a saved login; run `spc login` first")?;
         let client = super::connect(&profile).await?;
@@ -137,6 +147,7 @@ impl StatusCommand {
                 width,
                 height,
                 refreshed_at.as_deref(),
+                &columns,
             );
             if self.watch.is_some() {
                 execute!(stdout(), MoveTo(0, 0), Clear(ClearType::All))?;
@@ -311,73 +322,62 @@ async fn load_assignments(client: &ServiceNowClient) -> anyhow::Result<Assignmen
     })
 }
 
-fn clean(value: &str) -> String {
-    value
-        .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect()
-}
-
-fn width(value: &str) -> usize {
-    Line::from(value).width()
-}
-
-fn shorten(value: &str, max_width: usize) -> String {
-    let value = clean(value);
-    if width(&value) <= max_width {
-        return value;
-    }
-    if max_width == 0 {
-        return String::new();
-    }
-    let mut result = String::new();
-    for character in value.chars() {
-        result.push(character);
-        if width(&result) >= max_width {
-            result.pop();
-            break;
-        }
-    }
-    result.push('…');
-    result
-}
-
-fn row(ticket: &TicketSummary, max_width: usize, show_group: bool) -> String {
+/// The number, the short description in the remaining space, and the other columns that fit.
+fn row(
+    kind: TicketKind,
+    ticket: &TicketSummary,
+    columns: &[ListColumn],
+    max_width: usize,
+) -> String {
     let number = shorten(&ticket.number, max_width);
     let remaining = max_width.saturating_sub(width(&number));
     if remaining <= 2 {
         return number;
     }
-    let state = if ticket.state.is_empty() {
-        String::new()
-    } else {
-        format!("  [{}]", shorten(&ticket.state, 12))
-    };
-    let state = if width(&state) + 2 < remaining {
-        state
-    } else {
-        String::new()
-    };
-    let group = ticket
-        .assignment_group
-        .as_ref()
-        .filter(|_| show_group)
-        .map(|group| format!("  ({})", shorten(&group.display_value, 12)))
-        .filter(|group| width(group) + width(&state) + 10 <= remaining)
-        .unwrap_or_default();
-    let description_width = remaining - 2 - width(&state) - width(&group);
+    let described = columns.contains(&ListColumn::ShortDescription);
+    let reserved = if described { 10 } else { 2 };
+    let mut extras = String::new();
+    for &column in columns {
+        if matches!(
+            column,
+            ListColumn::Number | ListColumn::ShortDescription | ListColumn::Attention
+        ) {
+            continue;
+        }
+        let value = compact(column, kind, ticket);
+        if value.is_empty() {
+            continue;
+        }
+        let extra = match column {
+            ListColumn::State => format!("  [{}]", shorten(&value, 12)),
+            ListColumn::AssignmentGroup => format!("  ({})", shorten(&value, 12)),
+            ListColumn::Requester
+            | ListColumn::Caller
+            | ListColumn::OpenedBy
+            | ListColumn::CreatedBy
+            | ListColumn::AssignedTo => format!("  {}", shorten(&value, 20)),
+            _ => format!("  {}", shorten(&value, 12)),
+        };
+        if width(&extras) + width(&extra) + reserved <= remaining {
+            extras.push_str(&extra);
+        }
+    }
+    if !described {
+        return format!("{number}{extras}");
+    }
+    let description_width = remaining - 2 - width(&extras);
     format!(
-        "{number}  {}{state}{group}",
+        "{number}  {}{extras}",
         shorten(&ticket.short_description, description_width)
     )
 }
 
 fn section(
     title: &str,
-    tickets: &[TicketSummary],
+    tickets: &[(TicketKind, &TicketSummary)],
+    columns: &[ListColumn],
     max_width: usize,
     max_rows: usize,
-    show_group: bool,
 ) -> Vec<String> {
     let mut lines = vec![shorten(title, max_width)];
     if tickets.is_empty() {
@@ -392,7 +392,7 @@ fn section(
             tickets
                 .iter()
                 .take(visible)
-                .map(|ticket| row(ticket, max_width, show_group)),
+                .map(|&(kind, ticket)| row(kind, ticket, columns, max_width)),
         );
         if visible < tickets.len() {
             lines.push(shorten(
@@ -404,21 +404,40 @@ fn section(
     lines
 }
 
-/// Section title, tickets, and whether rows show the assignment group.
-type Section<'a> = (&'a str, &'a [TicketSummary], bool);
+/// Section title, ticket kind, tickets, and whether rows show who the ticket is assigned to.
+type Section<'a> = (&'a str, TicketKind, &'a [TicketSummary], bool);
+
+fn section_lines(
+    (title, kind, tickets, show_assignment): Section,
+    columns: &[ListColumn],
+    max_width: usize,
+    max_rows: usize,
+) -> Vec<String> {
+    // The assignment is implied in the sections of your own tickets; a section has one kind.
+    let columns: Vec<_> = columns::visible(columns, ColumnSet::Tickets, false)
+        .into_iter()
+        .filter(|column| {
+            show_assignment
+                || !matches!(column, ListColumn::AssignmentGroup | ListColumn::AssignedTo)
+        })
+        .collect();
+    let tickets: Vec<_> = tickets.iter().map(|ticket| (kind, ticket)).collect();
+    section(title, &tickets, &columns, max_width, max_rows)
+}
 
 fn append_pair(
     lines: &mut Vec<String>,
     left: Section,
     right: Section,
+    columns: &[ListColumn],
     terminal_width: usize,
     max_rows: usize,
 ) {
     if terminal_width >= 2 * MIN_COLUMN_WIDTH + width(SEPARATOR) {
         let left_width = (terminal_width - width(SEPARATOR)) / 2;
         let right_width = terminal_width - left_width - width(SEPARATOR);
-        let left_lines = section(left.0, left.1, left_width, max_rows, left.2);
-        let right_lines = section(right.0, right.1, right_width, max_rows, right.2);
+        let left_lines = section_lines(left, columns, left_width, max_rows);
+        let right_lines = section_lines(right, columns, right_width, max_rows);
         for index in 0..left_lines.len().max(right_lines.len()) {
             let lhs = left_lines.get(index).map(String::as_str).unwrap_or("");
             let rhs = right_lines.get(index).map(String::as_str).unwrap_or("");
@@ -428,9 +447,9 @@ fn append_pair(
             ));
         }
     } else {
-        lines.extend(section(left.0, left.1, terminal_width, max_rows, left.2));
+        lines.extend(section_lines(left, columns, terminal_width, max_rows));
         lines.push(String::new());
-        lines.extend(section(right.0, right.1, terminal_width, max_rows, right.2));
+        lines.extend(section_lines(right, columns, terminal_width, max_rows));
     }
 }
 
@@ -440,56 +459,71 @@ fn format_status(
     terminal_width: usize,
     terminal_height: Option<usize>,
     refreshed_at: Option<&str>,
+    columns: &[ListColumn],
 ) -> String {
     let terminal_width = terminal_width.max(1);
     let wide = terminal_width >= 2 * MIN_COLUMN_WIDTH + width(SEPARATOR);
-    let pairs = [
+    fn own<'a>(title: &'a str, kind: TicketKind, tickets: &'a [TicketSummary]) -> Section<'a> {
+        (title, kind, tickets, false)
+    }
+    fn group<'a>(title: &'a str, kind: TicketKind, tickets: &'a [TicketSummary]) -> Section<'a> {
+        (title, kind, tickets, true)
+    }
+    let pairs: [(Section, Section); 5] = [
         (
-            (
+            own(
                 "Assigned Incidents",
-                assignments.incidents.as_slice(),
-                false,
+                TicketKind::Incident,
+                &assignments.incidents,
             ),
-            ("Assigned UniBe Cases", assignments.cases.as_slice(), false),
+            own(
+                "Assigned UniBe Cases",
+                TicketKind::UniBeCase,
+                &assignments.cases,
+            ),
         ),
         (
-            (
+            group(
                 "Group Incidents",
-                assignments.group_incidents.as_slice(),
-                true,
+                TicketKind::Incident,
+                &assignments.group_incidents,
             ),
-            (
+            group(
                 "Group UniBe Cases",
-                assignments.group_cases.as_slice(),
-                true,
+                TicketKind::UniBeCase,
+                &assignments.group_cases,
             ),
         ),
         (
-            (
+            own(
                 "Assigned Incident Tasks",
-                assignments.tasks.as_slice(),
-                false,
+                TicketKind::IncidentTask,
+                &assignments.tasks,
             ),
-            (
+            group(
                 "Group Incident Tasks",
-                assignments.group_tasks.as_slice(),
-                true,
+                TicketKind::IncidentTask,
+                &assignments.group_tasks,
             ),
         ),
         (
-            ("Assigned Changes", assignments.changes.as_slice(), false),
-            ("Group Changes", assignments.group_changes.as_slice(), true),
+            own("Assigned Changes", TicketKind::Change, &assignments.changes),
+            group(
+                "Group Changes",
+                TicketKind::Change,
+                &assignments.group_changes,
+            ),
         ),
         (
-            (
+            own(
                 "Assigned Change Tasks",
-                assignments.change_tasks.as_slice(),
-                false,
+                TicketKind::ChangeTask,
+                &assignments.change_tasks,
             ),
-            (
+            group(
                 "Group Change Tasks",
-                assignments.group_change_tasks.as_slice(),
-                true,
+                TicketKind::ChangeTask,
+                &assignments.group_change_tasks,
             ),
         ),
     ];
@@ -515,16 +549,33 @@ fn format_status(
         ),
         String::new(),
     ];
+    let attention: Vec<_> = assignments
+        .attention
+        .iter()
+        .map(|(kind, ticket)| (*kind, ticket))
+        .collect();
+    // The state of these rows is the reason, so it is always shown.
+    let mut attention_columns = columns.to_vec();
+    if !attention_columns.contains(&ListColumn::State) {
+        attention_columns.insert(1.min(attention_columns.len()), ListColumn::State);
+    }
     lines.extend(section(
         "Needs Attention",
-        &assignments.attention,
+        &attention,
+        &attention_columns,
         terminal_width,
         rows(0),
-        true,
     ));
     for (index, (left, right)) in pairs.into_iter().enumerate() {
         lines.push(String::new());
-        append_pair(&mut lines, left, right, terminal_width, rows(index + 1));
+        append_pair(
+            &mut lines,
+            left,
+            right,
+            columns,
+            terminal_width,
+            rows(index + 1),
+        );
     }
     if let Some(refreshed_at) = refreshed_at {
         lines.push(String::new());
@@ -561,7 +612,29 @@ mod tests {
             cmdb_ci: None,
             outage: Default::default(),
             tracking: Default::default(),
+            ..TicketSummary::default()
         }
+    }
+
+    fn defaults() -> Vec<ListColumn> {
+        ColumnSet::Tickets.default_columns()
+    }
+
+    #[test]
+    fn rows_show_the_chosen_columns_that_fit() {
+        let mut item = ticket("INC001", "Printer", "New");
+        item.priority = "3 - Moderate".into();
+        item.u_affected_user_email = "ann@example.org".into();
+        let columns = [
+            ListColumn::Number,
+            ListColumn::Requester,
+            ListColumn::Priority,
+        ];
+        assert_eq!(
+            row(TicketKind::Incident, &item, &columns, 80),
+            "INC001  ann@example.org  P3"
+        );
+        assert_eq!(row(TicketKind::Incident, &item, &columns, 12), "INC001  P3");
     }
 
     fn assignments(
@@ -779,6 +852,7 @@ mod tests {
             110,
             None,
             Some("2026-12-18 09:15:29"),
+            &defaults(),
         );
         assert!(wide.contains("Assigned Incidents"));
         assert!(wide.contains("Assigned UniBe Cases"));
@@ -793,7 +867,14 @@ mod tests {
         assert!(wide.contains("[In Progress]"));
         assert!(wide.contains('…'));
         assert!(wide.lines().all(|line| width(line) <= 110));
-        let narrow = format_status(&assignments, "https://portal.example", 42, None, None);
+        let narrow = format_status(
+            &assignments,
+            "https://portal.example",
+            42,
+            None,
+            None,
+            &defaults(),
+        );
         assert!(!narrow.contains('│'));
         assert!(narrow.lines().all(|line| width(line) <= 42));
         assert!(narrow.find("Assigned Incidents") < narrow.find("Assigned UniBe Cases"));
@@ -832,7 +913,7 @@ mod tests {
         let marked: Vec<_> = assignments
             .attention
             .iter()
-            .map(|ticket| (ticket.number.as_str(), ticket.state.as_str()))
+            .map(|(_, ticket)| (ticket.number.as_str(), ticket.state.as_str()))
             .collect();
         assert_eq!(
             marked,
@@ -843,7 +924,14 @@ mod tests {
                 ("TASK001", "Updated")
             ]
         );
-        let output = format_status(&assignments, "https://portal.example", 110, Some(30), None);
+        let output = format_status(
+            &assignments,
+            "https://portal.example",
+            110,
+            Some(30),
+            None,
+            &defaults(),
+        );
         assert!(output.find("Needs Attention") < output.find("Assigned Incidents"));
         assert!(output.contains("[Reply]"));
         assert!(output.lines().count() <= 30, "{output}");
@@ -857,6 +945,7 @@ mod tests {
             80,
             None,
             None,
+            &defaults(),
         );
         assert!(!output.contains('\x1b'));
         assert!(output.contains("Bad line"));
@@ -895,6 +984,7 @@ mod tests {
             100,
             Some(24),
             Some("2026-12-18 09:15:29"),
+            &defaults(),
         );
         assert!(output.lines().count() <= 24);
         assert!(output.contains("Assigned Incidents"));
@@ -903,7 +993,14 @@ mod tests {
         assert!(output.contains("Group Changes"));
         assert!(output.contains("Needs Attention"));
         assert!(output.contains("+19 more"));
-        let narrow = format_status(&assignments, "https://portal.example", 60, Some(40), None);
+        let narrow = format_status(
+            &assignments,
+            "https://portal.example",
+            60,
+            Some(40),
+            None,
+            &defaults(),
+        );
         assert!(narrow.lines().count() <= 40);
         assert!(narrow.contains("Group Incident Tasks"));
         assert!(output.contains("Last refreshed: 2026-12-18 09:15:29"));

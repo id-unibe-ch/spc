@@ -569,6 +569,10 @@ a.link:hover, .document a:hover { text-decoration: underline; }
 .context-menu li.disabled { opacity: 0.45; cursor: not-allowed; }
 .context-menu li.separator { height: 1px; padding: 0; margin: 4px 0; background: var(--border); cursor: default; }
 
+.column-list { list-style: none; margin: 0; padding: 0; }
+.column-list li { display: flex; align-items: center; gap: 4px; padding: 2px 0; }
+.column-list .grow { flex: 1; }
+
 .help-table { border-collapse: collapse; width: 100%; }
 .help-table td { padding: 3px 8px; }
 .help-table td:first-child { white-space: nowrap; width: 1%; }

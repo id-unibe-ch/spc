@@ -44,6 +44,19 @@ pub(crate) fn normalize_record_for_kind(record: &mut Value, kind: TicketKind) {
         if let Some(customer) = customer {
             fields.insert("customer_sys_id".to_owned(), Value::String(customer));
         }
+        // Mixed `task` lists only know the type-specific fields dot-walked.
+        if let Some((table, _)) = walked.split_once('.') {
+            for name in [
+                "caller_id",
+                "u_affected_user",
+                "u_affected_user_email",
+                "u_affected_user_name",
+            ] {
+                if let Some(value) = fields.remove(&format!("{table}.{name}")) {
+                    fields.insert(name.to_owned(), value);
+                }
+            }
+        }
     }
     normalize_record(record);
     if kind == TicketKind::Outage
@@ -559,6 +572,44 @@ pub struct TicketSummary {
         skip_serializing_if = "Option::is_none"
     )]
     pub cmdb_ci: Option<Reference>,
+    #[serde(
+        default,
+        deserialize_with = "optional_reference",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub caller_id: Option<Reference>,
+    #[serde(
+        default,
+        deserialize_with = "optional_reference",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub u_affected_user: Option<Reference>,
+    #[serde(
+        default,
+        deserialize_with = "optional_reference",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub opened_by: Option<Reference>,
+    /// User name that created the record (`guest` for most external senders).
+    #[serde(
+        default,
+        deserialize_with = "nullable_string",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub sys_created_by: String,
+    /// Address of an external sender.
+    #[serde(
+        default,
+        deserialize_with = "nullable_string",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub u_affected_user_email: String,
+    #[serde(
+        default,
+        deserialize_with = "nullable_string",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub u_affected_user_name: String,
     #[serde(flatten)]
     pub outage: OutageDetails,
     #[serde(flatten, skip_serializing)]
@@ -576,6 +627,12 @@ impl TicketSummary {
             assignment_group: ticket.assignment_group.clone(),
             assigned_to: ticket.assigned_to.clone(),
             cmdb_ci: ticket.cmdb_ci.clone(),
+            caller_id: ticket.caller_id.clone(),
+            u_affected_user: ticket.u_affected_user.clone(),
+            opened_by: ticket.opened_by.clone(),
+            sys_created_by: ticket.sys_created_by.clone(),
+            u_affected_user_email: ticket.u_affected_user_email.clone(),
+            u_affected_user_name: ticket.u_affected_user_name.clone(),
             outage: ticket.outage.clone(),
             tracking: ticket.tracking(),
         }
@@ -603,6 +660,24 @@ pub struct Ticket {
     pub u_affected_user: Option<Reference>,
     #[serde(default, deserialize_with = "optional_reference")]
     pub opened_by: Option<Reference>,
+    #[serde(
+        default,
+        deserialize_with = "nullable_string",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub sys_created_by: String,
+    #[serde(
+        default,
+        deserialize_with = "nullable_string",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub u_affected_user_email: String,
+    #[serde(
+        default,
+        deserialize_with = "nullable_string",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub u_affected_user_name: String,
     #[serde(default, deserialize_with = "optional_reference")]
     pub company: Option<Reference>,
     #[serde(

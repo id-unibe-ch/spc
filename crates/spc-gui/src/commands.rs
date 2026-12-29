@@ -12,6 +12,7 @@ use spc_core::activity::ActivityView;
 use spc_core::attachments;
 use spc_core::change::WorkTime;
 use spc_core::client::ServiceNowClient;
+use spc_core::columns::{ColumnSet, Columns};
 use spc_core::credentials::{KeyringCredentialStore, LoginProfile};
 use spc_core::detail::fetch_detail;
 use spc_core::journal::JournalKind;
@@ -23,8 +24,8 @@ use spc_core::ticket::{ListRequest, ListedTicket, TicketKind, TicketSummary};
 
 use crate::bridge::{Emit, GuiBridge, PromptEvent};
 use crate::dto::{
-    ActionDone, AttachmentInfo, DetailInfo, ImageInfo, KindInfo, ListParams, Page, Row,
-    SessionInfo, SourceInfo, kind_id, parse_kind,
+    ActionDone, AttachmentInfo, ColumnSetInfo, ColumnSettings, DetailInfo, ImageInfo, KindInfo,
+    ListParams, Page, Row, SessionInfo, SourceInfo, kind_id, parse_kind,
 };
 use crate::state::{AppState, Loaded, Session, lock};
 
@@ -178,6 +179,34 @@ pub async fn sources(state: State<'_, AppState>) -> Result<Sources> {
         sources: infos,
         warning,
     })
+}
+
+#[tauri::command]
+pub async fn columns() -> ColumnSettings {
+    let (columns, warning) = match Columns::load() {
+        Ok(columns) => (columns, None),
+        Err(error) => (
+            Columns::default(),
+            Some(format!("{error:#}; showing the default columns")),
+        ),
+    };
+    ColumnSettings {
+        tickets: ColumnSetInfo::new(ColumnSet::Tickets, &columns),
+        outages: ColumnSetInfo::new(ColumnSet::Outages, &columns),
+        warning,
+    }
+}
+
+/// Keeps the shown columns of `set` (`tickets` or `outages`) in `config.toml`.
+#[tauri::command]
+pub async fn save_columns(set: String, columns: Vec<String>) -> Result<()> {
+    let set = [ColumnSet::Tickets, ColumnSet::Outages]
+        .into_iter()
+        .find(|candidate| candidate.key() == set)
+        .ok_or_else(|| format!("unknown column set `{set}`"))?;
+    let mut settings = Columns::default();
+    settings.set(set, set.parse(&columns).map_err(error)?);
+    settings.save(set).map_err(error)
 }
 
 #[tauri::command]

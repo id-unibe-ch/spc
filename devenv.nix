@@ -18,6 +18,7 @@
     export GIO_EXTRA_MODULES="${pkgs.glib-networking}/lib/gio/modules''${GIO_EXTRA_MODULES:+:$GIO_EXTRA_MODULES}"
   '';
   languages.rust.enable = true;
+  languages.javascript.enable = true;
 
   git-hooks.hooks = {
     trim-trailing-whitespace.enable = true;

@@ -85,7 +85,7 @@ pub fn is_session_rejected(error: &anyhow::Error) -> bool {
 }
 const ATTACHMENT_PATH: &str = "/api/now/v1/attachment";
 const MAX_DOWNLOAD_BYTES: usize = 25 * 1024 * 1024;
-const TICKET_FIELDS: &str = "sys_id,number,short_description,state,priority,impact,urgency,caller_id,u_affected_user,opened_by,company,assigned_to,assignment_group,u_description_html,description,u_technical_service,service_offering,business_service,contact_type,u_competence_center,incident,watch_list,work_notes_list,comments_and_work_notes,u_customer_reply_pending,sys_updated_on,sys_updated_by";
+const TICKET_FIELDS: &str = "sys_id,number,short_description,state,priority,impact,urgency,caller_id,u_affected_user,opened_by,sys_created_by,u_affected_user_email,u_affected_user_name,company,assigned_to,assignment_group,u_description_html,description,u_technical_service,service_offering,business_service,contact_type,u_competence_center,incident,watch_list,work_notes_list,comments_and_work_notes,u_customer_reply_pending,sys_updated_on,sys_updated_by";
 const OUTAGE_FIELDS: &str = "sys_id,number,short_description,cmdb_ci,begin,end,duration,type,details,message,sys_updated_on,sys_updated_by";
 /// The Change Management API (`sn_chg_rest`): process states, transitions, and creation.
 const CHANGE_API_PATH: &str = "/api/sn_chg_rest/v1/change";
@@ -100,10 +100,13 @@ const PORTAL_PAGE_PATH: &str = "/api/now/sp/page";
 const BUILD_PAGE_PATH: &str = "/login.do";
 const MAX_BUILD_PAGE_BYTES: usize = 4 * 1024 * 1024;
 const TICKET_PAGE_ID: &str = "ticket";
-const TICKET_LIST_FIELDS: &str = "number,short_description,state,priority,assignment_group,assigned_to,sys_id,u_customer_reply_pending,caller_id,u_affected_user,sys_updated_on,sys_updated_by";
+const TICKET_LIST_FIELDS: &str = "number,short_description,state,priority,assignment_group,assigned_to,sys_id,u_customer_reply_pending,caller_id,u_affected_user,opened_by,sys_created_by,u_affected_user_email,u_affected_user_name,sys_updated_on,sys_updated_by";
 /// Mixed `task` lists: the customer fields dot-walked ([`TicketKind::customer_query_field`]).
-const TASK_CUSTOMER_FIELDS: &str =
-    "ref_incident.caller_id,ref_sn_customerservice_unibe_case.u_affected_user";
+const TASK_CUSTOMER_FIELDS: &str = "ref_incident.caller_id,ref_incident.u_affected_user,\
+    ref_incident.u_affected_user_email,ref_incident.u_affected_user_name,\
+    ref_sn_customerservice_unibe_case.u_affected_user,\
+    ref_sn_customerservice_unibe_case.u_affected_user_email,\
+    ref_sn_customerservice_unibe_case.u_affected_user_name";
 const OUTAGE_LIST_FIELDS: &str =
     "number,short_description,cmdb_ci,begin,end,duration,type,sys_id,sys_updated_on,sys_updated_by";
 /// The new-record form; opening it does not create anything.
@@ -2496,7 +2499,7 @@ mod tests {
                 Matcher::UrlEncoded("sysparm_offset".into(), "10".into()),
                 Matcher::UrlEncoded(
                     "sysparm_fields".into(),
-                    "number,short_description,state,priority,assignment_group,assigned_to,sys_id,u_customer_reply_pending,caller_id,u_affected_user,sys_updated_on,sys_updated_by".into(),
+                    "number,short_description,state,priority,assignment_group,assigned_to,sys_id,u_customer_reply_pending,caller_id,u_affected_user,opened_by,sys_created_by,u_affected_user_email,u_affected_user_name,sys_updated_on,sys_updated_by".into(),
                 ),
                 Matcher::UrlEncoded("sysparm_display_value".into(), "all".into()),
             ]))

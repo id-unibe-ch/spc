@@ -7,6 +7,7 @@ use comfy_table::{Attribute, Cell, Color};
 use serde::Serialize;
 use url::Url;
 
+use super::row::ColumnArgs;
 use super::terminal_image::{render_in_terminal, terminal_graphics_supported};
 use spc_core::actions::{
     self, Interaction, WatchRequest, load_activity, load_images, load_related, load_watchers,
@@ -16,6 +17,7 @@ use spc_core::attachments::{self, Attachment};
 use spc_core::attention::{self, Attention};
 use spc_core::change::{PlanField, WorkTime};
 use spc_core::client::ServiceNowClient;
+use spc_core::columns::{self, ColumnSet, ListColumn};
 use spc_core::creation::CreateField;
 use spc_core::credentials::KeyringCredentialStore;
 use spc_core::editor;
@@ -23,7 +25,7 @@ use spc_core::images::{self, ImageRef, link_inline_images};
 use spc_core::journal::JournalKind;
 use spc_core::list_filter::ListOptions;
 use spc_core::markdown::{self, Document, Rendered};
-use spc_core::presentation::{detail_document, image_label, reference};
+use spc_core::presentation::{detail_document, image_label};
 use spc_core::query::{Column, Sort};
 use spc_core::seen::Seen;
 use spc_core::ticket::{
@@ -525,6 +527,8 @@ pub struct ListArgs {
     /// Sort direction
     #[arg(long, value_enum, ignore_case = true, default_value_t = SortDirection::Desc)]
     pub sort_direction: SortDirection,
+    #[command(flatten)]
+    pub columns: ColumnArgs,
 }
 
 const FILTER_HELP: &str = "\
@@ -575,8 +579,15 @@ impl ListArgs {
     pub async fn run(self, kind: TicketKind) -> anyhow::Result<()> {
         let request = ListRequest::new(self.limit, self.offset)?;
         let options = self.options();
-        // Reject malformed filters before requiring a saved login.
+        // Reject malformed filters and columns before requiring a saved login.
         options.parse()?;
+        let columns = match self.format {
+            OutputFormat::Text => {
+                let set = ColumnSet::of(Some(kind));
+                columns::visible(&self.columns.resolve(set)?, set, false)
+            }
+            OutputFormat::Json => Vec::new(),
+        };
         let client = client().await?;
         let query = options.query(&client, kind).await?;
         let tickets = client.list(kind, &query, request).await?;
@@ -593,7 +604,7 @@ impl ListArgs {
             .collect();
         let output = match self.format {
             OutputFormat::Json => serde_json::to_string_pretty(&rows)?,
-            OutputFormat::Text => format_list(kind, &rows),
+            OutputFormat::Text => format_list(kind, &rows, &columns),
         };
         println!("{output}");
         Ok(())
@@ -1543,65 +1554,29 @@ fn attention_cell(attention: Option<Attention>) -> Cell {
     }
 }
 
-pub fn format_list(kind: TicketKind, rows: &[ListRow]) -> String {
+pub fn format_list(kind: TicketKind, rows: &[ListRow], columns: &[ListColumn]) -> String {
     if rows.is_empty() {
         return format!("No {} found.", kind.plural());
     }
 
     let mut table = new_table();
-    if kind == TicketKind::Outage {
-        table.set_header(
-            [
-                "Number",
-                "Type",
-                "Begin",
-                "End",
-                "Configuration item",
-                "Attention",
-                "Short description",
-            ]
-            .map(header),
-        );
-        for row in rows {
-            let ticket = &row.summary;
-            table.add_row([
-                Cell::new(&ticket.number),
-                Cell::new(&ticket.outage.outage_type),
-                Cell::new(&ticket.outage.begin),
-                Cell::new(&ticket.outage.end),
-                Cell::new(reference(&ticket.cmdb_ci, "-")),
-                attention_cell(row.attention),
-                Cell::new(&ticket.short_description),
-            ]);
-        }
-        return table.to_string();
-    }
-
-    table.set_header(
-        [
-            "Number",
-            "Priority",
-            "State",
-            "Attention",
-            "Assignment group",
-            "Assigned to",
-            "Short description",
-        ]
-        .map(header),
-    );
+    table.set_header(columns.iter().map(|column| header(column.label())));
     for row in rows {
-        let ticket = &row.summary;
-        table.add_row([
-            Cell::new(&ticket.number),
-            Cell::new(&ticket.priority),
-            Cell::new(&ticket.state),
-            attention_cell(row.attention),
-            Cell::new(reference(&ticket.assignment_group, "Unassigned")),
-            Cell::new(reference(&ticket.assigned_to, "-")),
-            Cell::new(&ticket.short_description),
-        ]);
+        table.add_row(columns.iter().map(|column| list_cell(*column, kind, row)));
     }
     table.to_string()
+}
+
+fn list_cell(column: ListColumn, kind: TicketKind, row: &ListRow) -> Cell {
+    if column == ListColumn::Attention {
+        return attention_cell(row.attention);
+    }
+    let text = column.text(kind, &row.summary);
+    Cell::new(match column {
+        ListColumn::AssignmentGroup if text.is_empty() => "Unassigned".to_owned(),
+        ListColumn::AssignedTo | ListColumn::ConfigurationItem if text.is_empty() => "-".to_owned(),
+        _ => text,
+    })
 }
 
 pub fn format_metadata(kind: TicketKind, ticket: &Ticket, attention: Option<Attention>) -> String {
@@ -1672,8 +1647,9 @@ mod tests {
 
     #[test]
     fn list_renders_table_or_empty_message() {
+        let columns = columns::Columns::default().visible(Some(TicketKind::Incident));
         assert_eq!(
-            format_list(TicketKind::Incident, &[]),
+            format_list(TicketKind::Incident, &[], &columns),
             "No incidents found."
         );
 
@@ -1691,7 +1667,11 @@ mod tests {
                 attention: None,
             },
         ];
-        let output = format_list(TicketKind::Incident, &rows);
+        let chosen = [ListColumn::ShortDescription, ListColumn::Number];
+        let narrowed = format_list(TicketKind::Incident, &rows, &chosen);
+        assert!(!narrowed.contains("Service Desk"), "{narrowed}");
+        assert!(narrowed.find("Short description") < narrowed.find("Number"));
+        let output = format_list(TicketKind::Incident, &rows, &columns);
         assert!(output.contains("Reply"), "{output}");
         let json = serde_json::to_value(&rows).unwrap();
         assert_eq!(json[0]["attention"], "reply");
@@ -1721,7 +1701,7 @@ mod tests {
         assert!(!metadata.contains("Caller"), "{metadata}");
         assert!(metadata.contains("Affected user"));
         assert_eq!(
-            format_list(TicketKind::UniBeCase, &[]),
+            format_list(TicketKind::UniBeCase, &[], &[]),
             "No UniBe cases found."
         );
     }

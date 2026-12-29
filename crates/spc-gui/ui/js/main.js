@@ -6,7 +6,8 @@ import { $, h, replace, typing } from './dom.js';
 import * as dialogs from './prompts.js';
 
 /** @typedef {{ keyword: string, label: string, marker: string }} Attention */
-/** @typedef {{ kind: string, number: string, shortDescription: string, state: string, priority: string, assignmentGroup: string, assignedTo: string, outageType: string, begin: string, end: string, configurationItem: string, attention: Attention | null }} Row */
+/** @typedef {{ kind: string, number: string, shortDescription: string, state: string, cells: Record<string, string>, attention: Attention | null }} Row */
+/** @typedef {{ available: { id: string, label: string }[], shown: string[], defaults: string[] }} ColumnSetInfo */
 /** @typedef {{ id: string, noun: string, plural: string, readOnly: boolean, create: boolean, reply: boolean, categorize: boolean, resolve: boolean, watchers: boolean, images: boolean, changeProcess: boolean, createChange: boolean, createIncident: boolean, createTask: boolean, sortColumns: string[] }} KindInfo */
 /** @typedef {{ index: number, label: string, source: string, kind: string | null, saved: boolean, sort: { column: string, descending: boolean }, includeInactive: boolean }} SourceInfo */
 
@@ -17,6 +18,8 @@ const state = {
   sources: [],
   /** @type {SourceInfo | null} */
   source: null,
+  /** @type {{ tickets: ColumnSetInfo, outages: ColumnSetInfo } | null} */
+  columns: null,
   /** Per-source list parameters, kept while the app runs. */
   params: new Map(),
   /** @type {Row[]} */
@@ -43,23 +46,23 @@ const COLUMN_LABELS = {
   assigned_to: 'Assigned to',
 };
 
-const TICKET_COLUMNS = [
-  { id: 'number', field: 'number', width: 115 },
-  { id: 'short_description', field: 'shortDescription' },
-  { id: 'state', field: 'state', width: 110 },
-  { id: 'priority', field: 'priority', width: 110 },
-  { id: 'assignment_group', field: 'assignmentGroup', width: 150 },
-  { id: 'assigned_to', field: 'assignedTo', width: 140 },
-];
-
-const OUTAGE_COLUMNS = [
-  { id: 'number', field: 'number', width: 115 },
-  { id: 'short_description', field: 'shortDescription' },
-  { id: 'outage_type', field: 'outageType', label: 'Type', width: 100 },
-  { id: 'begin', field: 'begin', label: 'Begin', width: 140 },
-  { id: 'end', field: 'end', label: 'End', width: 140 },
-  { id: 'configuration_item', field: 'configurationItem', label: 'Configuration item', width: 160 },
-];
+/** Default widths in pixels; the short description takes the remaining room. */
+const COLUMN_WIDTHS = {
+  number: 115,
+  type: 100,
+  attention: 26,
+  priority: 110,
+  state: 110,
+  requester: 160,
+  caller: 140,
+  'opened-by': 140,
+  'created-by': 140,
+  'assignment-group': 150,
+  'assigned-to': 140,
+  begin: 140,
+  end: 140,
+  'configuration-item': 160,
+};
 
 /**
  * Ticket actions: TUI key, label, and whether a kind offers it.
@@ -161,7 +164,7 @@ function showSession(session) {
   build.textContent = session.build ? `build ${session.build}` : `spc ${session.version}`;
   build.title = `spc-gui ${session.version}`;
   for (const warning of session.warnings) banner(warning);
-  loadSources();
+  loadColumns().then(loadSources).catch((error) => toast(message(error), 'error'));
   checkUpdate();
 }
 
@@ -326,8 +329,43 @@ function listKind() {
 // ---------------------------------------------------------------------------------------
 // List
 
+async function loadColumns() {
+  const { warning, ...columns } = await invoke('columns');
+  state.columns = columns;
+  if (warning) banner(warning);
+}
+
+function columnSet() {
+  return state.source?.kind === 'outage' ? 'outages' : 'tickets';
+}
+
+/** The configured columns of the current list. */
 function columns() {
-  return listKind()?.id === 'outage' ? OUTAGE_COLUMNS : TICKET_COLUMNS;
+  const set = state.columns?.[columnSet()];
+  if (!set) return [];
+  const labels = new Map(set.available.map((column) => [column.id, column.label]));
+  // The type of a single-kind ticket list would repeat one value.
+  const hideType = columnSet() === 'tickets' && state.source?.source === 'single';
+  return set.shown
+    .filter((id) => !(hideType && id === 'type'))
+    .map((id) => ({ id, label: labels.get(id), width: COLUMN_WIDTHS[id], sort: id.replaceAll('-', '_') }));
+}
+
+async function chooseColumns() {
+  const name = columnSet();
+  const set = state.columns?.[name];
+  if (!set) return;
+  const shown = await dialogs.columns(set);
+  if (!shown) return;
+  set.shown = shown;
+  renderHeader();
+  renderRows();
+  markSelected(false);
+  try {
+    await invoke('save_columns', { set: name, columns: shown });
+  } catch (error) {
+    toast(`${message(error)}; the columns apply until you quit`, 'warning');
+  }
 }
 
 function sortable(columnId) {
@@ -339,7 +377,9 @@ function sortable(columnId) {
 
 function columnWidths() {
   try {
-    return JSON.parse(localStorage.getItem(`widths-${listKind()?.id === 'outage' ? 'outage' : 'ticket'}`) ?? '{}');
+    const key = `widths-${columnSet() === 'outages' ? 'outage' : 'ticket'}`;
+    const saved = JSON.parse(localStorage.getItem(key) ?? '{}');
+    return Object.fromEntries(Object.entries(saved).map(([id, width]) => [id.replaceAll('_', '-'), width]));
   } catch {
     return {};
   }
@@ -349,19 +389,20 @@ function renderHeader() {
   const params = state.source ? paramsFor(state.source) : null;
   const widths = columnWidths();
   const cells = columns().map((column) => {
-    const sorted = params?.sort?.column === column.id && state.source?.source !== 'queue';
+    if (column.id === 'attention') return h('th', { class: 'marker', title: column.label });
+    const sorted = params?.sort?.column === column.sort && state.source?.source !== 'queue';
     const th = h(
       'th',
       {
-        class: sortable(column.id) ? 'sortable' : null,
-        title: sortable(column.id) ? 'Click to sort' : null,
+        class: sortable(column.sort) ? 'sortable' : null,
+        title: sortable(column.sort) ? 'Click to sort' : null,
         dataset: { column: column.id },
         onclick: (event) => {
           if (event.target instanceof Element && event.target.classList.contains('col-resize')) return;
-          if (sortable(column.id)) sortBy(column.id);
+          if (sortable(column.sort)) sortBy(column.sort);
         },
       },
-      column.label ?? COLUMN_LABELS[column.id],
+      column.label,
       sorted ? h('span', { class: 'arrow' }, params.sort.descending ? ' ▼' : ' ▲') : null,
       h('span', { class: 'col-resize', onmousedown: (event) => resizeColumn(event, th, column.id) }),
     );
@@ -371,12 +412,11 @@ function renderHeader() {
     return th;
   });
   // Fixed widths plus room for the flexible short description; wider tables scroll.
-  const fixed = columns().reduce((sum, column) => sum + (widths[column.id] ?? column.width ?? 0), 26);
-  $('list').style.minWidth = `${fixed + (widths.short_description ? 0 : 260)}px`;
-  replace(
-    /** @type {HTMLElement} */ ($('list').querySelector('thead')),
-    h('tr', null, h('th', { class: 'marker', title: 'Attention' }), cells),
-  );
+  const fixed = columns().reduce((sum, column) => sum + (widths[column.id] ?? column.width ?? 0), 0);
+  const flexible =
+    !widths['short-description'] && columns().some((column) => column.id === 'short-description');
+  $('list').style.minWidth = `${fixed + (flexible ? 260 : 0)}px`;
+  replace(/** @type {HTMLElement} */ ($('list').querySelector('thead')), h('tr', null, cells));
 }
 
 function resizeColumn(event, th, columnId) {
@@ -390,7 +430,7 @@ function resizeColumn(event, th, columnId) {
   const up = () => {
     window.removeEventListener('mousemove', move);
     window.removeEventListener('mouseup', up);
-    const key = `widths-${listKind()?.id === 'outage' ? 'outage' : 'ticket'}`;
+    const key = `widths-${columnSet() === 'outages' ? 'outage' : 'ticket'}`;
     const widths = columnWidths();
     widths[columnId] = Math.round(th.getBoundingClientRect().width);
     localStorage.setItem(key, JSON.stringify(widths));
@@ -427,7 +467,9 @@ async function chooseSort() {
 
 function rowCells(row) {
   return columns().map((column) =>
-    h('td', { title: row[column.field] || null }, row[column.field] ?? ''),
+    column.id === 'attention'
+      ? h('td', { class: 'marker' }, marker(row.attention))
+      : h('td', { title: row.cells[column.id] || null }, row.cells[column.id] ?? ''),
   );
 }
 
@@ -450,7 +492,6 @@ function rowElement(row, index) {
         showContextMenu(event, row);
       },
     },
-    h('td', { class: 'marker' }, marker(row.attention)),
     rowCells(row),
   );
 }
@@ -598,6 +639,8 @@ function setupList() {
   $('refresh').addEventListener('click', () => reloadList({ keepSelection: true }));
   $('next-attention').addEventListener('click', nextAttention);
   $('new-record').addEventListener('click', createRecord);
+  $('columns').addEventListener('click', chooseColumns);
+  $('list').querySelector('thead')?.addEventListener('contextmenu', chooseColumns);
 }
 
 function markSelected(scroll = true) {
@@ -1275,6 +1318,7 @@ const SHORTCUTS = [
   ['f', 'Filter'],
   ['/', 'Full-text search'],
   ['s', 'Sort'],
+  ['V', 'Choose and order columns'],
   ['n', 'Create a record'],
   ['] / [', 'Next / previous timeline entry'],
   ['} / {', 'Next / previous section'],
@@ -1314,6 +1358,7 @@ function setupKeys() {
     f: () => $('filter').focus(),
     '/': () => $('search').focus(),
     s: chooseSort,
+    V: chooseColumns,
     n: createRecord,
     ']': () => jump('entry', true),
     '[': () => jump('entry', false),

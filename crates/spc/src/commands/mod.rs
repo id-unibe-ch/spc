@@ -2,6 +2,7 @@ pub mod info;
 pub mod login;
 pub mod logout;
 pub mod queue;
+pub mod row;
 pub mod status;
 pub mod terminal_image;
 pub mod ticket;
