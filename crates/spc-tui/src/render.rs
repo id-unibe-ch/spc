@@ -32,6 +32,7 @@ pub fn image_title(index: usize, image: &ImageRef) -> String {
 }
 
 const KEY_HELP: &[(&str, &str)] = &[
+    ("", "Navigation and lists"),
     ("Tab / l, Shift-Tab / h", "next / previous pane"),
     ("j k ↑ ↓ PgUp PgDn Home End", "move or scroll"),
     ("Enter", "open the selected pane item"),
@@ -45,23 +46,8 @@ const KEY_HELP: &[(&str, &str)] = &[
         "  ● + ○ •",
         "  customer replied / new / commented after resolution / updated",
     ),
-    ("w", "add a work note"),
-    ("M", "remind me (work note and calendar event)"),
-    ("R", "reply to the customer"),
-    ("x", "resolve"),
-    ("c", "categorize (service, offering, group)"),
-    ("g", "change the assignment group"),
-    ("a", "change the assignee"),
-    ("A", "assign to me"),
-    ("W", "add or remove watchers (watch / work notes list)"),
-    ("n", "create a ticket"),
-    ("T", "create a task for the incident or change"),
-    ("I", "create an incident from the case"),
-    ("C", "create a change from the incident or case"),
-    ("t", "move a change to its next state"),
-    ("p", "edit a plan of a change"),
-    ("d", "set the planned start and end of a change"),
-    ("S / F", "set the actual start / end of a change"),
+    ("n", "create an incident, case, or change"),
+    ("", "Ticket details"),
     ("i", "view images"),
     ("o", "open an image in the browser"),
     ("L", "open a link of the ticket in the browser"),
@@ -69,6 +55,30 @@ const KEY_HELP: &[(&str, &str)] = &[
     ("} / {", "next / previous section"),
     ("v", "toggle conversation / full timeline"),
     ("D", "open or download an attachment"),
+    ("", "Writable tickets"),
+    ("w", "add a work note"),
+    ("M", "remind me (work note and calendar event)"),
+    ("g", "change the assignment group"),
+    ("a", "change the assignee"),
+    ("A", "assign to me"),
+    ("", "Incident, case, change, and change task"),
+    ("W", "add or remove watchers"),
+    ("", "Incident and case"),
+    ("R", "reply to the customer"),
+    ("c", "categorize (service, offering, group)"),
+    ("C", "create a change"),
+    ("", "Incident, case, and tasks"),
+    ("x", "resolve"),
+    ("", "Incident and change"),
+    ("T", "create a task for the incident or change"),
+    ("", "Case"),
+    ("I", "create an incident from the case"),
+    ("", "Change"),
+    ("t", "move a change to its next state"),
+    ("p", "edit a plan of a change"),
+    ("d", "set the planned start and end of a change"),
+    ("S / F", "set the actual start / end of a change"),
+    ("", "General"),
     ("?", "this help"),
     ("q / Ctrl-C", "quit"),
 ];
@@ -358,20 +368,36 @@ fn draw_modal(frame: &mut Frame, app: &mut App, theme: &Theme) {
         return;
     };
     match modal {
-        Modal::Help => {
+        Modal::Help(scroll) => {
             let lines: Vec<Line> = KEY_HELP
                 .iter()
                 .map(|(keys, action)| {
-                    Line::from(vec![
-                        Span::styled(format!("{keys:<28}"), Style::default().bold()),
-                        Span::raw(*action),
-                    ])
+                    if keys.is_empty() {
+                        Line::from(Span::styled(
+                            *action,
+                            Style::default().fg(theme.accent).bold(),
+                        ))
+                    } else {
+                        Line::from(vec![
+                            Span::styled(format!("{keys:<28}"), Style::default().bold()),
+                            Span::raw(*action),
+                        ])
+                    }
                 })
                 .collect();
             let rect = popup(area, 70, lines.len() as u16 + 2);
+            *scroll = (*scroll).min(
+                lines
+                    .len()
+                    .saturating_sub(rect.height.saturating_sub(2) as usize),
+            );
             frame.render_widget(Clear, rect);
             frame.render_widget(
-                Paragraph::new(lines).block(Block::bordered().title(" Keys ")),
+                Paragraph::new(lines).scroll((*scroll as u16, 0)).block(
+                    Block::bordered()
+                        .title(" Keys ")
+                        .title_bottom(" ↑/↓ scroll · Esc close "),
+                ),
                 rect,
             );
         }
@@ -400,6 +426,7 @@ fn draw_modal(frame: &mut Frame, app: &mut App, theme: &Theme) {
             );
         }
         Modal::Sort(picker)
+        | Modal::CreateKind(picker)
         | Modal::OpenImage(picker)
         | Modal::OpenLink(picker, _)
         | Modal::Attachments(picker)
@@ -753,6 +780,28 @@ mod tests {
             .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    #[test]
+    fn help_scrolls_to_ticket_specific_shortcuts() {
+        let profile = LoginProfile::new(
+            "https://portal.invalid".into(),
+            "token".into(),
+            "activity".into(),
+        );
+        let client = Arc::new(ServiceNowClient::new(&profile).unwrap());
+        let user: CurrentUser = serde_json::from_str("{}").unwrap();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut app = App::new(client, tx, &user, None);
+        let mut terminal = Terminal::new(TestBackend::new(80, 12)).unwrap();
+        app.modal = Some(Modal::Help(usize::MAX));
+        terminal
+            .draw(|frame| draw(frame, &mut app, &Theme::default()))
+            .unwrap();
+        let text = screen(&terminal);
+        assert!(text.contains("Change"));
+        assert!(text.contains("move a change to its next state"));
+        assert!(text.contains("quit"));
     }
 
     #[test]

@@ -574,5 +574,6 @@ a.link:hover, .document a:hover { text-decoration: underline; }
 .column-list .grow { flex: 1; }
 
 .help-table { border-collapse: collapse; width: 100%; }
+.help-table th { padding: 10px 8px 3px; text-align: left; }
 .help-table td { padding: 3px 8px; }
 .help-table td:first-child { white-space: nowrap; width: 1%; }

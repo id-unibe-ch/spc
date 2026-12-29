@@ -30,6 +30,7 @@ const state = {
   selected: -1,
   /** @type {any} */
   detail: null,
+  detailCurrent: false,
   detailRequest: 0,
   view: localStorage.getItem('view') === 'full' ? 'full' : 'conversation',
   portal: '',
@@ -526,6 +527,8 @@ function updateListStatus() {
  * @param {{ keepSelection?: boolean }} [options]
  */
 async function reloadList({ keepSelection = false } = {}) {
+  clearTimeout(selectTimer);
+  state.detailRequest++;
   const keep = keepSelection ? state.rows[state.selected]?.number : null;
   state.rows = [];
   state.exhausted = false;
@@ -656,6 +659,8 @@ let selectTimer = 0;
 /** Selects a row and loads its detail (debounced for keyboard navigation). */
 function select(index, delay = 0) {
   if (index < 0 || index >= state.rows.length) return;
+  state.detailCurrent = false;
+  state.detailRequest++;
   state.selected = index;
   markSelected();
   if (index >= state.rows.length - 10) loadPage();
@@ -687,6 +692,8 @@ function nextAttention() {
 
 /** Loads and shows a ticket; later requests win. */
 async function openTicket(kind, number, { keepScroll = false } = {}) {
+  clearTimeout(selectTimer);
+  state.detailCurrent = false;
   const request = ++state.detailRequest;
   setActivity(`Loading ${number}…`);
   try {
@@ -718,6 +725,7 @@ function showDetail(detail, keepScroll = false) {
   const scroll = $('detail-scroll');
   const top = scroll.scrollTop;
   state.detail = detail;
+  state.detailCurrent = true;
   $('detail-empty').hidden = true;
   $('detail').hidden = false;
   replace($('detail-title'), marker(detail.attention), detail.attention ? ' ' : '', detail.title);
@@ -1319,7 +1327,10 @@ const SHORTCUTS = [
   ['/', 'Full-text search'],
   ['s', 'Sort'],
   ['V', 'Choose and order columns'],
-  ['n', 'Create a record'],
+  ['n', 'Create an incident, case, or change'],
+];
+
+const DETAIL_SHORTCUTS = [
   ['] / [', 'Next / previous timeline entry'],
   ['} / {', 'Next / previous section'],
   ['v', 'Conversation / full timeline'],
@@ -1327,17 +1338,36 @@ const SHORTCUTS = [
   ['o', 'Open an image in the default viewer'],
   ['L', 'Open a link'],
   ['D', 'Open or download an attachment'],
-  ...ACTIONS.map((action) => [action.key, action.label]),
-  ['?', 'This help'],
+];
+
+const ACTION_GROUPS = [
+  ['Writable tickets', ['work-note', 'remind-me', 'assignment-group', 'assigned-to', 'assign-to-me']],
+  ['Incident, case, change, and change task', ['watch']],
+  ['Incident and case', ['reply', 'categorize', 'create-change']],
+  ['Incident, case, and tasks', ['resolve']],
+  ['Incident and change', ['create-task']],
+  ['Case', ['create-incident']],
+  ['Change', ['transition', 'work-start', 'work-finish', 'plan', 'schedule']],
 ];
 
 function showHelp() {
+  const sections = [
+    ['Navigation and lists', SHORTCUTS],
+    ['Ticket details', DETAIL_SHORTCUTS],
+    ...ACTION_GROUPS.map(([title, ids]) => [
+      title, ACTIONS.filter((action) => ids.includes(action.id)).map((action) => [action.key, action.label]),
+    ]),
+    ['General', [['?', 'This help']]],
+  ];
   dialogs.info(
     'Keyboard shortcuts',
     h(
       'table',
       { class: 'help-table' },
-      SHORTCUTS.map(([key, text]) => h('tr', null, h('td', null, h('kbd', null, key)), h('td', null, text))),
+      sections.flatMap(([title, rows]) => [
+        h('tr', null, h('th', { colspan: '2', scope: 'colgroup' }, title)),
+        ...rows.map(([key, text]) => h('tr', null, h('td', null, h('kbd', null, key)), h('td', null, text))),
+      ]),
     ),
   );
 }
@@ -1371,7 +1401,12 @@ function setupKeys() {
     D: chooseAttachment,
     '?': showHelp,
   };
-  for (const action of ACTIONS) keys[action.key] = () => runAction(action.id);
+  for (const action of ACTIONS) keys[action.key] = () => {
+    const ticket = state.detailCurrent ? target() : null;
+    const kind = ticket && state.kinds.get(ticket.kind);
+    if (!kind || kind.readOnly || (action.needs && !action.needs(kind))) return;
+    runAction(action.id, ticket);
+  };
 
   window.addEventListener('keydown', (event) => {
     if (event.key === 'F5' || ((event.ctrlKey || event.metaKey) && event.key === 'r')) {
