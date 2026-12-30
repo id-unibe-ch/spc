@@ -28,7 +28,15 @@
     check-yaml.enable = true;
     check-toml.enable = true;
     check-executables-have-shebangs.enable = true;
-    clippy.enable = true;
+    clippy = {
+      enable = true;
+      always_run = true;
+      settings = {
+        extraArgs = "--locked --all-targets";
+        allFeatures = true;
+        denyWarnings = true;
+      };
+    };
     rustfmt.enable = true;
   };
 }
