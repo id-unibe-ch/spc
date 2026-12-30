@@ -37,6 +37,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Check release version
+        shell: bash
+        run: bash .github/scripts/check-release-version.sh "$TAG"
+
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
@@ -53,10 +57,6 @@ jobs:
       # Only bundles the already built spc-gui (deb, AppImage, app/dmg, msi/nsis).
       - name: Install Tauri CLI
         run: cargo install tauri-cli --version "^2" --locked
-
-      - name: Set Cargo.toml version from release tag
-        shell: bash
-        run: bash .github/scripts/set-version.sh "${TAG#v}"
 
       - run: cargo test --locked
       - run: cargo build --locked --release
