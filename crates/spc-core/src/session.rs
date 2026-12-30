@@ -15,10 +15,10 @@ pub async fn connect(profile: &LoginProfile) -> anyhow::Result<ServiceNowClient>
 pub fn build_label(compatibility: &Compatibility) -> String {
     let build = compatibility.build().unwrap_or("unknown");
     if compatibility.is_supported() {
-        format!("build {build}")
+        build.to_string()
     } else if instance::ignore_version() {
-        format!("build {build} (unsupported, writes allowed)")
+        format!("{build} (unsupported, writes allowed)")
     } else {
-        format!("build {build} (unsupported, read-only)")
+        format!("{build} (unsupported, read-only)")
     }
 }
