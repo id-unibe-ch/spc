@@ -197,7 +197,22 @@ pub fn edit(initial: &str, header: &Header) -> anyhow::Result<Option<String>> {
     edit_with(&editor, initial, header)
 }
 
+/// Requires the original frontmatter boundary to remain in place.
+pub fn edit_with_required_header(initial: &str, header: &Header) -> anyhow::Result<Option<String>> {
+    let editor = editor_command(std::env::var("VISUAL").ok(), std::env::var("EDITOR").ok());
+    edit_inner(&editor, initial, header, true)
+}
+
 fn edit_with(editor: &str, initial: &str, header: &Header) -> anyhow::Result<Option<String>> {
+    edit_inner(editor, initial, header, false)
+}
+
+fn edit_inner(
+    editor: &str,
+    initial: &str,
+    header: &Header,
+    require_header: bool,
+) -> anyhow::Result<Option<String>> {
     let file = tempfile::Builder::new()
         .prefix("spc-")
         .suffix(".md")
@@ -216,6 +231,9 @@ fn edit_with(editor: &str, initial: &str, header: &Header) -> anyhow::Result<Opt
         bail!("editor `{editor}` exited with {status}; nothing was sent");
     }
     let text = std::fs::read_to_string(&file).context("failed to read the edited text")?;
+    if require_header && text.lines().next().map(str::trim_end) != Some(DELIMITER) {
+        bail!("editor frontmatter was removed; nothing was sent");
+    }
     Ok(strip_frontmatter(&text))
 }
 
@@ -304,5 +322,21 @@ mod tests {
         assert_eq!(edited.as_deref(), Some("initial\n# typed"));
         assert_eq!(untouched, None);
         assert!(failed.to_string().contains("nothing was sent"), "{failed}");
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn required_header_rejects_removed_opening_boundary() {
+        let header = Header::new().entry("private", "secret");
+        let error = edit_inner(
+            "printf 'private: secret\\n---\\n\\nTitle: Example\\n' >",
+            "Title: Example",
+            &header,
+            true,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("frontmatter was removed"));
+        let result = edit_inner("true", "Title: Example\n\nBody", &header, true).unwrap();
+        assert_eq!(result.as_deref(), Some("Title: Example\n\nBody"));
     }
 }

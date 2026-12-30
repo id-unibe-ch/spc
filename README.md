@@ -71,7 +71,8 @@ Download the archive for your system from [GitHub Releases](https://github.com/i
 
 Extract the archive, then put `spc` (or `spc.exe` on Windows) somewhere on
 your `PATH`, such as `/usr/local/bin` on Unix-like systems. The archive also
-contains the desktop GUI `spc-gui` (`spc-gui.exe`).
+contains the desktop GUI `spc-gui` (`spc-gui.exe`) and the `gh-spc-issue`
+GitHub CLI extension.
 
 The GUI is also released as an installer:
 
@@ -448,6 +449,47 @@ spc change remind-me CHG0012345
 
 The `.ics` event is 30 minutes long with an alert at its start. If your
 calendar app cannot open it, `spc` tells you where to find the file.
+
+### Develop a GitHub issue from a ticket
+
+With Home Manager and the `spc` flake as an input, install the extension with:
+
+```nix
+programs.gh = {
+  enable = true;
+  extensions = [
+    inputs.spc.packages.${pkgs.stdenv.hostPlatform.system}.gh-spc-issue
+  ];
+};
+```
+
+The extension uses its matching `spc` automatically. With the flake overlay,
+use `pkgs.gh-spc-issue` instead. Install `spc` separately to run `spc login`.
+
+Alternatively, install the extension from the extracted release archive,
+keeping its directory in place afterwards:
+
+```sh
+cd gh-spc-issue
+gh extension install .
+```
+
+Install `spc` on `PATH`, sign in with `spc login`, and authenticate with
+`gh auth login`. On Windows, local script extensions also need Git for
+Windows. From the target GitHub repository, run:
+
+```sh
+gh spc-issue develop INC0012345
+gh spc-issue develop INC0012345 -c
+```
+
+The editor shows ticket context in frontmatter, which is stripped before
+publication. The editable title and issue body are published; review them
+carefully. After issue creation, confirm the backlink work note; then
+`gh issue develop` creates a linked branch. `-c` also checks it out.
+Incidents, cases, incident tasks, changes, and change tasks are supported.
+If a later step fails, the command prints the issue URL and recovery
+instructions; do not rerun it to create another issue.
 
 ### Watch lists
 

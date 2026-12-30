@@ -116,11 +116,54 @@
             EOF
           '';
         };
+
+      mkGhSpcIssue =
+        pkgs: spc:
+        pkgs.stdenvNoCC.mkDerivation {
+          pname = "gh-spc-issue";
+          inherit (cargoToml.workspace.package) version;
+          src = ./extensions/gh-spc-issue;
+          nativeBuildInputs = [ pkgs.makeWrapper ];
+          nativeInstallCheckInputs = [ pkgs.gh ];
+
+          installPhase = ''
+            runHook preInstall
+            install -Dm755 gh-spc-issue "$out/bin/gh-spc-issue"
+            wrapProgram "$out/bin/gh-spc-issue" \
+              --prefix PATH : ${lib.makeBinPath [ spc ]}
+            runHook postInstall
+          '';
+
+          doInstallCheck = true;
+          installCheckPhase = ''
+            runHook preInstallCheck
+            export HOME="$TMPDIR/home"
+            export XDG_DATA_HOME="$HOME/.local/share"
+            export GH_CONFIG_DIR="$HOME/.config/gh"
+            export GH_NO_UPDATE_NOTIFIER=1
+            export GH_NO_EXTENSION_UPDATE_NOTIFIER=1
+            mkdir -p "$XDG_DATA_HOME/gh/extensions"
+            ln -s "$out/bin" "$XDG_DATA_HOME/gh/extensions/gh-spc-issue"
+            gh spc-issue develop --help | grep -- --checkout
+            runHook postInstallCheck
+          '';
+
+          meta = {
+            description = "Create GitHub issues from ServiceNow tickets with spc";
+            license = with lib.licenses; [
+              mit
+              asl20
+            ];
+            mainProgram = "gh-spc-issue";
+            platforms = systems;
+          };
+        };
     in
     {
       packages = forAllSystems (pkgs: rec {
         spc = mkSpc pkgs;
         spc-gui = mkSpcGui pkgs;
+        gh-spc-issue = mkGhSpcIssue pkgs spc;
         default = spc;
       });
 
@@ -144,10 +187,11 @@
       overlays.default = final: _prev: {
         spc = mkSpc final;
         spc-gui = mkSpcGui final;
+        gh-spc-issue = mkGhSpcIssue final final.spc;
       };
 
       checks = forAllSystems (pkgs: {
-        inherit (self.packages.${pkgs.stdenv.hostPlatform.system}) spc spc-gui;
+        inherit (self.packages.${pkgs.stdenv.hostPlatform.system}) spc spc-gui gh-spc-issue;
       });
 
       formatter = forAllSystems (pkgs: pkgs.nixfmt);

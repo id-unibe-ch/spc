@@ -194,7 +194,8 @@ jobs:
         run: |
           name="spc-${TAG}-${{ matrix.target }}"
           mkdir -p dist
-          tar -C target/release -czf "dist/$name.tar.gz" spc spc-gui
+          tar -czf "dist/$name.tar.gz" -C target/release spc spc-gui \
+            -C "$GITHUB_WORKSPACE/extensions" gh-spc-issue
           (cd dist && shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256")
           gh release upload "$TAG" dist/* --clobber --repo "$GITHUB_REPOSITORY"
 
@@ -207,7 +208,7 @@ jobs:
           $name = "spc-$env:TAG-${{ matrix.target }}"
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           $archive = "dist/$name.zip"
-          Compress-Archive -Path target/release/spc.exe, target/release/spc-gui.exe -DestinationPath $archive -Force
+          Compress-Archive -Path target/release/spc.exe, target/release/spc-gui.exe, extensions/gh-spc-issue -DestinationPath $archive -Force
           $hash = (Get-FileHash -Path $archive -Algorithm SHA256).Hash.ToLowerInvariant()
           "$hash  ${name}.zip" | Set-Content -Path "${archive}.sha256"
           gh release upload "$env:TAG" $archive "${archive}.sha256" --clobber --repo "$env:GITHUB_REPOSITORY"
