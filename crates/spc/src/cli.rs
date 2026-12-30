@@ -1,6 +1,7 @@
 use clap::{Parser, Subcommand};
 
 use crate::commands::{
+    github::GithubCommand,
     info::InfoCommand,
     login::LoginCommand,
     logout::LogoutCommand,
@@ -26,6 +27,8 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    #[command(name = "__github", hide = true)]
+    Github(GithubCommand),
     /// Log in via browser and save the session
     Login(LoginCommand),
     /// Remove the saved login from the system keychain
@@ -59,6 +62,7 @@ pub enum Command {
 impl Command {
     pub async fn run(self) -> anyhow::Result<()> {
         match self {
+            Command::Github(cmd) => cmd.run().await,
             Command::Login(cmd) => cmd.run().await,
             Command::Logout(cmd) => cmd.run().await,
             Command::Info(cmd) => cmd.run().await,

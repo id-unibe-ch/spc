@@ -757,7 +757,11 @@ impl ShowArgs {
     }
 }
 
-fn ticket_browser_url(base_url: &Url, kind: TicketKind, ticket: &Ticket) -> anyhow::Result<Url> {
+pub(crate) fn ticket_browser_url(
+    base_url: &Url,
+    kind: TicketKind,
+    ticket: &Ticket,
+) -> anyhow::Result<Url> {
     if !images::is_valid_sys_id(&ticket.sys_id) {
         bail!("{} sys_id is invalid", kind.noun());
     }

@@ -1,3 +1,4 @@
+pub mod github;
 pub mod info;
 pub mod login;
 pub mod logout;

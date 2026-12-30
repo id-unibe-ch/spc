@@ -1,0 +1,2 @@
+#!/bin/sh
+exec spc __github "$@"
